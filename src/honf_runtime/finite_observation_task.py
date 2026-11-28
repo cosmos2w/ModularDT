@@ -52,6 +52,68 @@ def _json_value(value):
     return value
 
 
+def _source_basis_overrides(saved, current):
+    """Compare immutable source maps and return only effective basis differences.
+
+    The v1 companion includes two fields derived from the objective basis.
+    They may differ when another objective reuses exactly the same physical
+    source maps; every other scene and family field must still agree.
+    """
+    error = 'Saved finite probe IDs, measures or extraction definitions differ.'
+    if not isinstance(saved, Mapping) or not isinstance(current, Mapping) or saved.keys() != current.keys():
+        raise ValueError(error)
+    if any(saved[key] != current[key] for key in saved if key != 'scenes'):
+        raise ValueError(error)
+    saved_scenes, current_scenes = saved.get('scenes'), current.get('scenes')
+    if (not isinstance(saved_scenes, list) or not isinstance(current_scenes, list)
+            or len(saved_scenes) != len(current_scenes)):
+        raise ValueError(error)
+    overrides = []
+    derived = {'actual_basis', 'out_of_frame_count'}
+    for old_scene, new_scene in zip(saved_scenes, current_scenes):
+        if (not isinstance(old_scene, Mapping) or not isinstance(new_scene, Mapping)
+                or old_scene.keys() != new_scene.keys()
+                or any(old_scene[key] != new_scene[key] for key in old_scene if key != 'families')):
+            raise ValueError(error)
+        old_families, new_families = old_scene.get('families'), new_scene.get('families')
+        if (not isinstance(old_families, list) or not isinstance(new_families, list)
+                or len(old_families) != len(new_families)):
+            raise ValueError(error)
+        changed_families = []
+        for old, new in zip(old_families, new_families):
+            if (not isinstance(old, Mapping) or not isinstance(new, Mapping) or old.keys() != new.keys()
+                    or not derived <= old.keys()
+                    or any(old[key] != new[key] for key in old if key not in derived)):
+                raise ValueError(error)
+            old_basis, new_basis = old['actual_basis'], new['actual_basis']
+            if (old_basis not in ('constant', 'coordinate', 'tensor_hats')
+                    or new_basis not in ('constant', 'coordinate', 'tensor_hats')
+                    or (old['frame_definition'] is None and (old_basis != 'constant' or new_basis != 'constant'))
+                    or any(type(value) is not int or value < 0
+                           for value in (old['out_of_frame_count'], new['out_of_frame_count']))
+                    or (new_basis == 'constant' and new['out_of_frame_count'] != 0)):
+                raise ValueError(error)
+            # A constant-only basis intentionally records zero; both spatial
+            # bases use the same frame, so their outside counts must agree.
+            if old_basis == 'constant':
+                expected_old_count = 0
+            elif new_basis != 'constant':
+                expected_old_count = new['out_of_frame_count']
+            else:
+                frame = old['frame_definition']
+                coordinates = np.asarray(old['coordinates'], dtype=np.float64)
+                expected_old_count = int(np.count_nonzero(((coordinates < np.asarray(frame['lower'])) |
+                                                          (coordinates > np.asarray(frame['upper']))).any(axis=1)))
+            if old['out_of_frame_count'] != expected_old_count:
+                raise ValueError(error)
+            if any(old[key] != new[key] for key in derived):
+                changed_families.append({'name': new['name'], 'actual_basis': new_basis,
+                                         'out_of_frame_count': new['out_of_frame_count']})
+        if changed_families:
+            overrides.append({'scene_id': new_scene['scene_id'], 'families': changed_families})
+    return overrides
+
+
 def execute_finite_dependencies(binding, model, scenes, *, read_mode=None,
                                 native_batch=None, native_predictions=None):
     """Decode each scene's dependency union, preserving the live forward graph.
@@ -391,8 +453,16 @@ def attach_finite_observation_task(recipe, model, provider, binding):
 
     def set_finite_observation_calibration(self, record):
         if (not isinstance(record, Mapping) or record.get('schema') != 'finite_observation_calibration_v1'
-                or record.get('epoch') != 0 or tuple(record.get('calibration_case_ids', ())) != calibration_ids):
+                or record.get('epoch') != 0):
             raise ValueError('Expected this finite objective\'s TRAIN-only epoch-zero calibration.')
+        expected_identity = {'calibration_case_ids': list(calibration_ids),
+                             'calibration_pairs': [list(pair) for pair in calibration_pairs],
+                             'basis': basis, 'probe_count': count, 'probe_seed': seed}
+        changed = [name for name, expected in expected_identity.items()
+                   if _json_value(record.get(name)) != expected
+                   or (name in ('probe_count', 'probe_seed') and type(record.get(name)) is not int)]
+        if changed:
+            raise ValueError(f'Finite calibration identity differs in: {changed}.')
         norms = record.get('gradient_diagnostics', {}).get('groups', {}).get('global', {}).get('norms', {})
         for name, target in _TARGETS.items():
             value = float(record.get('coefficients', {}).get(name, 0))
@@ -499,14 +569,16 @@ def attach_finite_observation_task(recipe, model, provider, binding):
             'probe_count': count, 'probe_seed': seed, 'family_weights': weights,
             'frame': None if frame is None else asdict(frame), 'pair_support': pair_records,
             'training_case_ids': membership, 'validation_case_ids': validation_ids, 'scenes': records})
+        overrides = []
         if shared.exists():
-            if json.loads(shared.read_text()) != definition:
-                raise ValueError('Saved finite probe IDs, measures or extraction definitions differ.')
+            overrides = _source_basis_overrides(json.loads(shared.read_text()), definition)
         else:
             _atomic_json(shared, definition, indent=None)
         pointer = {'schema': 'finite_observation_run_definition_v1', 'source_definitions': str(shared.resolve()),
                    'objective': identity_payload(self)['finite_observations'],
                    'calibration': copy.deepcopy(state['calibration']), 'metadata_bytes': metadata_bytes}
+        if overrides:
+            pointer['effective_source_basis_overrides'] = overrides
         target = RunLayout(output).write_path('finite_observation_objective.json', category='configs')
         if target.exists():
             saved = json.loads(target.read_text())

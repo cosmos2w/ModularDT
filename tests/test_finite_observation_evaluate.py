@@ -131,7 +131,8 @@ def test_saved_identity_checks_weights_normalization_and_emitted_family_scale():
     observer._validate_family_scales(_scene('first', [2., 4.]))
 
 
-def test_cli_reuses_one_existing_review_per_reader_and_preserves_declared_panel(monkeypatch, tmp_path):
+@pytest.mark.parametrize('additional', [False, True])
+def test_cli_reuses_one_existing_review_per_reader_and_preserves_declared_panel(monkeypatch, tmp_path, additional):
     import channelthermal.training.native_checkpoint as checkpoint_module
     from channelthermal.training.observation_response import ThermalObservationBinding
     import honf_runtime.compat as compat
@@ -159,10 +160,12 @@ def test_cli_reuses_one_existing_review_per_reader_and_preserves_declared_panel(
     class Observer:
         def __init__(self, binding, actual_model, actual_cases, actual_pairs, **kwargs):
             assert actual_model is model and actual_cases == chosen and actual_pairs == pairs
-            assert kwargs['basis'] == 'tensor_hats'
+            assert kwargs['basis'] in (('tensor_hats', 'coordinate') if additional else ('tensor_hats',))
             assert kwargs['expected_family_scales']['temperature/fluid'] == 5.
-        def __call__(self, *args): pass
-        def finish(self): return {'received': True}
+            self.basis, self.received = kwargs['basis'], []
+        def __call__(self, case_id, prediction, batch):
+            self.received.append((case_id, prediction['literal_prediction_identity']))
+        def finish(self): return {'basis': self.basis, 'received': self.received}
     monkeypatch.setattr(review, 'ThermalFiniteObservationObserver', Observer)
     calls = []
     def evaluate(model_arg, provider_arg, **kwargs):
@@ -172,16 +175,28 @@ def test_cli_reuses_one_existing_review_per_reader_and_preserves_declared_panel(
         assert kwargs['include_triple_contrasts'] is False
         assert kwargs['case_ids'] == chosen and kwargs['pairs'] == pairs
         calls.append(kwargs['mode'])
+        for case_id in chosen:
+            kwargs['case_observer'](case_id, {'literal_prediction_identity': f'{kwargs["mode"]}/{case_id}'}, None)
         return {'field_summary': True}
     monkeypatch.setattr(native_review, 'evaluate_field_response_panel', evaluate)
     written = {}
     monkeypatch.setattr(review, '_atomic_json', lambda path, payload: written.update(payload))
-    assert review.main(['--checkpoint', str(tmp_path / 'model.pt'), '--panels', str(panel),
-                        '--stage', 'development', '--output', str(tmp_path / 'out.json')]) == 0
+    command = ['--checkpoint', str(tmp_path / 'model.pt'), '--panels', str(panel),
+               '--stage', 'development', '--output', str(tmp_path / 'out.json')]
+    assert review.main(command + (['--additional-basis', 'coordinate'] if additional else [])) == 0
     assert calls == ['full', 'restricted']
     assert written['case_count'] == 16 and len(written['pairs']) == 8
     assert written['saved_training_probe_recipe_matches_fixed'] and written['saved_training_basis_matches_review']
     assert written['saved_observation_identity_verification']['selected_row_and_extraction_identity'] == 'not compared'
     assert set(written['views']) == {'full', 'restricted'}
+    for mode, view in written['views'].items():
+        primary = view['finite_observations']
+        assert len(primary['received']) == len(chosen)
+        if additional:
+            other = view['additional_finite_observations']['coordinate']
+            assert other['received'] == primary['received']
+            assert other['basis'] != primary['basis']
+        else:
+            assert 'additional_finite_observations' not in view
     with pytest.raises(ValueError, match='bounded'):
         review._validate_train_panel(cases[:16], (), cases)

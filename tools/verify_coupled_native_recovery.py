@@ -174,10 +174,10 @@ def _check_finite_artifacts(runs, checkpoints):
             'finite_provider_and_reader_state_equal': True}
 
 
-def _check_rebuilt_finite_scenes(provider, definition):
+def _check_rebuilt_finite_scenes(provider, definition, effective_overrides=None):
     """Compare every saved scene's compact source rows to the rebuilt provider."""
     import numpy as np
-    from honf_runtime.finite_observation_task import _json_value
+    from honf_runtime.finite_observation_task import _json_value, _source_basis_overrides
 
     frame_fn = getattr(provider.observation_binding, 'finite_observation_frame', None)
     frame = frame_fn() if callable(frame_fn) else None
@@ -203,7 +203,12 @@ def _check_rebuilt_finite_scenes(provider, definition):
                 'extraction': asdict(family.extraction)})
         actual.append({'scene_id': scene.scene_id, 'families': families})
     actual = _json_value(actual)
-    if actual != definition['scenes']:
+    try:
+        overrides = _source_basis_overrides({'scenes': definition['scenes']}, {'scenes': actual})
+    except ValueError as error:
+        raise AssertionError('Rebuilt finite probe IDs, measures or extraction definitions differ from the saved source.') from error
+    expected_overrides = [] if effective_overrides is None else effective_overrides
+    if overrides != expected_overrides:
         raise AssertionError('Rebuilt finite probe IDs, measures or extraction definitions differ from the saved source.')
     return {'scene_count': len(actual), 'family_count': sum(len(scene['families']) for scene in actual),
             'saved_and_rebuilt_definitions_equal': True}
@@ -229,7 +234,8 @@ def _sample_worker(run, destination):
     result = {'epoch': epoch, 'pair': list(pair), 'reader_draws': []}
     if 'finite_observations' in recipe:
         pointer, definition = _finite_definitions(run)
-        result['finite_definitions'] = _check_rebuilt_finite_scenes(provider, definition)
+        result['finite_definitions'] = _check_rebuilt_finite_scenes(
+            provider, definition, pointer.get('effective_source_basis_overrides'))
         result['finite_calibration_coefficients'] = pointer['calibration']['coefficients']
         result['finite_state_before_draws'] = {
             key: value for key, value in provider.training_state_dict()['finite_observations'].items()

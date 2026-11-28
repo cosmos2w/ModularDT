@@ -121,8 +121,7 @@ def prepare_epoch_zero(model, provider, engine):
     return result
 
 
-def apply_epoch_zero(model, provider, engine, payload):
-    """Load the same saved tensors and recovery state into one fresh comparison."""
+def _apply_epoch_zero(model, provider, engine, payload, *, restore_finite_calibration):
     if (not isinstance(payload, Mapping) or payload.get('schema') not in
             ('coupled_native_epoch_zero_v1', 'native_observation_epoch_zero_v2')
             or payload.get('epoch') != 0 or payload.get('scheduler_epoch') != 0
@@ -138,7 +137,8 @@ def apply_epoch_zero(model, provider, engine, payload):
     finite = callable(getattr(provider, 'set_finite_observation_calibration', None))
     if payload['schema'] == 'native_observation_epoch_zero_v2' and finite:
         provider.load_native_epoch_zero_state(payload['provider_training_state'])
-        provider.set_finite_observation_calibration(payload['finite_calibration'])
+        if restore_finite_calibration:
+            provider.set_finite_observation_calibration(payload['finite_calibration'])
     else:
         provider.load_training_state_dict(payload['provider_training_state'])
     if payload['calibration'] is not None:
@@ -148,3 +148,45 @@ def apply_epoch_zero(model, provider, engine, payload):
         setattr(core, name, int(value))
     restore_rng_state(payload['rng_state'])
     return copy.deepcopy(payload['optimizer_state_by_name'])
+
+
+def apply_epoch_zero(model, provider, engine, payload):
+    """Load the same saved tensors and recovery state into one fresh comparison."""
+    return _apply_epoch_zero(model, provider, engine, payload, restore_finite_calibration=True)
+
+
+def recalibrate_finite_epoch_zero(model, provider, engine, payload, *, source_checkpoint):
+    """Recalibrate a changed finite objective at the literal saved native zero state.
+
+    This creates another fresh comparison, not a continuation or a log migration.
+    Model, optimizer, normalization, native provider, RNG and clocks are inherited
+    unchanged; only the finite-observation calibration and its provenance differ.
+    """
+    if (not isinstance(payload, Mapping) or payload.get('schema') != 'native_observation_epoch_zero_v2'
+            or not callable(getattr(provider, 'calibrate_finite_observations', None))):
+        raise ValueError('Finite recalibration requires a saved finite-observation epoch-zero state.')
+    _apply_epoch_zero(model, provider, engine, payload, restore_finite_calibration=False)
+    core = getattr(model, 'core', model)
+    model_before = copy.deepcopy(model.state_dict())
+    provider_before = copy.deepcopy(provider.training_state_dict())
+    rng_before = capture_rng_state()
+    clocks = {name: int(getattr(core, name, 0)) for name in ('_joint_epoch', '_joint_update_index')}
+    calibration = provider.calibrate_finite_observations(model)
+    if (not _same(model_before, model.state_dict())
+            or not _same(provider_before, provider.training_state_dict())
+            or not _same(rng_before, capture_rng_state())
+            or any(int(getattr(core, name, 0)) != value for name, value in clocks.items())):
+        raise RuntimeError('Finite recalibration changed the restored native zero state.')
+    provider.set_finite_observation_calibration(calibration)
+    result = copy.deepcopy(dict(payload))
+    result['finite_calibration'] = calibration
+    original = payload['finite_calibration']
+    result['finite_recalibration'] = {
+        'source_checkpoint': str(source_checkpoint), 'source_epoch': 0,
+        'source_basis': original.get('basis'), 'basis': calibration['basis'],
+        'source_probe_count': original.get('probe_count'), 'probe_count': calibration['probe_count'],
+        'source_probe_seed': original.get('probe_seed'), 'probe_seed': calibration['probe_seed'],
+        'native_state': 'Literal source tensors, optimizer, normalization, provider, RNG and clocks retained.',
+        'fitting_epochs': 0, 'optimizer_updates': 0,
+    }
+    return result

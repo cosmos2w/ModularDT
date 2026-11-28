@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from honf_runtime.coupled_initialization import _same, apply_epoch_zero, prepare_epoch_zero
-from honf_runtime.finite_observation_task import execute_finite_dependencies
+from honf_runtime.finite_observation_task import _source_basis_overrides, execute_finite_dependencies
 from honf_runtime.finite_observations import finite_scene_contrast
 from honf_runtime.observation_response_fixture import build_observation_capability
 from honf_runtime.observation_response_task import build_observation_response_task
@@ -35,6 +35,8 @@ def _calibration():
     # actual 0.10/0.05 calibration contract without running calibration per test.
     return {'schema': 'finite_observation_calibration_v1', 'epoch': 0,
             'calibration_case_ids': [f'fixture_{index}' for index in range(6)],
+            'calibration_pairs': [[f'fixture_{index}', f'fixture_{index + 1}'] for index in (0, 2, 4)],
+            'basis': 'coordinate', 'probe_count': 64, 'probe_seed': 130013,
             'coefficients': {'anchor': .4, 'contrast': .2},
             'gradient_diagnostics': {'groups': {'global': {'norms': {'native': 10., 'anchor': 2.5, 'contrast': 2.5}}}}}
 
@@ -205,6 +207,106 @@ def test_calibration_is_independent_and_restores_model_sampler_and_rng(monkeypat
     assert record['coefficients']['contrast'] == pytest.approx(.05 * norms['native'] / norms['contrast'])
     assert all(value > 0 for value in norms.values())
     provider.set_finite_observation_calibration(record)
+
+
+@pytest.mark.parametrize(('field', 'changed'), [
+    ('basis', 'tensor_hats'), ('probe_count', 32), ('probe_count', 64.),
+    ('probe_seed', 130014), ('probe_seed', 130013.),
+    ('calibration_case_ids', ['fixture_1', 'fixture_0', 'fixture_2', 'fixture_3', 'fixture_4', 'fixture_5']),
+    ('calibration_pairs', [['fixture_0', 'fixture_2'], ['fixture_1', 'fixture_3'], ['fixture_4', 'fixture_5']]),
+])
+def test_calibration_rejects_a_different_observation_identity_without_changing_state(field, changed):
+    _, provider = _build()
+    before = copy.deepcopy(provider.training_state_dict())
+    record = _calibration()
+    record[field] = changed
+    with pytest.raises(ValueError, match=field):
+        provider.set_finite_observation_calibration(record)
+    assert provider.training_state_dict() == before
+
+
+def _build_with_source_definition(source, *, basis='coordinate'):
+    recipe = _recipe()
+    recipe['finite_observations'].update(definitions_path=str(source), basis=basis)
+    model, provider = build_observation_response_task(recipe, device='cpu')
+    calibration = _calibration()
+    calibration['basis'] = basis
+    provider.set_finite_observation_calibration(calibration)
+    return model, provider
+
+
+def test_different_basis_reuses_exact_source_maps_and_records_effective_overrides(tmp_path):
+    source = tmp_path / 'shared_observations.json'
+    _, coordinate = _build_with_source_definition(source)
+    original_pointer = coordinate.write_finite_observation_definitions(tmp_path / 'coordinate')
+    source_before = source.read_bytes()
+    coordinate_path = tmp_path / 'coordinate/configs/finite_observation_objective.json'
+    pointer_before = coordinate_path.read_bytes()
+    assert 'effective_source_basis_overrides' not in original_pointer
+    coordinate.write_finite_observation_definitions(tmp_path / 'coordinate')
+    assert coordinate_path.read_bytes() == pointer_before
+
+    _, hats = _build_with_source_definition(source, basis='tensor_hats')
+    pointer = hats.write_finite_observation_definitions(tmp_path / 'hats')
+    assert source.read_bytes() == source_before
+    assert pointer['objective']['basis'] == 'tensor_hats'
+    saved = json.loads(source_before)
+    overrides = pointer['effective_source_basis_overrides']
+    assert len(overrides) == len(saved['scenes'])
+    for override, scene in zip(overrides, saved['scenes']):
+        assert override['scene_id'] == scene['scene_id']
+        assert override['families'] == [
+            {'name': family['name'], 'actual_basis': 'tensor_hats',
+             'out_of_frame_count': family['out_of_frame_count']}
+            for family in scene['families']]
+    hats_path = tmp_path / 'hats/configs/finite_observation_objective.json'
+    hats_before = hats_path.read_bytes()
+    hats.write_finite_observation_definitions(tmp_path / 'hats')
+    assert hats_path.read_bytes() == hats_before and source.read_bytes() == source_before
+
+
+@pytest.mark.parametrize('field', ['row_ids', 'coordinates', 'measures', 'extraction', 'family_weights', 'frame'])
+def test_different_basis_cannot_reuse_changed_physical_source_definitions(tmp_path, field):
+    source = tmp_path / 'shared_observations.json'
+    _, coordinate = _build_with_source_definition(source)
+    coordinate.write_finite_observation_definitions(tmp_path / 'coordinate')
+    changed = json.loads(source.read_text())
+    family = changed['scenes'][0]['families'][0]
+    if field == 'row_ids':
+        family['row_ids'][0] = 'different source row'
+    elif field == 'coordinates':
+        family['coordinates'][0][0] += .125
+    elif field == 'measures':
+        family['measures'][0] += .125
+    elif field == 'extraction':
+        family['extraction']['coefficients'][0] += .125
+    elif field == 'family_weights':
+        changed['family_weights']['field_0'] += .125
+    else:
+        family['frame_definition']['upper'][0] += .125
+    source.write_text(json.dumps(changed))
+    before = source.read_bytes()
+    _, hats = _build_with_source_definition(source, basis='tensor_hats')
+    with pytest.raises(ValueError, match='Saved finite probe IDs'):
+        hats.write_finite_observation_definitions(tmp_path / 'hats')
+    assert source.read_bytes() == before
+    assert not (tmp_path / 'hats/configs/finite_observation_objective.json').exists()
+
+
+def test_basis_override_records_changed_out_of_frame_count_and_checks_source_count():
+    source = {'scenes': [{'scene_id': 'scene', 'families': [{
+        'name': 'field', 'coordinates': [[2., .5]],
+        'frame_definition': {'lower': [0., 0.], 'upper': [1., 1.]},
+        'actual_basis': 'constant', 'out_of_frame_count': 0}]}]}
+    current = copy.deepcopy(source)
+    current['scenes'][0]['families'][0].update(actual_basis='tensor_hats', out_of_frame_count=1)
+    assert _source_basis_overrides(source, current) == [{'scene_id': 'scene', 'families': [
+        {'name': 'field', 'actual_basis': 'tensor_hats', 'out_of_frame_count': 1}]}]
+    assert _source_basis_overrides(current, source) == [{'scene_id': 'scene', 'families': [
+        {'name': 'field', 'actual_basis': 'constant', 'out_of_frame_count': 0}]}]
+    current['scenes'][0]['families'][0]['out_of_frame_count'] = 2
+    with pytest.raises(ValueError, match='Saved finite probe IDs'):
+        _source_basis_overrides(current, source)
 
 
 def test_recorded_columns_and_loss_order_are_stable_on_saved_definition_reload(tmp_path):

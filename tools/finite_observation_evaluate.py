@@ -428,6 +428,9 @@ def main(argv=None):
     parser.add_argument('--query-tile-size', type=int, default=1024)
     parser.add_argument('--basis', choices=('coordinate', 'constant', 'tensor_hats'),
                         help='Override the saved finite-observation basis for this review')
+    parser.add_argument('--additional-basis', action='append', default=[],
+                        choices=('coordinate', 'constant', 'tensor_hats'),
+                        help='Also reduce these bases from the same predictions; no additional inference.')
     parser.add_argument('--export-cases', default='', help='At most two case IDs from the selected panel')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
@@ -444,6 +447,8 @@ def main(argv=None):
     basis = args.basis or finite.get('basis') or recipe.get('finite_observations', {}).get('basis', 'coordinate')
     if basis not in ('coordinate', 'constant', 'tensor_hats'):
         raise ValueError('The saved finite-observation basis is unsupported.')
+    if len(set(args.additional_basis)) != len(args.additional_basis) or basis in args.additional_basis:
+        raise ValueError('Additional bases must be distinct from each other and the primary review basis.')
     if args.assessment9:
         cases, pairs = tuple(ASSESSMENT9_CASES), tuple(ASSESSMENT9_PAIRS)
         split, pair_source, named_panel = 'validation', 'declared historically exposed assessment9 pairs', False
@@ -496,12 +501,21 @@ def main(argv=None):
     for mode in ('full', 'restricted'):
         observer = ThermalFiniteObservationObserver(binding, model, cases, pairs, basis=basis,
             expected_family_scales=saved_identity_verification['family_scales'])
+        extra_observers = {name: ThermalFiniteObservationObserver(binding, model, cases, pairs, basis=name,
+            expected_family_scales=saved_identity_verification['family_scales']) for name in args.additional_basis}
+        def observe(case_id, prediction, batch):
+            observer(case_id, prediction, batch)
+            for extra in extra_observers.values():
+                extra(case_id, prediction, batch)
         destination = args.output.with_name(f'{args.output.stem}_{mode}{args.output.suffix}')
         native = evaluate_field_response_panel(model, provider, epoch=int(saved['epoch']), split=split,
             case_ids=cases, pairs=pairs, mode=mode, export_cases=exports, output=destination,
             include_thermal_functionals=True, local_contrast_diagnostics=True, recipe=evaluation_recipe,
-            case_observer=observer, include_triple_contrasts=False)
+            case_observer=observe, include_triple_contrasts=False)
         views[mode] = {'native_and_natural_response': native, 'finite_observations': observer.finish()}
+        if extra_observers:
+            views[mode]['additional_finite_observations'] = {name: extra.finish()
+                                                           for name, extra in extra_observers.items()}
     result = {'schema': 'thermal_finite_observation_review_v1', 'checkpoint': str(args.checkpoint.resolve()),
         'epoch': int(saved['epoch']), 'dataset_path': str(provider.data_path), 'case_ids': list(cases),
         'case_count': len(cases), 'training_membership_count': len(provider.training_case_ids),

@@ -42,7 +42,39 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--fresh-epoch-zero', action='store_true')
+    parser.add_argument('--recalibrate-finite-from-epoch-zero', type=Path,
+                        help='Create a fresh finite-objective comparison from a literal saved zero state.')
     args = parser.parse_args(argv)
+    if args.recalibrate_finite_from_epoch_zero is not None:
+        if args.source is not None or args.fresh_epoch_zero:
+            raise ValueError('Finite recalibration is separate from fresh initialization and historical calibration.')
+        recipe = json.loads(args.recipe.read_text())
+        if recipe.get('training_profile') != 'observation_response' or 'finite_observations' not in recipe:
+            raise ValueError('Finite recalibration requires a finite-observation recipe.')
+        if args.output.exists():
+            raise FileExistsError('Preserve the existing zero state; choose a new comparison output.')
+        if 'storage' in recipe:
+            _ensure_workspace_storage_bindings()
+            storage = verify_storage(recipe, output=args.output, estimated_bytes=1024**3,
+                                     peak_temporary_bytes=1024**3)
+        else:
+            storage = {}
+        from relation_anchored_train import engine_for
+        from honf_runtime.coupled_initialization import recalibrate_finite_epoch_zero
+        from honf_runtime.unified_training import _atomic_torch_save
+
+        source_path = args.recalibrate_finite_from_epoch_zero.expanduser().resolve(strict=True)
+        source = load_trusted_checkpoint(source_path, map_location='cpu')
+        model, provider = build(recipe, device=args.device)
+        payload = recalibrate_finite_epoch_zero(model, provider, engine_for(recipe, device=args.device),
+                                               source, source_checkpoint=source_path)
+        _atomic_torch_save(args.output, payload)
+        print(json.dumps({'output': str(args.output.resolve()), 'source': str(source_path),
+                          'epoch': 0, 'optimizer_updates': 0,
+                          'finite_coefficients': payload['finite_calibration']['coefficients'],
+                          'basis': payload['finite_calibration']['basis'],
+                          'free_bytes_before': storage.get('free_bytes_before')}))
+        return 0
     if args.fresh_epoch_zero:
         if args.source is not None:
             raise ValueError('A fresh epoch-zero state cannot consume a source checkpoint.')

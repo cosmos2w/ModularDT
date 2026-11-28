@@ -169,6 +169,8 @@ def test_generic_finite_only_next_draw_uses_native_sampler_and_rechecks_saved_ro
     model, provider = attach_finite_observation_task(recipe, model, provider, binding)
     calibration = {'schema': 'finite_observation_calibration_v1', 'epoch': 0,
                    'calibration_case_ids': ['fixture_0', 'fixture_1'],
+                   'calibration_pairs': [['fixture_0', 'fixture_1']],
+                   'basis': 'coordinate', 'probe_count': 64, 'probe_seed': 130013,
                    'coefficients': {'anchor': .1, 'contrast': .05},
                    'gradient_diagnostics': {'groups': {'global': {'norms': {'native': 1., 'anchor': 1., 'contrast': 1.}}}}}
     provider.set_finite_observation_calibration(calibration)
@@ -196,6 +198,36 @@ def test_generic_finite_only_next_draw_uses_native_sampler_and_rechecks_saved_ro
         source.write_text(json.dumps(changed))
         with pytest.raises(AssertionError, match='Rebuilt finite probe IDs'):
             recovery._sample_worker(run, tmp_path / 'different.json')
+
+
+def test_rebuilt_finite_scenes_require_recorded_effective_basis_overrides(tmp_path):
+    from honf_runtime.observation_response_task import build_observation_response_task
+
+    source = tmp_path / 'shared_observations.json'
+    recipe = {'dataset': 'analytic_fixture', 'seed': 7, 'architecture': 'relation_anchored',
+              'total_epochs': 2, 'microbatch_size': 2, 'effective_batch_size': 2,
+              'fixture': {'output_dim': 7, 'finite_only_binding': True,
+                          'native_sampling_law': 'weighted_with_replacement', 'native_draw_count': 8},
+              'finite_observations': {'variant': 'contrasts', 'native_sampling': 'native',
+                                      'definitions_path': str(source),
+                                      'calibration_case_ids': ['fixture_0', 'fixture_1']}}
+    _, coordinate = build_observation_response_task(recipe, device='cpu')
+    coordinate.write_finite_observation_definitions(tmp_path / 'coordinate')
+    source_before = source.read_bytes()
+    hats_recipe = copy.deepcopy(recipe)
+    hats_recipe['finite_observations']['basis'] = 'tensor_hats'
+    _, hats = build_observation_response_task(hats_recipe, device='cpu')
+    pointer = hats.write_finite_observation_definitions(tmp_path / 'hats')
+    saved = json.loads(source_before)
+    overrides = pointer['effective_source_basis_overrides']
+    assert recovery._check_rebuilt_finite_scenes(hats, saved, overrides)['saved_and_rebuilt_definitions_equal']
+    with pytest.raises(AssertionError, match='Rebuilt finite probe IDs'):
+        recovery._check_rebuilt_finite_scenes(hats, saved)
+    changed = copy.deepcopy(overrides)
+    changed[0]['families'][0]['out_of_frame_count'] += 1
+    with pytest.raises(AssertionError, match='Rebuilt finite probe IDs'):
+        recovery._check_rebuilt_finite_scenes(hats, saved, changed)
+    assert source.read_bytes() == source_before
 
 
 def test_recovery_recipe_supports_legacy_and_finite_only_horizons():
