@@ -98,6 +98,7 @@ def render_donor_services(scenes: list[OrganizationScene], output: Path, *,
     import matplotlib.pyplot as plt
     from matplotlib.colors import Normalize
     from matplotlib.lines import Line2D
+    from matplotlib.ticker import FormatStrFormatter, MaxNLocator
 
     selection = select_service_members(scenes, per_role=per_role)
     apply_style()
@@ -175,6 +176,9 @@ def render_donor_services(scenes: list[OrganizationScene], output: Path, *,
                    ncol=len(handles), frameon=False, fontsize=14 if single else 10)
         cax = fig.add_axes([.12, .075, .36, .018])
         cb = fig.colorbar(plt.cm.ScalarMappable(norm=c_norm, cmap=c_cmap), cax=cax, orientation="horizontal")
+        cb.locator = MaxNLocator(nbins=4)
+        cb.formatter = FormatStrFormatter("%.3g")
+        cb.update_ticks()
         cb.set_label("E directory weight" if narrow_comparison else "Prepared directory weight · E services", fontsize=14 if single else 10)
         cb.ax.tick_params(labelsize=12 if single else 10)
         if present_routes:
