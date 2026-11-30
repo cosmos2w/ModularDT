@@ -42,9 +42,13 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--fresh-epoch-zero', action='store_true')
+    parser.add_argument('--skip-unused-calibration', action='store_true',
+                        help='Fresh native-only initialization without unused auxiliary gradient calibration.')
     parser.add_argument('--recalibrate-finite-from-epoch-zero', type=Path,
                         help='Create a fresh finite-objective comparison from a literal saved zero state.')
     args = parser.parse_args(argv)
+    if args.skip_unused_calibration and not args.fresh_epoch_zero:
+        parser.error('--skip-unused-calibration requires --fresh-epoch-zero')
     if args.recalibrate_finite_from_epoch_zero is not None:
         if args.source is not None or args.fresh_epoch_zero:
             raise ValueError('Finite recalibration is separate from fresh initialization and historical calibration.')
@@ -97,12 +101,13 @@ def main(argv=None):
 
         model, provider = build(recipe, device=args.device)
         engine = engine_for(recipe, device=args.device)
-        payload = prepare_epoch_zero(model, provider, engine)
+        payload = prepare_epoch_zero(model, provider, engine,
+                                    skip_unused_calibration=args.skip_unused_calibration)
         _atomic_torch_save(args.output, payload)
         print(json.dumps({'output': str(args.output.resolve()), 'epoch': 0, 'optimizer_updates': 0,
                           'coefficient': (payload['calibration']['coefficient']
                                           if payload['calibration'] is not None else None),
-                          'finite_coefficients': payload.get('finite_calibration', {}).get('coefficients'),
+                          'finite_coefficients': (payload.get('finite_calibration') or {}).get('coefficients'),
                           'free_bytes_before': storage.get('free_bytes_before')}))
         return 0
     if args.source is None:

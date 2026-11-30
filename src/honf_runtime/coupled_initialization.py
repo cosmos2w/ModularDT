@@ -78,8 +78,22 @@ def common_contract(model, provider, engine):
             'horizon': config.total_epochs}
 
 
-def prepare_epoch_zero(model, provider, engine):
+def _require_native_only(provider):
+    """Reject omitted calibration when an auxiliary objective consumes it."""
+    observation = provider.identity_payload().get('observation_response', {})
+    if (callable(getattr(provider, 'calibrate_coupled_native', None))
+            and (observation.get('variant') != 'native_control'
+                 or observation.get('response_update_scope', 'disabled') != 'disabled')):
+        raise ValueError('Skipping auxiliary calibration requires a native-control objective.')
+    finite = getattr(provider, 'finite_observation_spec', None)
+    if finite is not None and finite.get('variant', 'contrasts') != 'disabled':
+        raise ValueError('Skipping auxiliary calibration requires disabled finite observations.')
+
+
+def prepare_epoch_zero(model, provider, engine, *, skip_unused_calibration=False):
     """Create a calibration and snapshot without an optimizer update or clock advance."""
+    if skip_unused_calibration:
+        _require_native_only(provider)
     contract = common_contract(model, provider, engine)
     core = getattr(model, 'core', model)
     clocks = {name: int(getattr(core, name, 0)) for name in ('_joint_epoch', '_joint_update_index')}
@@ -92,15 +106,15 @@ def prepare_epoch_zero(model, provider, engine):
     rng_before = capture_rng_state()
     finite = callable(getattr(provider, 'calibrate_finite_observations', None))
     calibrate_native = getattr(provider, 'calibrate_coupled_native', None)
-    calibration = calibrate_native(model) if callable(calibrate_native) else None
-    finite_calibration = provider.calibrate_finite_observations(model) if finite else None
+    calibration = calibrate_native(model) if callable(calibrate_native) and not skip_unused_calibration else None
+    finite_calibration = provider.calibrate_finite_observations(model) if finite and not skip_unused_calibration else None
     if (not _same(model_before, model.state_dict()) or not _same(provider_before, provider.training_state_dict())
             or not _same(rng_before, capture_rng_state()) or not _same(optimizer_state, named_optimizer_state(model, optimizer))
             or any(int(getattr(core, name, 0)) != value for name, value in clocks.items())):
         raise RuntimeError('Epoch-zero calibration changed initialized model, optimizer, provider, RNG or clocks.')
     if calibration is not None:
         provider.set_coupled_calibration(calibration)
-    if finite:
+    if finite_calibration is not None:
         provider.set_finite_observation_calibration(finite_calibration)
     observation = contract['provider'].get('observation_response', {})
     result = {'schema': 'native_observation_epoch_zero_v2' if finite else 'coupled_native_epoch_zero_v1',
@@ -118,6 +132,8 @@ def prepare_epoch_zero(model, provider, engine):
     if finite:
         result['provider_training_state'] = provider.native_epoch_zero_state()
         result['finite_calibration'] = finite_calibration
+    if skip_unused_calibration:
+        result['unused_calibration_skipped'] = True
     return result
 
 
@@ -133,11 +149,13 @@ def _apply_epoch_zero(model, provider, engine, payload, *, restore_finite_calibr
         saved_contract['provider'] = _initial_provider_identity(saved_contract['provider'])
     if not _same(saved_contract, common_contract(model, provider, engine)):
         raise ValueError('Epoch-zero native cohort, model, objective, sampling or optimizer contract differs.')
+    if payload.get('unused_calibration_skipped'):
+        _require_native_only(provider)
     model.load_state_dict(payload['model_state_dict'], strict=True)
     finite = callable(getattr(provider, 'set_finite_observation_calibration', None))
     if payload['schema'] == 'native_observation_epoch_zero_v2' and finite:
         provider.load_native_epoch_zero_state(payload['provider_training_state'])
-        if restore_finite_calibration:
+        if restore_finite_calibration and payload['finite_calibration'] is not None:
             provider.set_finite_observation_calibration(payload['finite_calibration'])
     else:
         provider.load_training_state_dict(payload['provider_training_state'])

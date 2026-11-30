@@ -51,7 +51,8 @@ def model_family(name: str) -> ModelFamily:
 
 def relation_anchored_config(name: str, base_model_config: Mapping[str, Any], *,
                              input_dataset: str = "native_records", query_tile_size: int = 256,
-                             retained_mass: float = 0.95, ee_initial_tau: float = 1.4907824993133545) -> dict[str, Any]:
+                             retained_mass: float = 0.95, ee_initial_tau: float = 1.4907824993133545,
+                             environment_read_statistic: str = "count_normalized_entropy") -> dict[str, Any]:
     """Create a fresh detail-preserving configuration for either anchored family.
 
     The base is the case-independent content core configuration. Case adapters
@@ -78,6 +79,8 @@ def relation_anchored_config(name: str, base_model_config: Mapping[str, Any], *,
                   ee_gate_mode="relative_quadratic", ee_initial_tau=ee_initial_tau)
     if family == "relation_anchored_active":
         config["access_measure"] = "active_domain"
+    if environment_read_statistic != "count_normalized_entropy":
+        config["environment_read_statistic"] = environment_read_statistic
     cls.validate_config(config)
     return config
 

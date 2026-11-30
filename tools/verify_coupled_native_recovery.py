@@ -285,6 +285,9 @@ def _check_runs(uninterrupted, resumed, interrupted_checkpoint):
     for key in keys:
         if not _same(left[key], right[key]):
             raise AssertionError(f'Fresh-process continuation changed {key}.')
+    for key in ('recipe', 'provider_identity'):
+        if not _same(left['experiment_identity'].get(key), right['experiment_identity'].get(key)):
+            raise AssertionError(f'Fresh-process continuation changed {key}, including saved normalization.')
     definitions = []
     for run in (uninterrupted, resumed):
         definitions.append(json.loads((run / 'configs/metric_definitions.json').read_text(encoding='utf-8')))
@@ -321,6 +324,7 @@ def _check_runs(uninterrupted, resumed, interrupted_checkpoint):
                 raise AssertionError(f'Missing training curve {run / "plots/training" / name}.')
     return {'completed_epochs_per_lineage': 2, 'charged_training_epochs': 4,
             'checkpoint_state_equal': list(keys), 'interrupted_epoch_one_checkpoint_preserved': True,
+            'recipe_and_provider_normalization_equal': True,
             'recorded_columns_and_losses_equal': True, 'validation_equal': True,
             'elapsed_and_cache_work_excluded': sorted(volatile), **finite_results}
 

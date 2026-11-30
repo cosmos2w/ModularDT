@@ -86,6 +86,24 @@ def test_public_loader_rejects_noninverse_and_incomplete_checkpoints(tmp_path: P
         HierarchicalInverseDesigner.load(incomplete)
 
 
+@pytest.mark.parametrize("version", [None, 0, 2, 99])
+def test_checkpoint_loaders_agree_on_unsupported_versions(tmp_path: Path, version) -> None:
+    designer = _designer()
+    payload = {
+        "checkpoint_schema_name": "honf_hierarchical_inverse",
+        "model_config": designer.model_config,
+        "model_state_dict": designer.state_dict(),
+        "provenance": _provenance(),
+    }
+    if version is not None:
+        payload["checkpoint_schema_version"] = version
+    destination = tmp_path / "unsupported_version.pt"
+    torch.save(payload, destination)
+    for loader in (HierarchicalInverseDesigner.load, load_inverse_checkpoint):
+        with pytest.raises(ValueError, match="Unsupported inverse checkpoint schema version"):
+            loader(destination)
+
+
 def test_missing_and_explicit_indexed_modes_have_identical_state_and_outputs() -> None:
     base = {
         "num_edges": 3,

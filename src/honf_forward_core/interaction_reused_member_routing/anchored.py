@@ -143,6 +143,59 @@ class AnchoredRoleRead:
     strength: Tensor
     context_before_strength: Tensor | None
     context: Tensor | None
+    access_prior_agreement: Tensor | None = None
+
+
+_ENVIRONMENT_READ_STATISTICS = ("count_normalized_entropy", "access_prior_agreement")
+
+
+def _normalized_log_positive_prior(prior: Tensor, group: Tensor | None = None,
+                                   group_count: int | None = None) -> Tensor:
+    """Normalize positive priors without subtracting large, nearly equal logs.
+
+    Combining the normalization in log space also combines its gradients before
+    the raw prior logarithm's backward division, preserving representable zero
+    derivatives at agreement even when the priors are subnormal.
+    """
+    positive = prior > 0
+    safe_prior = torch.where(prior > 0, prior, torch.ones_like(prior))
+    log_prior = safe_prior.log()
+    masked = torch.where(positive, log_prior, torch.full_like(log_prior, -torch.inf))
+    if group is None:
+        if prior.shape[-1] == 0:
+            return prior
+        maximum = masked.amax(-1, keepdim=True)
+        maximum = torch.where(torch.isfinite(maximum), maximum, torch.zeros_like(maximum))
+        shifted = torch.where(positive, log_prior - maximum, torch.zeros_like(log_prior))
+        total = (torch.exp(shifted) * positive.to(prior.dtype)).sum(-1, keepdim=True)
+        log_total = torch.where(total > 0, total, torch.ones_like(total)).log()
+        log_q = shifted - log_total
+    else:
+        maximum = prior.new_full((group_count,), -torch.inf).scatter_reduce(
+            0, group, masked, reduce="amax", include_self=True)
+        maximum = torch.where(torch.isfinite(maximum), maximum, torch.zeros_like(maximum))
+        shifted = torch.where(positive, log_prior - maximum[group], torch.zeros_like(log_prior))
+        scaled = torch.exp(shifted) * positive.to(prior.dtype)
+        total = prior.new_zeros(group_count).index_add(0, group, scaled)
+        log_total = torch.where(total > 0, total, torch.ones_like(total)).log()
+        log_q = shifted - log_total[group]
+    return torch.where(positive, log_q, torch.zeros_like(log_q))
+
+
+def _prior_agreement_terms(probabilities: Tensor, log_q: Tensor) -> Tensor:
+    """KL uses actual executed p, including historical probability floors."""
+    log_p = torch.where(probabilities > 0, probabilities, torch.ones_like(probabilities)).log()
+    return torch.where(probabilities > 0, probabilities * (log_p - log_q),
+                       torch.zeros_like(probabilities))
+
+
+def _agreement_from_kl(kl: Tensor, absolute_terms: Tensor, present: Tensor) -> Tensor:
+    # KL is nonnegative. Remove only a roundoff-sized negative residual; a
+    # substantive violation stays visible as nonfinite rather than being
+    # silently converted into perfect agreement. No device/host synchronization.
+    tolerance = 8 * torch.finfo(kl.dtype).eps * (1 + absolute_terms)
+    nonnegative = torch.where(kl >= -tolerance, kl.clamp_min(0), torch.full_like(kl, torch.nan))
+    return torch.where(present, torch.exp(-nonnegative), torch.zeros_like(kl))
 
 
 def _validate_measure(value: Tensor, shape: tuple[int, ...], name: str) -> None:
@@ -428,6 +481,7 @@ def anchored_row_read(
     *,
     score_calibration: str = "inherited",
     reduce_values: bool = True,
+    read_statistic: str = "count_normalized_entropy",
 ) -> AnchoredRoleRead:
     """Read one role from one E row using one final p for stats and values.
 
@@ -435,7 +489,8 @@ def anchored_row_read(
     shape ``[Q,S]``. ``access_prior`` and ``candidate`` describe this one
     compiled row and role; values are the corresponding original records.
     The typed gate receives the usual query, p-weighted calibrated score mean,
-    and entropy normalized by the full scene eligible count.
+    and the requested statistic. Core callers opt into prior agreement only
+    for E; the default retains entropy divided by the scene eligible count.
     """
     if raw_scores.ndim != 2:
         raise ValueError("raw_scores must have [Q,S] axes for one anchor row.")
@@ -463,6 +518,8 @@ def anchored_row_read(
         raise ValueError("query_mask must be boolean [Q] on the score device.")
     if score_calibration not in ("inherited", "bounded_tanh"):
         raise ValueError("score_calibration must be 'inherited' or 'bounded_tanh'.")
+    if read_statistic not in _ENVIRONMENT_READ_STATISTICS:
+        raise ValueError("Unsupported anchored read statistic.")
     if isinstance(scene_eligible_count, Tensor):
         if scene_eligible_count.shape not in ((), (queries,)) or scene_eligible_count.device != raw_scores.device:
             raise ValueError("scene_eligible_count must be scalar or [Q] on the score device.")
@@ -509,7 +566,14 @@ def anchored_row_read(
         entropy / eligible_count.clamp_min(2.0).log(),
         torch.zeros_like(entropy),
     )
-    gate_inputs = torch.cat((normalized_query, expectation[:, None], normalized_entropy[:, None]), dim=-1)
+    agreement = None
+    statistic = normalized_entropy
+    if read_statistic == "access_prior_agreement":
+        positive_prior = torch.where(candidate_rows, prior_rows, torch.zeros_like(prior_rows))
+        terms = _prior_agreement_terms(probabilities, _normalized_log_positive_prior(positive_prior))
+        agreement = _agreement_from_kl(terms.sum(-1), terms.abs().sum(-1), has_members[:, 0])
+        statistic = agreement
+    gate_inputs = torch.cat((normalized_query, expectation[:, None], statistic[:, None]), dim=-1)
     gate_logits = typed_gate(gate_inputs)
     if gate_logits.shape != (queries, 2):
         raise ValueError("typed_gate must return two logits per query.")
@@ -535,6 +599,7 @@ def anchored_row_read(
         strength=strength,
         context_before_strength=value_read,
         context=context,
+        access_prior_agreement=agreement,
     )
 
 
@@ -591,7 +656,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                  access_measure: str = "inventory_unit_total",
                  within_role_access_prior: str = "learned",
                  ee_incidence_aggregation: str = "pre_gate",
-                 ee_gate_mode: str = "legacy", ee_initial_tau: float | None = None):
+                 ee_gate_mode: str = "legacy", ee_initial_tau: float | None = None,
+                 environment_read_statistic: str = "count_normalized_entropy"):
         if locator_mode not in ("e_anchor", "local_e_cover"):
             raise ValueError("locator_mode must be 'e_anchor' or 'local_e_cover'.")
         if (isinstance(retained_mass, bool) or not isinstance(retained_mass, (float, int))
@@ -603,6 +669,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             raise ValueError("Unsupported anchored access_measure.")
         if within_role_access_prior not in ("learned", "measure_only"):
             raise ValueError("Unsupported within-role access prior.")
+        if environment_read_statistic not in _ENVIRONMENT_READ_STATISTICS:
+            raise ValueError("Unsupported environment read statistic.")
         if ee_incidence_aggregation not in ("pre_gate", "post_gate"):
             raise ValueError("Unsupported EE incidence aggregation.")
         if ee_gate_mode not in ("legacy", "relative_quadratic", "relative_sigmoid"):
@@ -615,6 +683,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             raise ValueError("Relative EE requires post-gate aggregation and a positive finite initial tau.")
         self.access_measure = access_measure
         self.within_role_access_prior = within_role_access_prior
+        self.environment_read_statistic = environment_read_statistic
         self.ee_incidence_aggregation = ee_incidence_aggregation
         self.ee_gate_mode = ee_gate_mode
         self.ee_initial_tau = ee_initial_tau
@@ -684,6 +753,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             config["access_measure"] = self.access_measure
         if self.within_role_access_prior != "learned":
             config["within_role_access_prior"] = self.within_role_access_prior
+        if self.environment_read_statistic != "count_normalized_entropy":
+            config["environment_read_statistic"] = self.environment_read_statistic
         if self.ee_incidence_aggregation != "pre_gate":
             config["ee_incidence_aggregation"] = self.ee_incidence_aggregation
         if self.ee_gate_mode != "legacy":
@@ -696,9 +767,10 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         config = dict(config)
         required = {"schema", "architecture", "locator_mode", "base_model_config", "input_dataset",
                     "input_capability", "query_tile_size", "retained_mass", "score_calibration"}
-        if (set(config) - {"access_measure", "within_role_access_prior", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau"} != required or config.get("schema") != cls.schema
+        if (set(config) - {"access_measure", "within_role_access_prior", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau", "environment_read_statistic"} != required or config.get("schema") != cls.schema
                 or config.get("access_measure", "inventory_unit_total") not in ("inventory_unit_total", "mean_one", "active_domain")
                 or config.get("within_role_access_prior", "learned") not in ("learned", "measure_only")
+                or config.get("environment_read_statistic", "count_normalized_entropy") not in _ENVIRONMENT_READ_STATISTICS
                 or config.get("ee_incidence_aggregation", "pre_gate") not in ("pre_gate", "post_gate")):
             raise ValueError("R13-8 anchored routing configuration inventory/schema differs.")
         gate_mode = config.get("ee_gate_mode", "legacy")
@@ -746,7 +818,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                    within_role_access_prior=config.get("within_role_access_prior", "learned"),
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
-                   ee_initial_tau=config.get("ee_initial_tau"))
+                   ee_initial_tau=config.get("ee_initial_tau"),
+                   environment_read_statistic=config.get("environment_read_statistic", "count_normalized_entropy"))
 
     @staticmethod
     def _directory_versions(directory: EAccessDirectory) -> tuple[int, ...]:
@@ -1125,6 +1198,14 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                                   (prepared.scene.environment_mask & (prepared.scene.environment_measure > 0)).sum(-1)), -1)
         eligible = scene_count[b].to(scores)
         entropy = torch.where(eligible > 1, entropy / eligible.clamp_min(2).log(), torch.zeros_like(entropy))
+        agreement = None
+        if self.environment_read_statistic == "access_prior_agreement":
+            environment = ~packed["is_module"]
+            log_q = _normalized_log_positive_prior(prior[environment], rid[environment], read_count)
+            terms = _prior_agreement_terms(probabilities[environment], log_q)
+            kl = self._segment_sum(terms, rid[environment], read_count)
+            absolute_terms = self._segment_sum(terms.abs(), rid[environment], read_count)
+            agreement = _agreement_from_kl(kl, absolute_terms, mass.reshape(read_count, 2)[:, 1] > 0)
         evidence = None
         if hasattr(self, "evidence_strength"):
             if self.score_calibration == "inherited":
@@ -1138,7 +1219,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             evidence = evidence.reshape(read_count, 2, 3)
         strength_parts, gate_parts = [], []
         for role_index, role in enumerate(("M", "E")):
-            gate_input = torch.cat((qnorm[b, q], expectation[:, role_index, None], entropy[:, role_index, None]), -1)
+            statistic = agreement if role == "E" and agreement is not None else entropy[:, role_index]
+            gate_input = torch.cat((qnorm[b, q], expectation[:, role_index, None], statistic[:, None]), -1)
             logits = self.typed_read_gates[role](gate_input)
             contrast = logits[:, 0] - logits[:, 1]
             if evidence is not None:
@@ -1245,6 +1327,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                      "anchored_applied_EE": prepared.anchored_applied_EE,
                      "context_M": contexts["M"], "context_E": contexts["E"], "joint_fields": fields}
             trace.update(self._directory_trace(prepared, directory))
+            if agreement is not None:
+                trace["environment_read_statistic"] = self.environment_read_statistic
+                trace["anchor_read_access_prior_agreement_E"] = agreement
             if hyperedge_trace is not None:
                 trace.update(hyperedge_trace)
             if getattr(self, "reader_capability", None) == "all_native":

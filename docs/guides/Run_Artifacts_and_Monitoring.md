@@ -47,6 +47,8 @@ Do not collect default case-order/query-sampling SHA summaries, repeated allocat
 
 A shared recorder needs only to append training scalars, append validation scalars, read recorded history and write small status/events. Objective definitions and naming come from the provider/configuration. Avoid a generalized database, event bus, compression/expansion scheme or new identity-freezing service.
 
+`honf_runtime.scalar_history` owns scalar-table definitions, append/read operations and the existing locked-writer recovery helpers. `honf_runtime.training_output` owns loss-curve rendering, small JSON writes and the historical JSON-history reader/writer; it consumes saved records without running a model. `honf_runtime.unified_training` retains the execution order, objective assembly, checkpoint commits and recovery orchestration. Existing imports of `read_training_history` and the output helpers from `unified_training` remain supported. This module boundary does not migrate a run, change recorded reductions or authorize an output-policy amendment.
+
 ## Saved recording definitions and resume
 
 At run creation, save the explicit ordered training and validation column definitions, including each column's type, units and meaning, as well as the order in which loss components are accumulated. Save these definitions once with the run so a later process can recover the original recording and numerical semantics without depending on incidental mapping iteration order.

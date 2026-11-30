@@ -135,6 +135,13 @@ def test_finite_recovery_compares_state_calibration_and_deterministic_work(tmp_p
         recovery._check_runs(whole, resumed, tmp_path / 'interrupted.pt')
 
 
+def test_recovery_rejects_changed_saved_normalization(tmp_path, monkeypatch):
+    whole, resumed, _, right = _comparison(tmp_path, monkeypatch)
+    right['experiment_identity']['provider_identity']['adapter_state'] = {'scale': 2.}
+    with pytest.raises(AssertionError, match='saved normalization'):
+        recovery._check_runs(whole, resumed, tmp_path / 'interrupted.pt')
+
+
 @pytest.mark.parametrize('changed', ['probe_rows', 'extraction', 'coefficient', 'loss_order'])
 def test_finite_recovery_rejects_changed_saved_semantics(tmp_path, monkeypatch, changed):
     whole, resumed, _, _ = _comparison(tmp_path, monkeypatch)

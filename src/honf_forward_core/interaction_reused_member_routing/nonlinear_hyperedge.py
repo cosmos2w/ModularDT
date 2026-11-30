@@ -95,6 +95,7 @@ class HyperedgeNonlinearReadCore(DetailAnchoredMemberRoutingCore):
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
                    ee_initial_tau=config.get("ee_initial_tau"),
+                   environment_read_statistic=config.get("environment_read_statistic", "count_normalized_entropy"),
                    reader_capability=config.get("reader_capability", "anchored"))
 
     @classmethod

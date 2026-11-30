@@ -342,7 +342,8 @@ def attach_finite_observation_task(recipe, model, provider, binding):
         return work
 
     def finite_observation_components(self, current_model, case_ids, *, read_mode=None,
-                                      native_batch=None, native_predictions=None):
+                                      native_batch=None, native_predictions=None,
+                                      contrast_pairs=None):
         started = time.perf_counter()
         chosen = tuple(scenes[str(case_id)] for case_id in case_ids)
         planned = time.perf_counter()
@@ -353,7 +354,7 @@ def attach_finite_observation_task(recipe, model, provider, binding):
         available = [row.anchor.mean() for row in observations.values() if row.anchor is not None]
         anchor = torch.stack(available).sum() if available else None
         contrasts = []
-        for pair in (*eligible_pairs, *eligible_validation):
+        for pair in ((*eligible_pairs, *eligible_validation) if contrast_pairs is None else contrast_pairs):
             if set(pair) <= set(observations):
                 loss = finite_scene_contrast(observations[pair[0]], observations[pair[1]], configured_weights=weights).loss
                 if loss is None:
@@ -397,13 +398,21 @@ def attach_finite_observation_task(recipe, model, provider, binding):
         if arm != current_model.architecture:
             raise ValueError('Finite validation requires the current joint predictor.')
         values = {'anchor': [], 'contrast': []}
+        anchored = set()
         paired = {case for pair in eligible_validation for case in pair}
         chunks = [*eligible_validation, *((case,) for case in validation_ids if case not in paired)]
         for chunk in chunks:
-            component, _, _ = finite_observation_components(self, current_model, chunk)
-            for name in values:
-                if component[name] is not None:
-                    values[name].append(component[name])
+            # A repeated pair is one explicit contribution per list entry,
+            # while absolute scene error is independent of its pair degree.
+            component, _, observations = finite_observation_components(self, current_model, chunk,
+                contrast_pairs=(chunk,) if len(chunk) == 2 else ())
+            anchors = [row.anchor.mean() for case, row in observations.items()
+                       if case not in anchored and row.anchor is not None]
+            if anchors:
+                values['anchor'].append(torch.stack(anchors).sum())
+            anchored.update(observations)
+            if component['contrast'] is not None:
+                values['contrast'].append(component['contrast'])
         coefficients = state['calibration']['coefficients']
         ramp = min(float(epoch)/50., 1.)
         result = {}
