@@ -83,6 +83,21 @@ The secondary result at **tile 128 with native retention 0.25** reduced median e
 
 The study completed 22 replay epochs without failures and consumed 0.24886 aggregate device-hours including setup, probes, validation, plots and shutdown. An additional seven-output CPU fixture preserved both reader modes, all output components and parameter/coordinate gradients. The active 3000-epoch lineage retained its saved execution policy. These measurements support this execution choice; they do not change global defaults or establish new learned field quality or sustained warm-allocator speed.
 
+## Measured mature R17-4 field-response workload
+
+The R17-16 qualification restored `Local_Field_Response_Train600_R17_4/checkpoints/epoch_3000_model.pt` before each replay. This older joint field-response recipe uses all TRAIN600 cases, paired full/restricted native predictions, twelve separately predicted auxiliary pairs per epoch, the saved absolute/difference calibration, FP32, microbatch 24, effective batch 48 and activation checkpointing. Every case keeps its 1024 native fluid rows and complete extraction dependencies. It is a different workload from the R17-11 example above.
+
+| Checkpointed training tile | Median complete training epoch [range], seconds; three interleaved repeats | Peak allocated / reserved, GiB |
+| --- | --- | --- |
+| 128 | 42.477 [41.732, 42.497] | 2.576 / 5.709 |
+| 512 | 16.026 [15.881, 16.297] | 4.230 / 9.428 |
+
+Tile 512 reduced the measured training-epoch time by 62.27%. These timed regions include the actual native and auxiliary training work and exclude restoration, instrumented tensor comparisons, validation and plotting. The nine-replay qualification process, including the historical absent-multiplier reference, unit-multiplier repeat, warm comparisons and six timed replays, occupied 333.56 seconds including process startup and shutdown. The earlier failed harness attempt is accounted for separately. Actual scheduled validation completed at both tile sizes, with about 37.4 GiB estimated free headroom at tile 512.
+
+The mathematical inputs, physical positions, masks, measures and objective order agreed exactly. The first combined optimizer application agreed within the declared criteria. Later gradients and model/Adam trajectories exceeded componentwise tolerances in both the unchanged repeat and tile 512, with larger later drift for tile 512. An additional no-fitting probe retained fixed source weights on TRAIN60 and the four routine response pairs: the largest native field relative L2 difference was 1.549e-6 for tile 512, compared with 1.406e-6 for the unchanged repeat. Some near-zero components exceeded the physical-output tolerance in both probes; those misses were preserved rather than converted into a bitwise-equivalence claim.
+
+Select checkpointed tile 512 as the common executor for the two explicitly authorized R17-16 children. Preserve the protected parent in place. The replay establishes the measured execution benefit on this recipe; adoption of a learned child still requires its separate matched physical review, and a comparison with the frozen parent also includes the common change in floating-point execution.
+
 ## Retain selected native decoder activations
 
 For a new field-response or observation-response lineage using an anchored core, `execution_config.native_retention_fraction` selects the fraction of native decoder tiles whose activations remain available for backward. The default is zero, which retains the existing checkpointed execution. `tools/relation_anchored_train.py fit --recipe <recipe.json> --native-retention-fraction 0.25 ...` supplies the same runtime setting and saves it in the resolved configuration. Reload that saved configuration when resuming. Device selection and allocator limits remain runtime arguments.
