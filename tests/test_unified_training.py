@@ -108,6 +108,42 @@ class _GuardedToyProvider(_ToyProvider):
         return {**super().reduce_native_metrics(records), "response_guard_max_ratio": 0.9}
 
 
+def test_validation_raw_auxiliary_diagnostic_reuses_terms_and_preserves_state():
+    class Provider(_ToyProvider):
+        def __init__(self):
+            super().__init__()
+            self.counter = 9
+            self.auxiliary_calls = 0
+
+        def training_state_dict(self):
+            return {"counter": self.counter}
+
+        def load_training_state_dict(self, state):
+            self.counter = state["counter"]
+
+        def validation_auxiliary_terms(self, model, *, epoch, arm):
+            self.auxiliary_calls += 1
+            self.counter += 1
+            torch.rand(1)
+            return {"response/difference": LossTerm(model.weight.sum() * 0 + 7, 2, 0)}
+
+        def validation_auxiliary_diagnostic_values(self, terms):
+            term = terms["response/difference"]
+            return {"response_difference_raw": float(term.numerator) / term.denominator}
+
+    provider = Provider()
+    engine = TrainingEngine(EngineConfig(seed=0, microbatch_cases=2, effective_cases=4,
+        total_epochs=10, training_mode="joint"), device="cpu")
+    model = nn.Linear(1, 1)
+    rng = torch.get_rng_state().clone()
+    result = engine._evaluate(model, provider, "joint", "joint", 1)
+    assert result["validation_loss_terms"]["response/difference"] == 0
+    assert result["validation_diagnostics"] == {"response_difference_raw": 3.5}
+    assert provider.auxiliary_calls == 1
+    assert provider.counter == 9
+    assert torch.equal(torch.get_rng_state(), rng)
+
+
 def test_validation_loss_allows_empty_mask_in_one_batch():
     class Provider(_ToyProvider):
         def validation_loss_terms(self, predictions, targets, auxiliary_state, *, batch, arm):

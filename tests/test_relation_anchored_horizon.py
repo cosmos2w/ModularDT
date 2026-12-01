@@ -381,7 +381,8 @@ def test_field_response_formal_extension_preserves_scientific_identity_and_rejec
     assert _resume_identity_amendment(new, new, allow_horizon_extension=True) is None
 
 
-def test_field_response_cli_extension_reuses_saved_horizon_and_sampler(tmp_path, monkeypatch):
+@pytest.mark.parametrize('branch_parent', [None, {}])
+def test_field_response_cli_extension_reuses_saved_horizon_and_sampler(tmp_path, monkeypatch, branch_parent):
     import json
     from types import SimpleNamespace
     import tools.relation_anchored_train as cli
@@ -391,7 +392,8 @@ def test_field_response_cli_extension_reuses_saved_horizon_and_sampler(tmp_path,
     old['recipe']['thermal_field_response'] = {'variant': 'field_response'}
     old['recipe']['thermal_state_response'] = {'enabled': False}
     recipe = tmp_path/'recipe.json'; recipe.write_text(json.dumps(old['recipe'], sort_keys=True))
-    checkpoint = {'epoch': 100, 'experiment_identity': old, 'provider_training_state': {'field_response': {'calibration': .4}}}
+    checkpoint = {'epoch': 100, 'experiment_identity': old, 'branch_parent': branch_parent,
+                  'provider_training_state': {'field_response': {'calibration': .4}}}
     provider = SimpleNamespace(); model = object(); calls = []
     monkeypatch.setattr(cli, 'resolve_checkpoint', lambda *args: tmp_path/'latest.pt')
     monkeypatch.setattr(cli, 'load_trusted_checkpoint', lambda *args, **kwargs: checkpoint)
@@ -412,3 +414,34 @@ def test_field_response_cli_extension_reuses_saved_horizon_and_sampler(tmp_path,
     recipe.write_text(json.dumps(changed))
     with pytest.raises(ValueError, match='recipe differs'):
         cli.main(args)
+
+
+def test_field_response_child_cli_ordinary_resume_uses_its_saved_horizon(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import tools.relation_anchored_train as cli
+    from honf_runtime.unified_training import _engine_config_payload
+    identity, _ = native_pair_formal_identities()
+    recipe = identity['recipe']
+    recipe['training_profile'] = 'field_response'
+    recipe['thermal_field_response'] = {'variant': 'field_response', 'difference_contribution_multiplier': 0.}
+    recipe['thermal_state_response'] = {'enabled': False}
+    identity['engine_config'] = _engine_config_payload(cli.engine_for(recipe, device='cpu', execution_horizon=3500).config)
+    checkpoint = {'epoch': 3000, 'experiment_identity': identity, 'branch_parent': {'kind':'field_response_child'}}
+    path = tmp_path/'recipe.json'
+    path.write_text(json.dumps(recipe, sort_keys=True))
+    provider, model, calls = SimpleNamespace(), object(), []
+    monkeypatch.setattr(cli, 'resolve_checkpoint', lambda *args: tmp_path/'latest.pt')
+    monkeypatch.setattr(cli, 'load_trusted_checkpoint', lambda *args, **kwargs: checkpoint)
+    monkeypatch.setattr(cli, 'build', lambda recipe, *, device, resume_payload: (model, provider))
+    monkeypatch.setattr(cli, 'bind_training_budget', lambda *args: None)
+    monkeypatch.setattr(cli, 'prepare_profile_fit', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli.TrainingEngine, 'fit', lambda engine, *args, **kwargs: calls.append((engine.config, kwargs)) or {})
+    args = ['fit','--recipe',str(path),'--output',str(tmp_path/'run'),'--device','cpu',
+            '--resume','latest','--stop-after','3100']
+    assert cli.main(args) == 0
+    assert calls[-1][0].total_epochs == provider._round6_sampling_epoch_limit == 3500
+    assert calls[-1][1]['identity']['recipe'] == recipe
+    assert not calls[-1][1]['allow_horizon_extension']
+    with pytest.raises(ValueError, match='saved execution horizon'):
+        cli.main(args[:-1]+['3501'])

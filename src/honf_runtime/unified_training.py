@@ -3148,6 +3148,18 @@ class TrainingEngine:
                     if denominator <= 0 or not math.isfinite(numerator) or not math.isfinite(weight):
                         raise ValueError(f"Auxiliary validation loss {name!r} has invalid values.")
                     loss_totals[name] = {"numerator": numerator, "denominator": denominator, "weight": weight}
+                auxiliary_diagnostics = getattr(provider, "validation_auxiliary_diagnostic_values", None)
+                if callable(auxiliary_diagnostics):
+                    diagnostics = auxiliary_diagnostics(terms)
+                    if not isinstance(diagnostics, Mapping):
+                        raise TypeError("Auxiliary validation diagnostics must return a mapping.")
+                    values = {}
+                    for name, value in diagnostics.items():
+                        numeric = float(value)
+                        if not isinstance(name, str) or not name or not math.isfinite(numeric):
+                            raise ValueError("Auxiliary validation diagnostics need finite values and nonempty names.")
+                        values[name] = numeric
+                    result["validation_diagnostics"] = values
             extra_metrics = getattr(provider, "extra_validation_metrics", None)
             if callable(extra_metrics):
                 result.update(extra_metrics(model, arm, validation_phase))
@@ -3224,6 +3236,7 @@ class TrainingEngine:
         identity: Mapping[str, Any],
         arm: str,
         stop_after: int,
+        review_terminal_epoch: bool = True,
         optimizer_seed: Mapping[str, Any] | None = None,
         resume_checkpoint: str | Path | None = None,
         branch_from_checkpoint: str | Path | None = None,
@@ -3251,7 +3264,14 @@ class TrainingEngine:
         relation_guided_transfer: Mapping[str, Any] | None = None,
         joint_member_routing_transfer: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Fit one warmup or arm segment and save exact epoch-boundary state."""
+        """Fit one warmup or arm segment and save exact epoch-boundary state.
+
+        Disabling the automatic terminal review retains scheduled reviews and
+        clean-stop reviews. This supports a normal process pause when checking
+        recovery against an uninterrupted run with the same validation cadence.
+        """
+        if type(review_terminal_epoch) is not bool:
+            raise ValueError("review_terminal_epoch must be boolean.")
 
         output = Path(output_dir).resolve()
         output.mkdir(parents=True, exist_ok=True)
@@ -5074,7 +5094,7 @@ class TrainingEngine:
                 clean_stop_request = _read_clean_stop_request(output, clean_stop_name)
                 clean_stop_requested = clean_stop_request is not None
                 review = (epoch % self.config.monitor_every == 0 or epoch in self.config.monitor_epochs
-                          or epoch == stop_after or clean_stop_requested)
+                          or (epoch == stop_after and review_terminal_epoch) or clean_stop_requested)
                 improved_field = improved_guarded = False
                 if review:
                     validation_started = time.perf_counter()

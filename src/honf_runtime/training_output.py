@@ -257,6 +257,43 @@ def _native_reader_history_intervals(
     return result
 
 
+
+def _field_response_history_intervals(receipt: Mapping[str, Any], metrics_dir: Path) -> list[dict[str, Any]]:
+    """Read objective definitions without describing a response change as reader scheduling."""
+    boundary = receipt.get("inherited_through_epoch")
+    intervals = receipt.get("recording_definition_intervals")
+    if (type(boundary) is not int or boundary < 1 or receipt.get("child_definitions_begin_epoch") != boundary + 1
+            or not isinstance(intervals, list) or len(intervals) < 2):
+        raise ValueError("Invalid field-response objective intervals")
+    result = []
+    expected_start = 1
+    for index, raw in enumerate(intervals):
+        if not isinstance(raw, Mapping):
+            raise ValueError("Invalid field-response objective interval")
+        start, end = raw.get("start_epoch"), raw.get("end_epoch")
+        multiplier, name, stage = (raw.get("difference_contribution_multiplier"),
+                                   raw.get("recording_definitions"), raw.get("objective_stage"))
+        final = index == len(intervals) - 1
+        if (type(start) is not int or start != expected_start or (end is None) != final
+                or (end is not None and (type(end) is not int or end < start))
+                or stage not in ("native_only", "field_response")
+                or (stage == "native_only" and multiplier is not None)
+                or (stage == "field_response" and (type(multiplier) not in (int, float) or multiplier not in (0, 1)))
+                or not isinstance(name, str) or not name
+                or (Path(name).name != name and name != "../configs/metric_definitions.json")):
+            raise ValueError("Invalid or noncontiguous field-response objective interval")
+        path = Path(metrics_dir) / name
+        definitions = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(definitions, Mapping) or not isinstance(definitions.get("terms"), Mapping):
+            raise ValueError(f"Recording definitions must contain loss terms: {path}")
+        result.append({**dict(raw), "definitions": definitions})
+        if end is not None:
+            expected_start = end + 1
+    if result[-2]['end_epoch'] != boundary or result[-1]['start_epoch'] != boundary + 1:
+        raise ValueError("Field-response objective intervals disagree with the parent boundary")
+    return result
+
+
 def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, field_metric: str,
                         loss_metadata: Mapping[str, Mapping[str, str]] | None = None,
                         provider_identity: Mapping[str, Any] | None = None,
@@ -267,16 +304,22 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
     from matplotlib.figure import Figure
 
     metadata_output = output if metadata_output is None else metadata_output
-    receipt_path = metadata_output / "native_reader_branch.json"
-    if history_branch is None and receipt_path.is_file():
-        history_branch = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if history_branch is None:
+        for name in ("native_reader_branch.json", "field_response_branch.json"):
+            receipt_path = metadata_output / name
+            if receipt_path.is_file():
+                history_branch = json.loads(receipt_path.read_text(encoding="utf-8"))
+                break
+    field_response_branch = bool(history_branch and history_branch.get("kind") == "field_response_child")
     inherited_terms: Mapping[str, Any] | None = None
     history_intervals: list[dict[str, Any]] = []
     if history_branch is not None:
-        history_intervals = _native_reader_history_intervals(history_branch, metadata_output,
-                                                             current_terms=loss_metadata or {})
+        history_intervals = (_field_response_history_intervals(history_branch, metadata_output)
+                             if field_response_branch else
+                             _native_reader_history_intervals(history_branch, metadata_output,
+                                                              current_terms=loss_metadata or {}))
         boundary = history_branch["inherited_through_epoch"]
-        child_policy = history_branch["child_reader_policy"]
+        child_policy = None if field_response_branch else history_branch["child_reader_policy"]
         inherited_terms = history_intervals[-2]["definitions"]["terms"]
     legacy_history_branch = history_branch is not None and "recording_definition_intervals" not in history_branch
 
@@ -287,7 +330,7 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
     def interval_style(index: int, interval: Mapping[str, Any]) -> str:
         if index == len(history_intervals) - 1:
             return "-"
-        return ":" if legacy_history_branch or interval["reader_policy"] == "sampled_equal_probability" else "-."
+        return ":" if field_response_branch or legacy_history_branch or interval["reader_policy"] == "sampled_equal_probability" else "-."
 
     def reader_description(policy: str) -> str:
         return ("TRAIN averages full and restricted reader losses at equal weight." if policy == "dual" else
@@ -348,6 +391,9 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         joint_validation_label = "checkpoint selector panel"
     elif state_response_run:
         joint_validation_label = "configured validation panel"
+    if field_response_branch and provider_identity:
+        cases = provider_identity.get("validation_case_ids", ())
+        joint_validation_label = f"routine validation ({len(cases)} cases)" if cases else "routine validation"
     budgeted_native_run = any(isinstance(row.get("native_budgeted_routing_state"), Mapping) for row in history)
     member_routing_native_terms = {
         "flow/u", "flow/v", "flow/p", "flow/omega",
@@ -645,7 +691,10 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             train_segments = []
             for index, interval in enumerate(history_intervals):
                 role = "child" if index == len(history_intervals) - 1 else "inherited"
-                policy_label = ("paired-reader objective" if interval["reader_policy"] == "dual"
+                policy_label = (("native-only objective" if interval['objective_stage'] == 'native_only' else
+                                 f"difference contribution multiplier {interval['difference_contribution_multiplier']:g}")
+                                if field_response_branch else
+                                "paired-reader objective" if interval["reader_policy"] == "dual"
                                 else "sampled-reader estimate")
                 train_segments.append(([row for row in train_rows if interval_contains(interval, row["epoch"])],
                                        f"TRAIN {role} {interval_span(interval)}: {policy_label}",
@@ -1080,8 +1129,11 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             title += f"\nTRAIN through epoch {boundary}: {parent_label}; from epoch {boundary + 1}: {child_label}"
         else:
             import textwrap
-            parts = [f"{interval_span(interval)}: "
-                     f"{'paired readers' if interval['reader_policy'] == 'dual' else 'sampled reader'}"
+            parts = [f"{interval_span(interval)}: " +
+                     (("native-only objective" if interval['objective_stage'] == 'native_only' else
+                       f"difference contribution multiplier {interval['difference_contribution_multiplier']:g}")
+                      if field_response_branch else
+                      ('paired readers' if interval['reader_policy'] == 'dual' else 'sampled reader'))
                      for interval in history_intervals]
             title += "\n" + "\n".join(textwrap.wrap("TRAIN " + "; ".join(parts), width=108))
     figure.suptitle(title, fontsize=12)
@@ -1153,6 +1205,8 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
                                and diagnostic_names else
                                "Inherited TRAIN: dotted\nChild TRAIN: solid   VALIDATION: dashed"
                                if legacy_history_branch else
+                               "Inherited TRAIN: dotted\nChild TRAIN: solid   VALIDATION: dashed"
+                               if field_response_branch else
                                "Inherited TRAIN: sampled dotted, paired dash-dot\nChild TRAIN: solid   VALIDATION: dashed"
                                if history_branch is not None else "TRAIN: solid   VALIDATION: dashed"), title_fontsize=8)
     if response_run and diagnostic_names:
@@ -1489,7 +1543,43 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             "TRAIN and validation use the all-native reader; TRAIN averages macro-update means and validation pools valid elements."
         )
         metadata.pop("paired_work_series", None)
-    if history_branch is not None:
+    if field_response_branch:
+        def response_description(interval: Mapping[str, Any]) -> str:
+            if interval['objective_stage'] == 'native_only':
+                return "Original native-only objective; auxiliary response losses were not measured."
+            return ("Both readers and absolute anchors are retained; difference contribution multiplier "
+                    f"{interval['difference_contribution_multiplier']:g}.")
+        training_description = " ".join(f"{interval_span(interval).capitalize()}: {response_description(interval)}"
+                                        for interval in history_intervals)
+        validation_path = ("Recorded validation objective uses its saved native and auxiliary scope; "
+                           "TRAIN and validation reductions differ.")
+        metadata["field_response_history_branch"] = dict(history_branch)
+        metadata["inherited_term_definitions"] = copy.deepcopy(dict(inherited_terms))
+        metadata["recording_definition_intervals"] = [
+            {**{key: interval[key] for key in ("start_epoch", "end_epoch", "objective_stage", "difference_contribution_multiplier", "recording_definitions")},
+             "training_loss": response_description(interval),
+             "term_definitions": copy.deepcopy(dict(interval["definitions"]["terms"])),
+             **{key: copy.deepcopy(interval["definitions"][key])
+                for key in ("training_loss_order", "training_total_order") if key in interval["definitions"]}}
+            for interval in history_intervals]
+        metadata["training_objective_pairing"] = {"training_loss": training_description,
+                                                  "validation_loss": validation_path}
+        metadata["prediction_path_comparison"] = f"{training_description} {validation_path}"
+        cases = provider_identity.get("validation_case_ids", ()) if provider_identity else ()
+        metadata["validation_scope"] = (f"Routine input-selected validation panel ({len(cases)} cases); "
+                                        "not an independent TEST result." if cases else
+                                        "Routine configured validation panel; not an independent TEST result.")
+        metadata["recorded_value_convention"] = (
+            "TRAIN components and recorded validation objective terms are already weighted. "
+            "Sum those recorded terms once; never apply their displayed weights again.")
+        metadata["panel_definitions"].update({
+            "weighted_loss_totals": "TRAIN uses the recorded total at each epoch with its objective interval. "
+                "VALIDATION sums the already-weighted saved objective terms once; native and auxiliary validation retain their recorded scopes.",
+            "field_selector": f"{joint_validation_label.capitalize()} {field_metric} used for checkpoint selection.",
+            "shared_name_loss_summary": "Native and auxiliary terms are saved weighted contributions; TRAIN and validation reductions differ.",
+            "physics": "Absolute-field and field-difference losses at common physical positions; their contribution follows each saved objective interval.",
+        })
+    elif history_branch is not None:
         child_train = reader_description(child_policy)
         inherited_train = (reader_description(history_intervals[0]["reader_policy"]) if legacy_history_branch else
                            " ".join(f"{interval_span(interval).capitalize()}: "

@@ -13,6 +13,7 @@ The [project README](../../README.md) introduces the six model families, equatio
 | [Thermal relation-anchored training](Thermal_Relation_Anchored_Training.md) | Current public model selection, recipes and continuation. |
 | [Native case training](Case_Relation_Anchored_Training.md) | Wind and Thermal provider dispatch, native objectives and identity-preserving continuation. |
 | [Native reader schedule children](Native_Schedule_Child.md) | Supported native-only child initialization, saved history and fresh-process recovery. |
+| [Active field-response children](Field_Response_Child.md) | Independent continuations of supported Thermal response runs, saved objective intervals and fresh-process recovery. |
 | [Wind relation-anchored interface](../../Case_WindFarm/docs/relation_anchored.md) | Three-dimensional coverage, ragged turbine batches and native calibration. |
 | [Thermal port/local integration](Thermal_Port_Local_Integration.md) | One-pass angular ports, frozen local readout and strict checkpoint loading. |
 | [Response pairs from the base dataset](Base_Dataset_Response_Pairs.md) | No-new-solve supervision, the shared adapter target, physical correspondence and fair comparisons. |

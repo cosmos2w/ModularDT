@@ -155,3 +155,20 @@ def test_legacy_storage_entry_points_preserve_injected_helpers(tmp_path, monkeyp
         config={'training': {'checkpoint_epochs': [100]}})
     assert estimate == 3 * (4 * 3 + 8 * MIB) + 64 * MIB
     assert peak == 4 * 3 + 40 * MIB
+
+
+def test_fresh_child_namespace_budgets_new_aliases_at_inherited_age(preflight):
+    config, root, _ = preflight
+    output = root / 'new-child'
+    result = storage.prepare_state_response_storage(config, output, torch.nn.Linear(1, 1),
+        completed_epoch=100, stop_after=200, checkpoint_epochs=(100, 200), fresh_namespace=True)
+    payload = 4 * 8 + 8 * MIB
+    assert result['estimated_new_bytes'] == 3 * payload + 64 * MIB
+    assert result['completed_epoch'] == 100
+    assert not output.exists()
+    output.mkdir()
+    (output / 'keep').write_text('protected')
+    with pytest.raises(FileExistsError):
+        storage.prepare_state_response_storage(config, output, torch.nn.Linear(1, 1),
+            completed_epoch=100, stop_after=200, checkpoint_epochs=(100, 200), fresh_namespace=True)
+    assert (output / 'keep').read_text() == 'protected'

@@ -479,12 +479,15 @@ def main(argv=None):
                     or type(saved_horizon) is not int or not 100 <= completed <= saved_horizon
                     or not completed < args.stop_after):
                 raise ValueError("Formal extension requires at least a completed formal epoch 100 and a later stop.")
-        if args.command == "fit" and recipe.get("training_profile") == "observation_response":
+        saved_field_response_child = (recipe.get("training_profile") == "field_response"
+                                      and (source_payload.get("branch_parent") or {}).get("kind") == "field_response_child")
+        if args.command == "fit" and (recipe.get("training_profile") == "observation_response"
+                                       or saved_field_response_child):
             completed = int(source_payload["epoch"])
             saved_horizon = source_payload["experiment_identity"]["engine_config"]["total_epochs"]
             if (type(saved_horizon) is not int or not 1 <= completed <= saved_horizon
                     or not completed < args.stop_after):
-                raise ValueError("Observation-response resume requires a completed same-run state and a later stop.")
+                raise ValueError("Saved-horizon resume requires a completed same-run state and a later stop.")
             if not args.extend_horizon and args.stop_after > saved_horizon:
                 raise ValueError("A stop beyond the saved execution horizon requires --extend-horizon.")
     options = {}
@@ -516,11 +519,15 @@ def main(argv=None):
     engine = engine_for(recipe, device=args.device)
     observation_resume = (args.command == "fit" and source_payload is not None
                           and recipe.get("training_profile") == "observation_response")
-    if args.extend_horizon or (observation_resume and saved_horizon > engine.config.total_epochs):
-        if observation_resume and not args.extend_horizon:
+    field_response_child_resume = (args.command == "fit" and source_payload is not None
+                                  and recipe.get("training_profile") == "field_response"
+                                  and (source_payload.get("branch_parent") or {}).get("kind") == "field_response_child")
+    saved_horizon_resume = observation_resume or field_response_child_resume
+    if args.extend_horizon or (saved_horizon_resume and saved_horizon > engine.config.total_epochs):
+        if saved_horizon_resume and not args.extend_horizon:
             requested_horizon = saved_horizon
         engine = engine_for(recipe, device=args.device, execution_horizon=requested_horizon)
-    if (args.extend_horizon or observation_resume) and (recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")
+    if (args.extend_horizon or saved_horizon_resume) and (recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")
             or (recipe.get("training_profile") == "observation_response"
                 and isinstance(recipe.get("dataset"), dict) and recipe["dataset"].get("name") == "thermal")):
         # This existing provider runtime limit governs sample generation only;

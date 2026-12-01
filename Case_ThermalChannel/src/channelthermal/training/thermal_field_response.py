@@ -213,6 +213,7 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
     """Bind field supervision without changing the ordinary native case order."""
     import copy
     from honf_runtime.state_response import (ResponseObjectiveConfig, attach_field_response,
+                                             field_response_difference_multiplier,
                                              scheduled_native_pairs, fit_input_pair_weights)
     from honf_runtime.unified_training import LossTerm, SamplingKey
     from .thermal_native_pair_task import build_thermal_native_pair_task
@@ -222,6 +223,10 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
     variant = spec.get('variant')
     if variant not in ('field_only', 'field_anchors', 'field_response'):
         raise ValueError('Unknown Thermal field-response variant.')
+    explicit_multiplier = 'difference_contribution_multiplier' in spec
+    if explicit_multiplier and variant != 'field_response':
+        raise ValueError('A difference contribution multiplier requires the field_response variant.')
+    multiplier = field_response_difference_multiplier(spec.get('difference_contribution_multiplier', 1.))
     base = copy.deepcopy(recipe)
     base['training_profile'] = 'native_pair'
     base['thermal_native_pair'] = {'variant': 'field_only', 'prediction_batching': 'paired'}
@@ -276,6 +281,8 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
         if provider.field_response_weighting is not None:
             work += ('work_counts.field_response_difference_unweighted',
                      'work_counts.field_response_difference_pair_weight')
+        if explicit_multiplier:
+            work += ('work_counts.field_response_difference_raw',)
         core = tuple(f'work_counts.field_response_{view}_{key}'
                      for view in ('shared', 'full', 'restricted') for key in model.core._ANCHOR_COUNT_KEYS)
         return (*native_columns, *work, *core)
@@ -299,10 +306,14 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
                 meaning = 'Sum of unweighted field difference losses across executed pairs'
             elif name == 'difference_pair_weight':
                 meaning = 'Sum of TRAIN-fitted difference-only pair weights across executed pairs'
+            elif name == 'difference_raw':
+                meaning = ('Sum across executed pairs of field-difference losses after any pair weighting, '
+                           'before calibration, ramp and difference contribution multiplier')
             else:
                 meaning = 'Sum across executed field-response pairs of ' + name.replace('_', ' ')
             result[column] = {'dtype': 'float' if fractional else 'int',
-                              'unit': '1' if fractional else 'count', 'meaning': meaning}
+                              'unit': ('scaled squared error' if name == 'difference_raw'
+                                       else '1' if fractional else 'count'), 'meaning': meaning}
         return result
     provider.training_column_definitions = MethodType(training_column_definitions, provider)
     validation_pairs = tuple(tuple(map(str, pair)) for pair in spec.get('validation_pairs', ()))
@@ -314,6 +325,8 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
                 'scales': objective.scales.tolist(), 'weights': objective.weights.tolist()}
         if self.field_response_weighting is not None:
             response_identity['difference_weighting'] = self.field_response_weighting
+        if explicit_multiplier:
+            response_identity['difference_contribution_multiplier'] = multiplier
         return {**old_identity(), 'field_response': response_identity}
     provider.identity_payload = MethodType(identity_payload, provider)
     old_state = getattr(provider, 'training_state_dict', lambda: {})
@@ -372,6 +385,8 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
                 'weight': 'epoch-10 TRAIN gradient calibration and linear ramp'}
             if name == 'difference' and self.field_response_weighting is not None:
                 result['field_response/' + name]['formula'] += '; TRAIN-fitted pair-weighted difference'
+            if name == 'difference' and explicit_multiplier:
+                result['field_response/' + name]['weight'] += f'; difference contribution multiplier {multiplier}'
         return result
     provider.loss_metadata = MethodType(loss_metadata, provider)
     if names:
@@ -379,7 +394,8 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
         attach_field_response(provider, pairs=pairs, count=count, seed=seed, component_names=names,
             components=objective.components,
             calibration=lambda: (state['calibration']['coefficients'] if state['calibration'] else None),
-            ramp=config.ramp)
+            ramp=config.ramp, difference_contribution_multiplier=multiplier,
+            difference_diagnostic_name=('field_response_difference_raw' if explicit_multiplier else None))
         if not validation_pairs or any(len(pair) != 2 or pair[0] >= pair[1] or
                                        not set(pair) <= set(map(str, provider.validation_case_ids))
                                        for pair in validation_pairs):
@@ -393,7 +409,17 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
                 raise ValueError('Field-response validation requires shared TRAIN calibration.')
             rows = [objective.components(current_model, pair, epoch=10)[0] for pair in validation_pairs]
             coefficients = calibration['coefficients'] if calibration else {}
-            return {'field_response/' + name: LossTerm(sum(row[name] for row in rows), len(rows),
-                    ramp * float(coefficients.get(name, 0.))) for name in names}
+            terms = {}
+            for name in names:
+                weight = ramp * float(coefficients.get(name, 0.))
+                if name == 'difference' and multiplier != 1.:
+                    weight *= multiplier
+                terms['field_response/' + name] = LossTerm(sum(row[name] for row in rows), len(rows), weight)
+            return terms
         provider.validation_auxiliary_terms = MethodType(validation_auxiliary_terms, provider)
+        if explicit_multiplier:
+            def validation_auxiliary_diagnostic_values(self, terms):
+                difference = terms['field_response/difference']
+                return {'field_response_difference_raw': float(difference.numerator.detach()) / difference.denominator}
+            provider.validation_auxiliary_diagnostic_values = MethodType(validation_auxiliary_diagnostic_values, provider)
     return model, provider

@@ -20,11 +20,14 @@ def _existing_parent(path: Path) -> Path:
 
 def prepare_state_response_storage(config: Mapping[str, Any], output: str | Path,
                                    model: torch.nn.Module, *, completed_epoch: int,
-                                   stop_after: int, checkpoint_epochs: Sequence[int]) -> dict[str, Any]:
+                                   stop_after: int, checkpoint_epochs: Sequence[int],
+                                   fresh_namespace: bool = False) -> dict[str, Any]:
     """Verify DATA2 bindings, location and byte budgets before a fit writes.
 
     ``completed_epoch`` is zero for a fresh run, otherwise the epoch read from
-    the same-run checkpoint. ``checkpoint_epochs`` must be the actual engine
+    the same-run checkpoint. A child may use ``fresh_namespace=True`` with its
+    inherited epoch so a new output and its new checkpoint aliases are budgeted.
+    ``checkpoint_epochs`` must be the actual engine
     policy, including any authorized extension. The returned snapshot records
     free space, retained output, the checkpoint/temporary estimates, budgets and
     headroom. The caller records it and owns any case-specific formal-run alias.
@@ -62,7 +65,9 @@ def prepare_state_response_storage(config: Mapping[str, Any], output: str | Path
         raise RuntimeError('The configured output root is not on the mounted /data2 filesystem.')
     if _existing_parent(target).stat().st_dev != data2_device:
         raise RuntimeError('The run output is not on the mounted /data2 filesystem.')
-    if completed_epoch == 0:
+    if type(fresh_namespace) is not bool:
+        raise ValueError('fresh_namespace must be boolean.')
+    if completed_epoch == 0 or fresh_namespace:
         if target.exists() and (not target.is_dir() or any(target.iterdir())):
             raise FileExistsError(f'A fresh fit requires an empty output directory: {target}')
     elif not target.is_dir():
@@ -72,7 +77,7 @@ def prepare_state_response_storage(config: Mapping[str, Any], output: str | Path
     storage_policy.verify_storage(config, output=target, estimated_bytes=0, peak_temporary_bytes=0)
     estimated, temporary = storage_policy._storage_estimate(
         model, completed_epoch=completed_epoch, stop_after=stop_after, config=config,
-        checkpoint_epochs=tuple(checkpoint_epochs))
+        checkpoint_epochs=tuple(checkpoint_epochs), fresh_namespace=fresh_namespace)
     snapshot = storage_policy._prepare_storage(config, target, estimated_bytes=estimated,
                                             peak_temporary_bytes=temporary, bindings=bindings)
     snapshot.update({'run_output': str(target), 'completed_epoch': completed_epoch,

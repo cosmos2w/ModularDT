@@ -236,13 +236,21 @@ def field_response_losses(pairs, scales, channel_weights):
             'eligible_pair_counts': counts, 'effective_channel_weights': weights * counts / len(pairs)}
 
 
+def field_response_difference_multiplier(value):
+    """Validate a contribution multiplier, separate from per-pair weights."""
+    return _nonnegative(value, 'Field-response difference contribution multiplier')
+
+
 def attach_field_response(provider, *, pairs, count, seed, component_names, components,
-                          calibration, ramp, prefix='field_response/'):
+                          calibration, ramp, prefix='field_response/',
+                          difference_contribution_multiplier=1., difference_diagnostic_name=None):
     """Attach case-supplied field comparisons to the existing trainer hook.
 
     ``components(model, pair, epoch=...)`` returns named scalar losses and a
     trainer work record. ``calibration()`` returns their saved coefficients;
     the case owns observations, calibration measurements and state recording.
+    The optional raw diagnostic sums pair losses after any case-owned pair
+    weighting and before calibration, ramp and the contribution multiplier.
     Native visit order and native query sampling are not changed here.
     """
     from types import MethodType
@@ -253,6 +261,11 @@ def attach_field_response(provider, *, pairs, count, seed, component_names, comp
         raise ValueError('Field-response attachment needs pairs and distinct components.')
     if type(count) is not int or not 1 <= count <= len(pairs):
         raise ValueError('Field-response pair count must be feasible.')
+    multiplier = field_response_difference_multiplier(difference_contribution_multiplier)
+    if difference_diagnostic_name is not None and (
+            'difference' not in names or not isinstance(difference_diagnostic_name, str)
+            or not difference_diagnostic_name):
+        raise ValueError('A raw difference diagnostic needs a named difference component.')
     provider.auxiliary_loss_names = tuple(prefix + name for name in names)
 
     def auxiliary_update_terms(self, model, *, epoch, update_index, update_count):
@@ -266,8 +279,15 @@ def attach_field_response(provider, *, pairs, count, seed, component_names, comp
         for pair, slot in zip(chosen, np.linspace(0, update_count - 1, len(chosen), dtype=int)):
             if int(slot) == update_index:
                 values, work = components(model, pair, epoch=epoch)
-                yield ({prefix + name: LossTerm(values[name], 1., factor *
-                       float(coefficients[name]) * update_count / len(chosen)) for name in names}, work)
+                if difference_diagnostic_name is not None:
+                    work = {**work, difference_diagnostic_name: float(values['difference'].detach())}
+                terms = {}
+                for name in names:
+                    weight = factor * float(coefficients[name]) * update_count / len(chosen)
+                    if name == 'difference' and multiplier != 1.:
+                        weight *= multiplier
+                    terms[prefix + name] = LossTerm(values[name], 1., weight)
+                yield terms, work
 
     provider.auxiliary_update_terms = MethodType(auxiliary_update_terms, provider)
     return provider
