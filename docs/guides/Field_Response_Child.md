@@ -36,7 +36,7 @@ python tools/relation_anchored_train.py fit \
   --device "$DEVICE"
 ```
 
-Choose `--difference-multiplier 1` to retain the difference contribution. `--query-tile-size` may select a separately qualified query tile; omit it to retain the parent's setting. The optional `--formal-alias` is reserved for an eligible full TRAIN600 child under the project's storage rules. The declared horizon does not stretch or restart the saved optimizer schedule. If the original schedule has finished, its saved final learning rate is retained.
+Choose `--difference-multiplier 1` to retain the difference contribution. `--query-tile-size` may select a separately qualified query tile; omit it to retain the parent's setting. The optional `--formal-alias` is reserved for an eligible full TRAIN600 child whose output is a direct child of the configured storage root, such as `STORAGE_ROOT/Run_Name`. The declared horizon does not stretch or restart the saved optimizer schedule. If the original schedule has finished, its saved final learning rate is retained.
 
 ## Fresh-process recovery qualification
 

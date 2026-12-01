@@ -203,6 +203,25 @@ def test_reject_scientific_change_and_invalid_multipliers(tmp_path):
     assert not output.exists()
 
 
+@pytest.mark.parametrize('formal_alias', [True, None])
+def test_formal_child_requires_output_directly_under_storage_root(tmp_path, formal_alias):
+    _, _, source, _ = make_parent(tmp_path)
+    source['experiment_identity']['recipe']['storage']['formal_forward_run_alias'] = True
+    root = tmp_path / 'storage'
+    nested = root / 'formal' / 'Response_Child'
+    with pytest.raises(ValueError, match='direct child'):
+        child.child_recipe(source, nested, 1., storage_root=root, formal_alias=formal_alias)
+    assert not nested.exists()
+
+    direct = root / 'Response_Child'
+    recipe = child.child_recipe(source, direct, 1., storage_root=root, formal_alias=formal_alias)
+    assert recipe['storage']['formal_forward_run_alias'] is True
+    assert recipe['storage']['output_root'] == str(root.resolve())
+
+    recipe = child.child_recipe(source, nested, 1., storage_root=root, formal_alias=False)
+    assert recipe['storage']['formal_forward_run_alias'] is False
+
+
 def test_child_curves_show_weighted_validation_total_and_native_prefix(tmp_path, monkeypatch):
     from honf_runtime.training_output import _render_loss_curves
     from tests.test_unified_loss_curves import _capture_figures

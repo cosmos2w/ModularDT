@@ -140,9 +140,12 @@ def child_recipe(source, output, multiplier, *, storage_root=None, name=None, fo
     storage = recipe['storage']
     storage['output_root'] = str(Path(storage_root or output.parent).expanduser().resolve())
     if formal_alias is not None:
-        if formal_alias and recipe['training']['membership'] != 'full_train600':
-            raise ValueError('Only a TRAIN600 child can have a formal forward-run alias.')
         storage['formal_forward_run_alias'] = formal_alias
+    if storage.get('formal_forward_run_alias', False):
+        if recipe['training']['membership'] != 'full_train600':
+            raise ValueError('Only a TRAIN600 child can have a formal forward-run alias.')
+        if output.parent != Path(storage['output_root']):
+            raise ValueError('Formal forward output must be a direct child of its configured output root.')
     return recipe
 
 
