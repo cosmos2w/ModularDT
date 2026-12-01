@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Initialize a native reader continuation from a supported epoch-1000 state."""
+"""Initialize a native reader continuation from a completed compatible CSV run."""
 from __future__ import annotations
 
 import argparse
@@ -22,11 +22,11 @@ from honf_runtime.unified_training import _atomic_json
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, required=True, help='Literal supported epoch_1000_model.pt')
+    parser.add_argument('--source', type=Path, required=True, help='Terminal checkpoint inside the saved source run')
     parser.add_argument('--output', type=Path, required=True, help='New empty child run location')
     parser.add_argument('--reader-policy', choices=('sampled_equal_probability', 'dual'), required=True)
     parser.add_argument('--total-epochs', type=int, required=True,
-                        help='Execution horizon: 2000 for TRAIN150 or 1100 for the conditional TRAIN600 child')
+                        help='Child execution horizon, greater than the completed source epoch')
     parser.add_argument('--name', help='Descriptive child identity; defaults to the output directory name')
     parser.add_argument('--storage-root', type=Path, help='Shared DATA2 output-budget root; defaults to output parent')
     parser.add_argument('--formal-alias', action=argparse.BooleanOptionalAction, default=None,

@@ -563,7 +563,8 @@ def main(argv=None):
                 # Use the saved coefficients/provider state for that check.
                 provider.load_training_state_dict(source_payload['provider_training_state'])
             branch = source_payload.get('branch_parent', {}) if source_payload is not None else {}
-            if (branch.get('kind') == 'native_only_epoch_1000_reader_schedule_child'
+            if (branch.get('kind') in ('native_only_epoch_1000_reader_schedule_child',
+                                       'native_only_reader_schedule_child')
                     and recipe.get('finite_observations', {}).get('variant') == 'disabled'):
                 from honf_runtime.native_schedule_child import validate_inherited_finite_pointer
 

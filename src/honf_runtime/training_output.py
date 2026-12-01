@@ -188,6 +188,75 @@ def _curve_provider_identity(provider_identity: Mapping[str, Any]) -> Mapping[st
     return None
 
 
+def _native_reader_history_intervals(
+    receipt: Mapping[str, Any], metrics_dir: Path, *, current_terms: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read the saved definition for each native-reader history interval.
+
+    Earlier child receipts describe one inherited interval and one current
+    interval. Newer receipts retain the source's complete ordered intervals.
+    Definition files remain run-owned; numerical history is never rewritten.
+    """
+    boundary = receipt.get("inherited_through_epoch")
+    parent_policy = receipt.get("inherited_reader_policy")
+    child_policy = receipt.get("child_reader_policy")
+    inherited_name = receipt.get("inherited_recording_definitions")
+    policies = {"sampled_equal_probability", "dual"}
+    if (type(boundary) is not int or boundary < 1 or parent_policy not in policies
+            or child_policy not in policies or not isinstance(inherited_name, str)
+            or not inherited_name or Path(inherited_name).name != inherited_name
+            or receipt.get("child_definitions_begin_epoch", boundary + 1) != boundary + 1):
+        raise ValueError("Invalid native-reader history branch receipt")
+
+    legacy = "recording_definition_intervals" not in receipt
+    intervals = receipt.get("recording_definition_intervals")
+    if legacy:
+        intervals = [
+            {"start_epoch": 1, "end_epoch": boundary, "reader_policy": parent_policy,
+             "recording_definitions": inherited_name},
+            {"start_epoch": boundary + 1, "end_epoch": None, "reader_policy": child_policy,
+             "recording_definitions": receipt.get("child_recording_definitions", "../configs/metric_definitions.json")},
+        ]
+    if not isinstance(intervals, list) or len(intervals) < 2:
+        raise ValueError("Native-reader history requires ordered recording-definition intervals")
+    result: list[dict[str, Any]] = []
+    expected_start = 1
+    for index, raw in enumerate(intervals):
+        if not isinstance(raw, Mapping):
+            raise ValueError("Invalid native-reader recording-definition interval")
+        start, end = raw.get("start_epoch"), raw.get("end_epoch")
+        policy, name = raw.get("reader_policy"), raw.get("recording_definitions")
+        final = index == len(intervals) - 1
+        if (type(start) is not int or start != expected_start
+                or (end is None) != final
+                or (end is not None and (type(end) is not int or end < start))
+                or policy not in policies or not isinstance(name, str) or not name
+                or (Path(name).name != name and name != "../configs/metric_definitions.json")):
+            raise ValueError("Invalid or noncontiguous native-reader recording-definition intervals")
+        path = Path(metrics_dir) / name
+        if path.is_file():
+            definitions = json.loads(path.read_text(encoding="utf-8"))
+        elif legacy and final and current_terms is not None:
+            # The legacy rendering API also accepts current term metadata in
+            # memory before a current definition file has been written. Saved
+            # interval consumers without current_terms require the file.
+            definitions = {"terms": dict(current_terms)}
+        else:
+            raise FileNotFoundError(path)
+        if not isinstance(definitions, Mapping) or not isinstance(definitions.get("terms"), Mapping):
+            raise ValueError(f"Recording definitions must contain loss terms: {path}")
+        result.append({"start_epoch": start, "end_epoch": end, "reader_policy": policy,
+                       "recording_definitions": name, "definitions": definitions})
+        if end is not None:
+            expected_start = end + 1
+    if (result[-2]["end_epoch"] != boundary
+            or (not legacy and result[-2]["reader_policy"] != parent_policy)
+            or result[-1]["start_epoch"] != boundary + 1
+            or result[-1]["reader_policy"] != child_policy):
+        raise ValueError("Native-reader definition intervals disagree with the immediate parent boundary")
+    return result
+
+
 def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, field_metric: str,
                         loss_metadata: Mapping[str, Mapping[str, str]] | None = None,
                         provider_identity: Mapping[str, Any] | None = None,
@@ -202,23 +271,32 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
     if history_branch is None and receipt_path.is_file():
         history_branch = json.loads(receipt_path.read_text(encoding="utf-8"))
     inherited_terms: Mapping[str, Any] | None = None
+    history_intervals: list[dict[str, Any]] = []
     if history_branch is not None:
-        # This is the single native-reader child boundary, not a general
-        # history migration: the original definitions remain a separate file.
-        boundary = history_branch.get("inherited_through_epoch")
-        parent_policy = history_branch.get("inherited_reader_policy")
-        child_policy = history_branch.get("child_reader_policy")
-        inherited_name = history_branch.get("inherited_recording_definitions")
-        if (type(boundary) is not int or boundary < 1
-                or parent_policy != "sampled_equal_probability"
-                or child_policy not in {"sampled_equal_probability", "dual"}
-                or not isinstance(inherited_name, str) or not inherited_name
-                or Path(inherited_name).name != inherited_name):
-            raise ValueError("Invalid native-reader history branch receipt")
-        inherited_definitions = json.loads((metadata_output / inherited_name).read_text(encoding="utf-8"))
-        inherited_terms = inherited_definitions["terms"]
-        if not isinstance(inherited_terms, Mapping):
-            raise ValueError("Inherited recording definitions must contain loss terms")
+        history_intervals = _native_reader_history_intervals(history_branch, metadata_output,
+                                                             current_terms=loss_metadata or {})
+        boundary = history_branch["inherited_through_epoch"]
+        child_policy = history_branch["child_reader_policy"]
+        inherited_terms = history_intervals[-2]["definitions"]["terms"]
+    legacy_history_branch = history_branch is not None and "recording_definition_intervals" not in history_branch
+
+    def interval_contains(interval: Mapping[str, Any], epoch: int) -> bool:
+        return (epoch >= interval["start_epoch"] and
+                (interval["end_epoch"] is None or epoch <= interval["end_epoch"]))
+
+    def interval_style(index: int, interval: Mapping[str, Any]) -> str:
+        if index == len(history_intervals) - 1:
+            return "-"
+        return ":" if legacy_history_branch or interval["reader_policy"] == "sampled_equal_probability" else "-."
+
+    def reader_description(policy: str) -> str:
+        return ("TRAIN averages full and restricted reader losses at equal weight." if policy == "dual" else
+                "TRAIN executes one sampled full or restricted reader with equal probability per effective batch.")
+
+    def interval_span(interval: Mapping[str, Any]) -> str:
+        end = interval["end_epoch"]
+        return (f"epochs {interval['start_epoch']}–{end}" if end is not None else
+                f"from epoch {interval['start_epoch']}")
 
     joint_run = any(row.get("phase") == "joint" for row in history)
     joint_member_routing_arm_prefixes = ("R13-5-", "R13-5A-", "R13-5B-")
@@ -492,8 +570,9 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
                     continue
                 points = [(int(row["epoch"]), value_at(row, name, source)) for row in history
                           if type(row.get("epoch")) is int and value_at(row, name, source) is not None]
-                segments = ([([point for point in points if point[0] <= boundary], ":"),
-                             ([point for point in points if point[0] > boundary], "-")]
+                segments = ([([point for point in points if interval_contains(interval, point[0])],
+                              interval_style(index, interval))
+                             for index, interval in enumerate(history_intervals)]
                             if history_branch is not None and source == "train" else
                             [(points, "-" if source == "train" else "--")])
                 for segment, style in segments:
@@ -555,12 +634,22 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             train_segments = [(train_rows, "TRAIN: nominal weighted sum" if priority_run else
                                "TRAIN: sampled-reader objective estimate" if sampled_native_reader_run else
                                "TRAIN: optimized total" if response_run else "TRAIN: recorded weighted sum", "-")]
-        else:
+        elif legacy_history_branch:
             train_segments = [([row for row in train_rows if row["epoch"] <= boundary],
-                               "TRAIN inherited: sampled-reader estimate", ":"),
+                               "TRAIN inherited: paired-reader objective" if history_intervals[0]["reader_policy"] == "dual"
+                               else "TRAIN inherited: sampled-reader estimate", ":"),
                               ([row for row in train_rows if row["epoch"] > boundary],
                                "TRAIN child: paired-reader objective" if child_policy == "dual" else
                                "TRAIN child: sampled-reader estimate", "-")]
+        else:
+            train_segments = []
+            for index, interval in enumerate(history_intervals):
+                role = "child" if index == len(history_intervals) - 1 else "inherited"
+                policy_label = ("paired-reader objective" if interval["reader_policy"] == "dual"
+                                else "sampled-reader estimate")
+                train_segments.append(([row for row in train_rows if interval_contains(interval, row["epoch"])],
+                                       f"TRAIN {role} {interval_span(interval)}: {policy_label}",
+                                       interval_style(index, interval)))
         for segment, label, style in train_segments:
             if not segment:
                 continue
@@ -985,8 +1074,16 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         heading.append(scope)
     title = " | ".join(heading)
     if history_branch is not None:
-        child_label = "paired readers" if child_policy == "dual" else "sampled reader"
-        title += f"\nTRAIN through epoch {boundary}: sampled reader; from epoch {boundary + 1}: {child_label}"
+        if legacy_history_branch:
+            child_label = "paired readers" if child_policy == "dual" else "sampled reader"
+            parent_label = "paired readers" if history_intervals[0]["reader_policy"] == "dual" else "sampled reader"
+            title += f"\nTRAIN through epoch {boundary}: {parent_label}; from epoch {boundary + 1}: {child_label}"
+        else:
+            import textwrap
+            parts = [f"{interval_span(interval)}: "
+                     f"{'paired readers' if interval['reader_policy'] == 'dual' else 'sampled reader'}"
+                     for interval in history_intervals]
+            title += "\n" + "\n".join(textwrap.wrap("TRAIN " + "; ".join(parts), width=108))
     figure.suptitle(title, fontsize=12)
     epochs = sorted({int(row["epoch"]) for row in history if type(row.get("epoch")) is int})
     if epochs:
@@ -1055,6 +1152,8 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
                         title=("Unweighted FIT diagnostics" if axis is routing_axis and response_run
                                and diagnostic_names else
                                "Inherited TRAIN: dotted\nChild TRAIN: solid   VALIDATION: dashed"
+                               if legacy_history_branch else
+                               "Inherited TRAIN: sampled dotted, paired dash-dot\nChild TRAIN: solid   VALIDATION: dashed"
                                if history_branch is not None else "TRAIN: solid   VALIDATION: dashed"), title_fontsize=8)
     if response_run and diagnostic_names:
         routing_axis.set_ylabel("Unweighted scaled squared error")
@@ -1076,7 +1175,7 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         # final shared grid fixed physical margins and row spacing rather than
         # asking constrained layout to resolve the reassigned axes on save.
         figure.set_layout_engine(None)
-        top_margin = 1.25 if history_branch is not None else 0.68
+        top_margin = max(1.25, 0.9 + 0.2 * title.count("\n")) if history_branch is not None else 0.68
         grid = figure.add_gridspec(rows, 2, left=0.065, right=0.985,
                                    bottom=0.62 / height, top=1.0 - top_margin / height,
                                    wspace=0.22, hspace=0.4)
@@ -1085,7 +1184,9 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             if epochs:
                 axis.set_xlim(*limits)
             if history_branch is not None:
-                axis.axvline(boundary + 0.5, color="grey", linewidth=0.9, linestyle=":", alpha=0.8)
+                for interval in history_intervals[:-1]:
+                    axis.axvline(interval["end_epoch"] + 0.5, color="grey", linewidth=0.9,
+                                 linestyle=":", alpha=0.8)
         # Legacy response histories use an empty cell for their dense legend;
         # scratch screening keeps unused grid cells blank.
         if (response_run and not scratch_family_run
@@ -1389,11 +1490,18 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         )
         metadata.pop("paired_work_series", None)
     if history_branch is not None:
-        child_train = ("TRAIN averages full and restricted reader losses at equal weight."
-                       if child_policy == "dual" else
-                       "TRAIN executes one sampled full or restricted reader with equal probability per effective batch.")
-        inherited_train = "TRAIN executes one sampled full or restricted reader with equal probability per effective batch."
+        child_train = reader_description(child_policy)
+        inherited_train = (reader_description(history_intervals[0]["reader_policy"]) if legacy_history_branch else
+                           " ".join(f"{interval_span(interval).capitalize()}: "
+                                    f"{reader_description(interval['reader_policy'])}"
+                                    for interval in history_intervals[:-1]))
         validation_path = "Validation executes both readers and averages their native losses at equal weight."
+        if legacy_history_branch:
+            training_description = f"Through epoch {boundary}: {inherited_train} From epoch {boundary + 1}: {child_train}"
+        else:
+            training_description = " ".join(f"{interval_span(interval).capitalize()}: "
+                                             f"{reader_description(interval['reader_policy'])}"
+                                             for interval in history_intervals)
         metadata["native_reader_history_branch"] = {
             **dict(history_branch),
             "inherited_epochs": f"1..{boundary}",
@@ -1403,25 +1511,33 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             "validation_loss": validation_path,
         }
         metadata["inherited_term_definitions"] = copy.deepcopy(dict(inherited_terms))
+        if not legacy_history_branch:
+            metadata["recording_definition_intervals"] = [
+                {**{key: interval[key] for key in ("start_epoch", "end_epoch", "reader_policy", "recording_definitions")},
+                 "training_loss": reader_description(interval["reader_policy"]),
+                 "term_definitions": copy.deepcopy(dict(interval["definitions"]["terms"])),
+                 **{key: copy.deepcopy(interval["definitions"][key])
+                    for key in ("training_loss_order", "training_total_order") if key in interval["definitions"]}}
+                for interval in history_intervals
+            ]
         metadata["term_definitions"] = {name: term_definition(name) for name in all_names}
         metadata["training_objective_pairing"] = {
-            "training_loss": f"Through epoch {boundary}: {inherited_train} From epoch {boundary + 1}: {child_train}",
+            "training_loss": training_description,
             "validation_loss": validation_path,
             "full_loss_weight": 0.5,
             "restricted_loss_weight": 0.5,
         }
         metadata["prediction_path_comparison"] = (
-            f"Through epoch {boundary}: {inherited_train} From epoch {boundary + 1}: {child_train} "
-            f"{validation_path} TRAIN averages macro-update means; validation pools valid elements.")
+            f"{training_description} {validation_path} TRAIN averages macro-update means; validation pools valid elements.")
         metadata["panel_definitions"].update({
-            "weighted_loss_totals": "TRAIN uses the recorded total at each epoch; reader policies are labeled at the child boundary. "
+            "weighted_loss_totals": "TRAIN uses the recorded total at each epoch; reader policies are labeled at each definition boundary. "
                                     "VALIDATION is the recorded dual-reader objective; TRAIN and validation reductions differ.",
             "shared_name_loss_summary": metadata["prediction_path_comparison"],
             "native_prediction": "Native physical-field losses against stored references in TRAIN-fitted scales. "
                                  + metadata["prediction_path_comparison"],
             "routing": "Member routing learns through the native objective; no separate routing penalty is fitted.",
-            "train_work": "Recorded counters reflect the reader or readers actually executed at each epoch; "
-                          "counts alone do not establish runtime or savings.",
+            "train_work": "Recorded forward-work counters reflect the reader or readers used in each forward pass; "
+                          "backward and recomputation work is not counted, and counts alone do not establish runtime or savings.",
         })
         metadata.pop("paired_work_series", None)
     output.mkdir(parents=True, exist_ok=True)

@@ -234,9 +234,19 @@ def _sample_worker(run, destination):
     result = {'epoch': epoch, 'pair': list(pair), 'reader_draws': []}
     if 'finite_observations' in recipe:
         pointer, definition = _finite_definitions(run)
-        result['finite_definitions'] = _check_rebuilt_finite_scenes(
-            provider, definition, pointer.get('effective_source_basis_overrides'))
-        result['finite_calibration_coefficients'] = pointer['calibration']['coefficients']
+        if recipe['finite_observations'].get('variant') == 'disabled':
+            # This attachment owns retained recovery metadata, not an active
+            # observation objective. Its saved source is read above, but there
+            # are no active observation scenes to reconstruct for this draw.
+            result['finite_definitions'] = {'variant': 'disabled', 'source_definitions_accessible': True,
+                                            'scene_reconstruction': 'not applicable'}
+            calibration = pointer.get('calibration')
+            result['finite_calibration_coefficients'] = (calibration.get('coefficients')
+                                                         if isinstance(calibration, dict) else None)
+        else:
+            result['finite_definitions'] = _check_rebuilt_finite_scenes(
+                provider, definition, pointer.get('effective_source_basis_overrides'))
+            result['finite_calibration_coefficients'] = pointer['calibration']['coefficients']
         result['finite_state_before_draws'] = {
             key: value for key, value in provider.training_state_dict()['finite_observations'].items()
             if key != 'calibration'}
