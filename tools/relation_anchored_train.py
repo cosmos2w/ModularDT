@@ -562,7 +562,14 @@ def main(argv=None):
                 # Definitions are checked before fit restores its checkpoint.
                 # Use the saved coefficients/provider state for that check.
                 provider.load_training_state_dict(source_payload['provider_training_state'])
-            write_observations(args.output)
+            branch = source_payload.get('branch_parent', {}) if source_payload is not None else {}
+            if (branch.get('kind') == 'native_only_epoch_1000_reader_schedule_child'
+                    and recipe.get('finite_observations', {}).get('variant') == 'disabled'):
+                from honf_runtime.native_schedule_child import validate_inherited_finite_pointer
+
+                validate_inherited_finite_pointer(args.output, source_payload, provider)
+            else:
+                write_observations(args.output)
         if recipe["dataset"] == "wind":
             print(json.dumps({"event": "wind_preparation_complete", "preparation": provider.preparation_summary()},
                              sort_keys=True, default=str, allow_nan=False), flush=True)

@@ -191,10 +191,34 @@ def _curve_provider_identity(provider_identity: Mapping[str, Any]) -> Mapping[st
 def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, field_metric: str,
                         loss_metadata: Mapping[str, Mapping[str, str]] | None = None,
                         provider_identity: Mapping[str, Any] | None = None,
-                        metadata_output: Path | None = None, separate_totals: bool = False) -> None:
+                        metadata_output: Path | None = None, separate_totals: bool = False,
+                        history_branch: Mapping[str, Any] | None = None) -> None:
     """Write grouped TRAIN/VALIDATION curves and preserve historical metric meaning."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
+
+    metadata_output = output if metadata_output is None else metadata_output
+    receipt_path = metadata_output / "native_reader_branch.json"
+    if history_branch is None and receipt_path.is_file():
+        history_branch = json.loads(receipt_path.read_text(encoding="utf-8"))
+    inherited_terms: Mapping[str, Any] | None = None
+    if history_branch is not None:
+        # This is the single native-reader child boundary, not a general
+        # history migration: the original definitions remain a separate file.
+        boundary = history_branch.get("inherited_through_epoch")
+        parent_policy = history_branch.get("inherited_reader_policy")
+        child_policy = history_branch.get("child_reader_policy")
+        inherited_name = history_branch.get("inherited_recording_definitions")
+        if (type(boundary) is not int or boundary < 1
+                or parent_policy != "sampled_equal_probability"
+                or child_policy not in {"sampled_equal_probability", "dual"}
+                or not isinstance(inherited_name, str) or not inherited_name
+                or Path(inherited_name).name != inherited_name):
+            raise ValueError("Invalid native-reader history branch receipt")
+        inherited_definitions = json.loads((metadata_output / inherited_name).read_text(encoding="utf-8"))
+        inherited_terms = inherited_definitions["terms"]
+        if not isinstance(inherited_terms, Mapping):
+            raise ValueError("Inherited recording definitions must contain loss terms")
 
     joint_run = any(row.get("phase") == "joint" for row in history)
     joint_member_routing_arm_prefixes = ("R13-5-", "R13-5A-", "R13-5B-")
@@ -468,11 +492,17 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
                     continue
                 points = [(int(row["epoch"]), value_at(row, name, source)) for row in history
                           if type(row.get("epoch")) is int and value_at(row, name, source) is not None]
-                if points:
+                segments = ([([point for point in points if point[0] <= boundary], ":"),
+                             ([point for point in points if point[0] > boundary], "-")]
+                            if history_branch is not None and source == "train" else
+                            [(points, "-" if source == "train" else "--")])
+                for segment, style in segments:
+                    if not segment:
+                        continue
                     masked_count_total += plot_series(
-                        axis, [item[0] for item in points], [item[1] for item in points],
+                        axis, [item[0] for item in segment], [item[1] for item in segment],
                         label=f"{series_label}: {term_label(name)}", color=color,
-                        linestyle="-" if source == "train" else "--",
+                        linestyle=style,
                         marker="." if source == "train" else "o",
                     )
         axis.set_xlabel("Completed epoch")
@@ -521,13 +551,25 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
     validation_rows = [row for row in history if type(row.get("epoch")) is int
                        and (objective_at(row).get("terms") or "total" in objective_at(row))]
     if train_rows:
-        masked_count_total += plot_series(
-            total_axis, [row["epoch"] for row in train_rows],
-            [recorded_sum(row["train_losses"]) for row in train_rows],
-            label=("TRAIN: nominal weighted sum" if priority_run else
-                   "TRAIN: sampled-reader objective estimate" if sampled_native_reader_run else
-                   "TRAIN: optimized total" if response_run else "TRAIN: recorded weighted sum"),
-            color="C0", marker=".")
+        if history_branch is None:
+            train_segments = [(train_rows, "TRAIN: nominal weighted sum" if priority_run else
+                               "TRAIN: sampled-reader objective estimate" if sampled_native_reader_run else
+                               "TRAIN: optimized total" if response_run else "TRAIN: recorded weighted sum", "-")]
+        else:
+            train_segments = [([row for row in train_rows if row["epoch"] <= boundary],
+                               "TRAIN inherited: sampled-reader estimate", ":"),
+                              ([row for row in train_rows if row["epoch"] > boundary],
+                               "TRAIN child: paired-reader objective" if child_policy == "dual" else
+                               "TRAIN child: sampled-reader estimate", "-")]
+        for segment, label, style in train_segments:
+            if not segment:
+                continue
+            masked_count_total += plot_series(
+                total_axis, [row["epoch"] for row in segment],
+                [recorded_sum({"total": row["train_loss_total"]})
+                 if history_branch is not None and "train_loss_total" in row
+                 else recorded_sum(row["train_losses"]) for row in segment],
+                label=label, color="C0", linestyle=style, marker=".")
     if validation_rows:
         masked_count_total += plot_series(
             validation_total_axis, [row["epoch"] for row in validation_rows],
@@ -941,7 +983,11 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         heading.append(f"epoch {max(epochs_present)}")
     if scope:
         heading.append(scope)
-    figure.suptitle(" | ".join(heading), fontsize=12)
+    title = " | ".join(heading)
+    if history_branch is not None:
+        child_label = "paired readers" if child_policy == "dual" else "sampled reader"
+        title += f"\nTRAIN through epoch {boundary}: sampled reader; from epoch {boundary + 1}: {child_label}"
+    figure.suptitle(title, fontsize=12)
     epochs = sorted({int(row["epoch"]) for row in history if type(row.get("epoch")) is int})
     if epochs:
         margin = 0.5 if len(epochs) == 1 else max(0.5, (epochs[-1] - epochs[0]) * 0.015)
@@ -1007,7 +1053,9 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
                         ncol=(1 if axis is routing_axis and response_run and diagnostic_names else 2),
                         fontsize=8, frameon=False,
                         title=("Unweighted FIT diagnostics" if axis is routing_axis and response_run
-                               and diagnostic_names else "TRAIN: solid   VALIDATION: dashed"), title_fontsize=8)
+                               and diagnostic_names else
+                               "Inherited TRAIN: dotted\nChild TRAIN: solid   VALIDATION: dashed"
+                               if history_branch is not None else "TRAIN: solid   VALIDATION: dashed"), title_fontsize=8)
     if response_run and diagnostic_names:
         routing_axis.set_ylabel("Unweighted scaled squared error")
     visible_axes = [axis for axis in visible_axes if data_present.get(axis, True)]
@@ -1028,13 +1076,16 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         # final shared grid fixed physical margins and row spacing rather than
         # asking constrained layout to resolve the reassigned axes on save.
         figure.set_layout_engine(None)
+        top_margin = 1.25 if history_branch is not None else 0.68
         grid = figure.add_gridspec(rows, 2, left=0.065, right=0.985,
-                                   bottom=0.62 / height, top=1.0 - 0.68 / height,
+                                   bottom=0.62 / height, top=1.0 - top_margin / height,
                                    wspace=0.22, hspace=0.4)
         for index, axis in enumerate(visible_axes):
             axis.set_subplotspec(grid[index // 2, index % 2])
             if epochs:
                 axis.set_xlim(*limits)
+            if history_branch is not None:
+                axis.axvline(boundary + 0.5, color="grey", linewidth=0.9, linestyle=":", alpha=0.8)
         # Legacy response histories use an empty cell for their dense legend;
         # scratch screening keeps unused grid cells blank.
         if (response_run and not scratch_family_run
@@ -1337,23 +1388,60 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             "TRAIN and validation use the all-native reader; TRAIN averages macro-update means and validation pools valid elements."
         )
         metadata.pop("paired_work_series", None)
-    metadata_output = output if metadata_output is None else metadata_output
+    if history_branch is not None:
+        child_train = ("TRAIN averages full and restricted reader losses at equal weight."
+                       if child_policy == "dual" else
+                       "TRAIN executes one sampled full or restricted reader with equal probability per effective batch.")
+        inherited_train = "TRAIN executes one sampled full or restricted reader with equal probability per effective batch."
+        validation_path = "Validation executes both readers and averages their native losses at equal weight."
+        metadata["native_reader_history_branch"] = {
+            **dict(history_branch),
+            "inherited_epochs": f"1..{boundary}",
+            "child_epochs": f"{boundary + 1} onward",
+            "inherited_training_loss": inherited_train,
+            "child_training_loss": child_train,
+            "validation_loss": validation_path,
+        }
+        metadata["inherited_term_definitions"] = copy.deepcopy(dict(inherited_terms))
+        metadata["term_definitions"] = {name: term_definition(name) for name in all_names}
+        metadata["training_objective_pairing"] = {
+            "training_loss": f"Through epoch {boundary}: {inherited_train} From epoch {boundary + 1}: {child_train}",
+            "validation_loss": validation_path,
+            "full_loss_weight": 0.5,
+            "restricted_loss_weight": 0.5,
+        }
+        metadata["prediction_path_comparison"] = (
+            f"Through epoch {boundary}: {inherited_train} From epoch {boundary + 1}: {child_train} "
+            f"{validation_path} TRAIN averages macro-update means; validation pools valid elements.")
+        metadata["panel_definitions"].update({
+            "weighted_loss_totals": "TRAIN uses the recorded total at each epoch; reader policies are labeled at the child boundary. "
+                                    "VALIDATION is the recorded dual-reader objective; TRAIN and validation reductions differ.",
+            "shared_name_loss_summary": metadata["prediction_path_comparison"],
+            "native_prediction": "Native physical-field losses against stored references in TRAIN-fitted scales. "
+                                 + metadata["prediction_path_comparison"],
+            "routing": "Member routing learns through the native objective; no separate routing penalty is fitted.",
+            "train_work": "Recorded counters reflect the reader or readers actually executed at each epoch; "
+                          "counts alone do not establish runtime or savings.",
+        })
+        metadata.pop("paired_work_series", None)
     output.mkdir(parents=True, exist_ok=True)
     metadata_output.mkdir(parents=True, exist_ok=True)
     _atomic_json(metadata_output / "loss_curves_metadata.json", metadata)
     if auxiliary_validation_missing and metadata_output != output:
         _atomic_json(output / "loss_curves_metadata.json", metadata)
+    initial_history = (len(history) == 1 or (history_branch is not None and epochs_present
+                                             and max(epochs_present) == boundary))
     for suffix in ("pdf", "png"):
         destination = output / f"loss_curves.{suffix}"
         temporary = output / f".loss_curves.{os.getpid()}.tmp.{suffix}"
         figure.savefig(temporary, format=suffix, dpi=140)
         os.replace(temporary, destination)
-        if len(history) == 1:
+        if initial_history:
             initial = output / f"loss_curves_initial.{suffix}"
             if not initial.exists():
                 initial_temporary = output / f".loss_curves_initial.{os.getpid()}.tmp.{suffix}"
                 initial_temporary.write_bytes(destination.read_bytes())
                 os.replace(initial_temporary, initial)
-    if len(history) == 1 and not (metadata_output / "loss_curves_initial_metadata.json").exists():
+    if initial_history and not (metadata_output / "loss_curves_initial_metadata.json").exists():
         _atomic_json(metadata_output / "loss_curves_initial_metadata.json", metadata)
     figure.clear()

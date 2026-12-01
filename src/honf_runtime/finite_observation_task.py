@@ -192,6 +192,14 @@ def attach_finite_observation_task(recipe, model, provider, binding):
     variant = spec.get('variant', 'contrasts')
     if variant not in ('disabled', 'anchors', 'contrasts'):
         raise ValueError('finite_observations.variant must be disabled, anchors or contrasts.')
+    observation = recipe.get('observation_response', {})
+    dual_native_reader = observation.get('reader_policy') == 'dual'
+    if dual_native_reader and not (variant == 'disabled'
+            and spec.get('native_sampling') == 'coupled_native'
+            and observation.get('mode') == 'coupled_native'
+            and observation.get('variant') == 'native_control'
+            and observation.get('response_update_scope') == 'disabled'):
+        raise ValueError('Paired native reading only supports a disabled finite-observation attachment.')
     if getattr(provider, 'native_priority_composition', None) is not None:
         raise ValueError('Finite observations use an ordinary scalar loss, without a gradient composer.')
     required = ('finite_observation_family_weights', 'finite_observation_scene',
@@ -298,7 +306,8 @@ def attach_finite_observation_task(recipe, model, provider, binding):
             'validation_case_ids': list(validation_ids),
             'eligible_validation_pairs': [list(pair) for pair in eligible_validation],
             'calibration_case_ids': list(calibration_ids), 'reader_seed': reader_seed,
-            'reader_policy': 'sampled_equal_probability', 'reader_weights': {'full': .5, 'restricted': .5},
+            'reader_policy': 'dual' if dual_native_reader else 'sampled_equal_probability',
+            'reader_weights': {'full': .5, 'restricted': .5},
             'ramp': 'min(epoch/50,1)', 'pair_normalization': 'equal mean over fixed eligible pairs',
             'missing_families': 'omit without renormalizing configured family weights',
             'unsupported': getattr(binding, 'finite_observation_unsupported', lambda: {})()}}
@@ -329,14 +338,16 @@ def attach_finite_observation_task(recipe, model, provider, binding):
         work = dict(old_begin(epoch=epoch, update_index=update_index, update_count=update_count)) if callable(old_begin) else {}
         if callable(old_begin):
             mode = getattr(self, 'coupled_native_reader_mode', None)
-            if mode not in ('full', 'restricted'):
+            if dual_native_reader and mode is None:
+                mode = 'dual'
+            elif mode not in ('full', 'restricted'):
                 raise ValueError('The finite comparison requires one sampled reader per effective batch.')
         else:
             key = SamplingKey(reader_seed, int(epoch), 0, 0, 'joint', 'reader',
                               sampling_version=SamplingKey.CASE_EPOCH_VERSION, dataset_id=self.sampling_dataset_id)
             mode = 'full' if key.numpy_rng('finite_observation_reader', int(update_index)).random() < .5 else 'restricted'
-        self.finite_observation_reader_mode = mode
-        state[mode + '_draws'] += 1
+        self.finite_observation_reader_mode = None if mode == 'dual' else mode
+        state[mode + '_draws'] = state.get(mode + '_draws', 0) + 1
         state.update(last_epoch=int(epoch), last_update=int(update_index), last_reader=mode)
         work['finite_observations_reader_' + mode + '_batches'] = 1
         return work
