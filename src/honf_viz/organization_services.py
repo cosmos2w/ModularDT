@@ -144,10 +144,6 @@ def render_donor_services(scenes: list[OrganizationScene], output: Path, *,
                 _label_modules(ax, scene, fontsize=13 if single else 8, avoid_xy=source_xy)
                 ax.scatter(*source_xy, s=190, marker="o", facecolors="none",
                            edgecolors="#CE2736", linewidths=2, zorder=11)
-                if role == "E":
-                    ax.annotate(member["id"], source_xy, xytext=(5, 7), textcoords="offset points",
-                                fontsize=13 if single else 9, color="#CE2736", zorder=12,
-                                bbox={"facecolor": "white", "edgecolor": "none", "alpha": .9, "pad": .3})
                 panel_title = member["id"] if single else f'{scene.name} · {member["id"]}'
                 ax.set_title(panel_title, fontsize=20 if single else 13, pad=9)
                 ax.tick_params(labelsize=13 if single else 9)

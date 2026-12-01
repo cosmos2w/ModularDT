@@ -105,7 +105,8 @@ def render_overview(scenes, output):
             tax.xaxis.label.set_size(15); tax.yaxis.label.set_size(15)
             if scene.n_m <= 18 and len(labels) <= 14:
                 for i, j in np.argwhere(fractions >= .08):
-                    tax.text(j, i, f"{fractions[i,j]:.0%}", ha="center", va="center", fontsize=13,
+                    tax.text(j, i, f"{fractions[i,j]:.0%}", ha="center", va="center",
+                             fontsize=11 if len(labels) > 8 else 13,
                              color="white" if fractions[i,j] >= .55 else "#23343F")
         else:
             tax.text(.5, .5, "No shared M participation", ha="center", va="center", transform=tax.transAxes)
@@ -125,7 +126,7 @@ def render_overview(scenes, output):
     fig.subplots_adjust(left=.05, right=.90, top=.84, bottom=legend_height + .08)
     if single:
         axes[0, 0].set_position([.055, .28, .53, .48])
-        axes[0, 1].set_position([.66, .28, .235, .48])
+        axes[0, 1].set_position([.63, .28, .28, .48] if len(labels) > 8 else [.66, .28, .235, .48])
     if table_image is not None:
         cax = fig.add_axes([.925, .28, .014, .48] if single else [.93, .25, .014, .40])
         cb = fig.colorbar(table_image, cax=cax)
