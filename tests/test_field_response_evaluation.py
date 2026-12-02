@@ -36,6 +36,18 @@ def test_physical_score_does_not_pool_pair_mse_or_renormalize_missing_pairs():
     assert summarize_physical_field_changes([], [1]*5, [1]*5)['D_delta'] is None
 
 
+def test_zero_change_reference_uses_the_same_equal_pair_and_channel_reduction():
+    rows = [{'common_field_residuals': [
+        {'field': name, 'valid_positions': 3, 'change_rmse': 0., 'change_mae': 0.,
+         'common_rmse': 0., 'zero_change_rmse': value}
+        for name, value in zip(CHANNELS, values)]}
+        for values in ((2., 8., 0., 0., 0.), (6., 16., 0., 0., 0.))]
+    result = summarize_physical_field_changes(rows, [2, 4, 1, 1, 1], [1, 2, 0, 0, 0])
+    assert result['D_delta'] == 0.
+    assert result['channels']['u']['mean_pair_zero_change_rmse'] == 4.
+    assert result['zero_change_D_delta'] == pytest.approx((2. + 2. * 3.) / 3.)
+
+
 def test_cached_field_change_norms_and_near_null_separation():
     import numpy as np
     import torch

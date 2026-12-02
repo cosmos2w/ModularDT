@@ -101,10 +101,12 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
             if export_row is not None and export_row in batch.case_keys:
                 index = tuple(batch.case_keys).index(export_row)
                 file = output.with_name(output.stem + f'_row_{export_row}.npz')
+                reference = np.asarray(batch.targets.velocity_mps)[index]
                 np.savez_compressed(file,
                     coordinates_D=batch.receivers.coordinates_D[index],
                     prediction_mps=predictions.main_mps[index].cpu().numpy(),
-                    reference_mps=np.asarray(batch.targets.velocity_mps)[index],
+                    reference_mps=reference,
+                    finite_reference_mask=np.isfinite(reference),
                     role_ids=predictions.role_ids[index].cpu().numpy(),
                     native_ids=batch.receivers.flat_indices[index],
                     module_ids=batch.scene_inputs[index].module_ids,
@@ -146,6 +148,12 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
               'device': str(parameter_device), 'physical_reference': 'saved CFD velocity fields; no new solves',
               'sampling': 'Input-selected approximately 10% rows; native five-role weighted draws with replacement',
               'design': 'No Wind design-success claim or new design search'}
+    if export_row is not None:
+        result['native_row_export_validity'] = {
+            'array': 'finite_reference_mask',
+            'definition': 'Per-draw, per-component np.isfinite(reference_mps); native sampling rejects nonfinite sampled targets.',
+            'separate_solid_fluid_mask': 'Not supplied by the native sampled-row export.',
+        }
     if parameter_device.type == 'cuda':
         result['peak_allocated_bytes'] = torch.cuda.max_memory_allocated(parameter_device)
         result['peak_reserved_bytes'] = torch.cuda.max_memory_reserved(parameter_device)

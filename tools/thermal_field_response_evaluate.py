@@ -74,12 +74,21 @@ def summarize_physical_field_changes(rows, scales, weights):
             'weighted_normalized_change_mse': weights[index] * normalized_mse,
             'native_weight': float(weights[index]), 'native_train_scale': float(scales[index]),
             'mean_pair_common_rmse': float(np.mean([item['common_rmse'] for item in eligible]))}
+        if all('zero_change_rmse' in item for item in eligible):
+            components[name]['mean_pair_zero_change_rmse'] = float(
+                np.mean([item['zero_change_rmse'] for item in eligible]))
     denominator = sum(weights[i] for i, name in enumerate(CHANNELS) if components[name]['available'])
     score = (sum(weights[i] * components[name]['normalized_rmse'] for i, name in enumerate(CHANNELS)
                  if components[name]['available']) / denominator if denominator > 0 else None)
-    return {'available': score is not None, 'D_delta': float(score) if score is not None else None,
+    result = {'available': score is not None, 'D_delta': float(score) if score is not None else None,
             'channels': components,
             'definition': 'Cell-area RMSE for each pair/channel, equal-pair mean within channel, native-weighted normalized channel mean; not a pooled MSE square root.'}
+    if denominator > 0 and all(not item['available'] or 'mean_pair_zero_change_rmse' in item
+                               for item in components.values()):
+        result['zero_change_D_delta'] = float(sum(
+            weights[i] * components[name]['mean_pair_zero_change_rmse'] / scales[i]
+            for i, name in enumerate(CHANNELS) if components[name]['available']) / denominator)
+    return result
 
 
 def evaluation_functional_pairs(provider, recipe=None):
@@ -239,6 +248,8 @@ def evaluate_field_response_panel(model, provider, *, epoch, split, case_ids, pa
                 b = cache[right][mask, i].double() - targets[right][mask, i].double()
                 residuals.append({'field': name, 'valid_positions': int(mask.sum()),
                     'change_rmse': float((b-a).square().mean().sqrt()),
+                    'zero_change_rmse': float((targets[right][mask, i].double()
+                                              - targets[left][mask, i].double()).square().mean().sqrt()),
                     'change_mae': float((b-a).abs().mean()),
                     'common_rmse': float(((a+b)/2).square().mean().sqrt())})
             rows.append({'pair': [left, right], 'common_field_residuals': residuals})

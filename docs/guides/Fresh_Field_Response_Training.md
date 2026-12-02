@@ -12,6 +12,8 @@ The Wind recipes use checkpointed query tile 512. A TRAIN72 technical comparison
 
 Both cases initialize an FP32 parameter moving average at epoch 1000 and update it once per completed epoch thereafter, with a 50-epoch half-life. Raw weights and optimizer state continue training independently of the average. A saved raw checkpoint contains the recoverable averaging state; select raw or averaged weights only for inference and prepare organization from those selected weights.
 
+The physical response evaluators report the error from predicting no field change alongside the model's change error, using the same saved reference values and common valid positions. Thermal computes this reference from fields already loaded for the declared panel; it requires no additional predictions. Wind sampled-row exports retain an explicit reference-finiteness mask. That mask describes the native sampler's finite saved values; the export does not supply a separate solid/fluid mask. Plot annotations must use the actual exported values and declared plotted support.
+
 ## Launch and resume
 
 These commands show the Thermal development path. Set `PYTHON` to the project environment interpreter and `DEVICE` to the selected logical device in the current runtime. Output locations resolve through the configured DATA2-backed workspace; the recipe's storage root must contain each run. Before launch, check the mounted storage, device ownership, aggregate disk budget and the applicable authorization. Use corresponding `Wind_Train72`, `Thermal_Train600`, or `Wind_Train420` recipe names for the other memberships.
