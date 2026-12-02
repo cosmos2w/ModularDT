@@ -183,7 +183,8 @@ def _curve_provider_identity(provider_identity: Mapping[str, Any]) -> Mapping[st
             or provider_identity.get('state_response', {}).get('enabled', False)
             or provider_identity.get('recipe', {}).get('r16_10_family')
             or provider_identity.get('local_response')
-            or provider_identity.get('observation_response')):
+            or provider_identity.get('observation_response')
+            or provider_identity.get('field_response')):
         return provider_identity
     return None
 

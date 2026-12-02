@@ -223,7 +223,7 @@ def test_formal_child_requires_output_directly_under_storage_root(tmp_path, form
 
 
 def test_child_curves_show_weighted_validation_total_and_native_prefix(tmp_path, monkeypatch):
-    from honf_runtime.training_output import _render_loss_curves
+    from honf_runtime.training_output import _curve_provider_identity, _render_loss_curves
     from tests.test_unified_loss_curves import _capture_figures
 
     metrics, configs, plots = tmp_path / 'metrics', tmp_path / 'configs', tmp_path / 'plots/training'
@@ -261,7 +261,8 @@ def test_child_curves_show_weighted_validation_total_and_native_prefix(tmp_path,
          'train_loss_total': .3}]
     captured = _capture_figures(monkeypatch, plots)
     identity = {'field_response': {'variant': 'field_response'}, 'validation_case_ids': [str(i) for i in range(9)]}
-    _render_loss_curves(history, plots, 'field_score', response, identity, metadata_output=metrics,
+    assert _curve_provider_identity(identity) is identity
+    _render_loss_curves(history, plots, 'field_score', response, _curve_provider_identity(identity), metadata_output=metrics,
                         separate_totals=True)
     figure = captured[0]
     total = figure['titles'].index('Total measurable validation loss')
