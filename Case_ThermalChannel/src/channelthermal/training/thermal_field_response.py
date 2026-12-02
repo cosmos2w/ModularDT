@@ -342,7 +342,9 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
         if epoch != 10:
             raise ValueError('Field-response calibration requires the completed epoch-10 common state.')
         chosen = scheduled_native_pairs(pairs, epoch, count, seed)
-        case_ids = tuple(case_id for pair in chosen for case_id in pair)
+        # A scene can occur in two scheduled edges. Its native-gradient
+        # contribution is counted once, as in the declared calibration panel.
+        case_ids = tuple(dict.fromkeys(case_id for pair in chosen for case_id in pair))
         key = SamplingKey(seed=self.seed, epoch=epoch, update_index=0, microbatch_index=0,
             stage='joint', arm=self.recipe.get('training', {}).get('sampling_arm', 'R13-3-Relative'),
             sampling_version=self.sampling_version, dataset_id=self.sampling_dataset_id)
@@ -363,15 +365,15 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
             return pieces
         training_samples = self.training_samples
         try:
-            with preserved_state(current_model):
+            with preserved_state(current_model, device=self.device):
                 current_model.train()
                 diagnostic = gradient_diagnostics(current_model,
                     {'native': native, 'absolute': auxiliary('absolute'), 'difference': auxiliary('difference')},
-                    require_nonzero=True)
+                    require_nonzero=True, rng_device=self.device)
         finally:
             self.training_samples = training_samples
         norms = diagnostic['groups']['global']['norms']
-        state['calibration'] = {'epoch': epoch, 'pairs': chosen, 'norms': norms,
+        state['calibration'] = {'epoch': epoch, 'pairs': chosen, 'native_case_ids': case_ids, 'norms': norms,
             'coefficients': {'absolute': .25 * norms['native'] / norms['absolute'],
                              'difference': .10 * norms['native'] / norms['difference']}}
         return copy.deepcopy(state['calibration'])

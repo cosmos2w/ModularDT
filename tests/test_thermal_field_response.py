@@ -59,6 +59,55 @@ def test_field_only_matches_full_roles_and_interpolates_off_centre_curl():
     torch.testing.assert_close(extract(sparse), interpolate_native(dense, stencil), rtol=1e-5, atol=1e-5)
 
 
+def test_calibration_counts_overlapping_pair_scenes_once(monkeypatch):
+    from types import SimpleNamespace
+    from channelthermal.training import thermal_field_response as thermal
+    from channelthermal.training import thermal_native_pair_task as native
+    from honf_runtime import gradient_diagnostics as diagnostics
+    from honf_runtime.unified_training import LossTerm, SamplingKey
+
+    used = []
+    model = torch.nn.Linear(1, 1)
+    model.architecture = 'joint'
+    model.core = SimpleNamespace(_ANCHOR_COUNT_KEYS=())
+
+    class Objective:
+        def __init__(self, provider, *, seed):
+            self.scales = self.weights = torch.ones(1)
+
+        def components(self, model, pair, *, epoch):
+            return {'absolute': model.weight.sum(), 'difference': model.weight.sum()}, {}
+
+    def make_batch(case_ids, key):
+        used.extend(case_ids)
+        return SimpleNamespace(scene_inputs=None, receivers=None, targets=None)
+
+    provider = SimpleNamespace(training_case_ids=[f'{n:04d}' for n in range(150)],
+        validation_case_ids=['v0', 'v1'], training_history_columns=lambda: (),
+        training_column_definitions=lambda: {}, identity_payload=lambda: {},
+        training_state_dict=lambda: {}, load_training_state_dict=lambda state: None,
+        loss_metadata=lambda: {}, seed=0, sampling_version=SamplingKey.CASE_EPOCH_VERSION,
+        sampling_dataset_id='test', recipe={'training': {}}, training_samples=0, device=torch.device('cpu'),
+        make_batch=make_batch,
+        predict_native=lambda current, *args, **kwargs: (current.weight.sum(), {}),
+        loss_terms=lambda prediction, *args: {'native': LossTerm(prediction, 1, 1.)},
+        loss_denominators=lambda *args, **kwargs: {'native': 1})
+    monkeypatch.setattr(native, 'build_thermal_native_pair_task',
+                        lambda *args, **kwargs: (model, provider))
+    monkeypatch.setattr(thermal, 'ThermalFieldResponseObjective', Objective)
+    def measure(current, functions, **kwargs):
+        list(functions['native']())
+        return {'groups': {'global': {'norms': {'native': 2., 'absolute': 1., 'difference': 1.}}}}
+    monkeypatch.setattr(diagnostics, 'gradient_diagnostics', measure)
+    spec = {'variant': 'field_response', 'pairs': [['0000', '0001'], ['0001', '0002'], ['0002', '0003']],
+            'validation_pairs': [['v0', 'v1']]}
+    _, actual = thermal.build_thermal_field_response_task({'thermal_field_response': spec})
+    result = actual.calibrate_common_prefix(model)
+    assert len(used) == len(set(used)) == 4
+    assert tuple(used) == result['native_case_ids']
+    assert result['coefficients'] == {'absolute': .5, 'difference': .2}
+
+
 def test_difference_contribution_preserves_calibration_and_validation_observations(monkeypatch):
     from types import SimpleNamespace
     from honf_runtime.state_response import field_response_losses

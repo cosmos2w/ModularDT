@@ -27,6 +27,7 @@ from thermal_organization_response_diagnostic import _flatten, _geometry, _scene
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', required=True, type=Path)
+    parser.add_argument('--weights', choices=('raw', 'averaged'), default='raw')
     parser.add_argument('--pack', required=True, type=Path)
     parser.add_argument('--case', required=True)
     parser.add_argument('--output', required=True, type=Path)
@@ -49,7 +50,8 @@ def main():
     raw = source.reference_baseline(args.case)
     saved = load_trusted_checkpoint(args.checkpoint, map_location='cpu')
     loader_case = args.case if metadata['partition'] == 'validation' else args.loader_validation_case
-    model, _ = build_native_checkpoint_inference(saved, validation_case_ids=(loader_case,), device=args.device)
+    model, _ = build_native_checkpoint_inference(saved, validation_case_ids=(loader_case,), device=args.device,
+        **({'weights': args.weights} if args.weights != 'raw' else {}))
     model.eval()
     if args.query_count > model.core.query_tile_size:
         raise ValueError('The capture must fit within one reader query tile.')
@@ -73,7 +75,7 @@ def main():
     payload = {'schema': 'thermal_saved_edit_organization_response_v1', 'family': args.case, 'action': 'baseline',
                'role': metadata['partition'], 'reference_metadata': metadata,
                'loader_only_validation_case': loader_case,
-               'checkpoint': str(args.checkpoint.resolve()), 'epoch': int(saved['epoch']),
+               'checkpoint': str(args.checkpoint.resolve()), 'epoch': int(saved['epoch']), 'inference_weights': args.weights,
                'pack': str(args.pack.resolve()), 'read_mode': args.read_mode, 'device': args.device,
                'seed': args.seed, 'selected_cell_ids': selected.tolist(),
                'query_selection': 'Seeded input-only fluid sample, with inlet/outlet bands.',

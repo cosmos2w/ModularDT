@@ -102,9 +102,12 @@ def _restore_worker(run, recipe_file, destination, device, *, checkpoint_path=No
         raise AssertionError('The named optimizer moments or clocks did not restore exactly.')
     if not _same(provider.training_state_dict(), checkpoint['provider_training_state']):
         raise AssertionError('The saved provider and calibration state did not restore exactly.')
-    restore_rng_state(checkpoint['rng_state'])
-    restored_rng = capture_rng_state()
-    rng_keys = ('python', 'numpy', 'torch_cpu') + (('torch_cuda',) if torch.device(device).type == 'cuda' else ())
+    restore_rng_state(checkpoint['rng_state'], device=device)
+    selected_stream = 'torch_cuda_selected' in checkpoint['rng_state']
+    restored_rng = capture_rng_state(device=device) if selected_stream else capture_rng_state()
+    rng_keys = ('python', 'numpy', 'torch_cpu')
+    if torch.device(device).type == 'cuda':
+        rng_keys += ('torch_cuda_selected',) if selected_stream else ('torch_cuda',)
     for key in rng_keys:
         if not _same(restored_rng[key], checkpoint['rng_state'][key]):
             raise AssertionError(f'The saved {key} RNG did not restore exactly.')

@@ -80,6 +80,7 @@ def attach_wind_e_cover(query: QueryBatch, scene: SceneBatch, shape: tuple[int, 
 class WindRelationAnchoredAdapter(nn.Module):
     """Case transforms, configurable E lattice and a joint three-velocity core."""
     SCHEMA = "wind_relation_anchored_adapter_v1"
+    architecture = "relation_anchored"
 
     def __init__(self, normalizer, background_profile, *, base_model_config=None, core_config=None, environment_shape=(4, 4, 4)):
         super().__init__()

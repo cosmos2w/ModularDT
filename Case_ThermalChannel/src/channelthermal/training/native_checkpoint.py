@@ -34,7 +34,7 @@ def original_heldout_case_ids(saved):
     return _response_validation_population(recipe, catalog, ())
 
 
-def build_native_checkpoint_inference(saved, *, validation_case_ids, device='cpu'):
+def build_native_checkpoint_inference(saved, *, validation_case_ids, device='cpu', weights='raw'):
     """Strictly restore native predictions without constructing a response corpus.
 
     The evaluation panel is a separate inference request. The checkpoint's
@@ -95,6 +95,8 @@ def build_native_checkpoint_inference(saved, *, validation_case_ids, device='cpu
     provider.configure_native()
     if set(provider.validation_case_ids) != set(panel):
         raise ValueError('The inference panel is outside the native validation population.')
-    model.load_state_dict(saved['model_state_dict'], strict=True)
+    from honf_runtime.parameter_averaging import load_inference_weights
+
+    load_inference_weights(model, saved, weights=weights)
     model.to(device).eval()
     return model, provider

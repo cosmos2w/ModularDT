@@ -1,0 +1,102 @@
+{
+  "architecture": "relation_anchored",
+  "catalogue_cache_ram_bytes": 34359738368,
+  "dataset": "wind",
+  "effective_batch_size": 24,
+  "environment_shape": [
+    8,
+    4,
+    4
+  ],
+  "existing_role_scale_cache": "HONF_Proj/Case_WindFarm/diagnostics/generated/joint_regional_20261009/audit/train_role_scale_cache/wind_shared_fixed24_v1-60bbffdcd862c0a4b847.json",
+  "microbatch_size": 24,
+  "optimizer_bias_norm_exclusion": true,
+  "pilot_root": "HONF_Proj/Case_WindFarm/diagnostics/generated/shared_interaction_20261007/wind_pilot",
+  "precision": "fp32",
+  "primary_queries": 8192,
+  "protocol": "development",
+  "query_tile_size": 512,
+  "role_scale_cache_dir": "HONF_Proj/Case_WindFarm/diagnostics/generated/joint_regional_20261009/audit/train_role_scale_cache",
+  "schema": "wind_relation_anchored_v1",
+  "seed": 42,
+  "total_epochs": 2000,
+  "training_profile": "field_response",
+  "initialization_seed": 0,
+  "validation_queries": 4096,
+  "validation_microbatch_size": 4,
+  "gradient_accumulation": false,
+  "training": {
+    "parameter_averaging": {
+      "start_epoch": 1000,
+      "half_life_epochs": 50
+    }
+  },
+  "execution": {
+    "checkpoint_epochs": [
+      10,
+      100,
+      200,
+      300,
+      400,
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000,
+      1100,
+      1200,
+      1300,
+      1400,
+      1500,
+      1600,
+      1700,
+      1800,
+      1900,
+      2000
+    ],
+    "curve_every": 10,
+    "latest_every": 1,
+    "monitor_epochs": [
+      10,
+      50
+    ],
+    "monitor_every": 100,
+    "progress_enabled": true,
+    "write_initial_artifacts": true
+  },
+  "evaluation_train_rows": [
+    6,
+    7,
+    8,
+    30,
+    31,
+    32,
+    75,
+    76,
+    77
+  ],
+  "evaluation_validation_rows": [
+    69,
+    70,
+    126
+  ],
+  "wind_field_response": {
+    "pair_seed": 0,
+    "validation_pairs": [
+      [
+        69,
+        126
+      ]
+    ],
+    "variant": "field_only"
+  },
+  "storage": {
+    "formal_forward_run_alias": false,
+    "max_output_bytes": 2147483648,
+    "max_peak_temporary_bytes": 1073741824,
+    "minimum_free_headroom_bytes": 214748364800,
+    "output_root": "/data2/wanglz/ModularDT/relocated_workspace/HONF_Proj/diagnostics/generated/r17_17_fresh_cross_case/training/wind_development"
+  },
+  "name": "Shared_Native_Prefix_Wind_Train72_R17_17"
+}

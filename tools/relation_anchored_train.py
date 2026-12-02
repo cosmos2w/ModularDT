@@ -110,7 +110,7 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
         initialization = recipe.get("initialization", {})
         seed = int(initialization["seed"] if "seed" in initialization else recipe["seed"])
     else:
-        seed = int(recipe["initialization"]["seed"] if thermal else recipe["seed"])
+        seed = int(recipe["initialization"]["seed"] if thermal else recipe.get("initialization_seed", recipe["seed"]))
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -131,8 +131,11 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
         from channelthermal.training.thermal_local_response import build_thermal_local_response_task
         return build_thermal_local_response_task(recipe, device=device, resume_payload=resume_payload)
     if profile == "field_response":
+        if recipe.get("dataset") == "wind":
+            from windfarm.training.field_response import build_wind_field_response_task
+            return build_wind_field_response_task(recipe, device=device, resume_payload=resume_payload)
         if not thermal:
-            raise ValueError("Field-response fitting currently requires the Thermal adapter.")
+            raise ValueError("Field-response fitting requires the Thermal or Wind adapter.")
         from channelthermal.training.thermal_field_response import build_thermal_field_response_task
 
         model, provider = build_thermal_field_response_task(recipe, device=device, resume_payload=resume_payload)
@@ -370,6 +373,7 @@ def engine_for(recipe, *, device, execution_horizon=None):
         curve_every=int(policy.get("curve_every", 10)), progress_enabled=bool(policy.get("progress_enabled", True)),
         gradient_clip=float(recipe.get("optimizer", {}).get("gradient_clip", recipe.get("gradient_clip", 1.0))), sampling_version=SamplingKey.CASE_EPOCH_VERSION,
         training_mode="joint", write_initial_artifacts=bool(policy.get("write_initial_artifacts", True)),
+        parameter_averaging=recipe.get("training", {}).get("parameter_averaging"),
     )
     engine_type = TrainingEngine
     if thermal and recipe.get("r16_10_posttrain") is not None:
@@ -399,6 +403,8 @@ def main(argv=None):
     parser.add_argument("--extend-horizon", action="store_true",
                         help="Explicit same-run extension; retain the saved recipe and optimizer schedule")
     parser.add_argument("--checkpoint", default="latest")
+    parser.add_argument("--weights", choices=("raw", "averaged"), default="raw",
+                        help="Evaluate raw or saved averaged model parameters")
     parser.add_argument("--compact-history", action=argparse.BooleanOptionalAction, default=None,
                         help="Optional output-only history format; retain every recorded epoch")
     parser.add_argument("--cuda-memory-fraction", type=float,
@@ -598,7 +604,8 @@ def main(argv=None):
         if (saved_identity["recipe"] != recipe or not provider_identity_matches_for_inference(
                 recipe, saved_identity["provider_identity"], dict(provider.identity_payload()))):
             raise ValueError("The recipe or native provider differs from the saved run.")
-        model.load_state_dict(saved["model_state_dict"], strict=True)
+        from honf_runtime.parameter_averaging import load_inference_weights
+        load_inference_weights(model, saved, weights=args.weights)
         model.to(args.device)
         restore = getattr(provider, "load_training_state_dict", None)
         if callable(restore):

@@ -54,7 +54,7 @@ def select_evaluation_ids(available, *, requested=None, all_ids=False, presample
     return available[:max(1, int(len(available) * .1 + .5))]
 
 
-def restore_model(recipe, run, checkpoint, device):
+def restore_model(recipe, run, checkpoint, device, *, weights='raw'):
     path = resolve_checkpoint(run, checkpoint)
     saved = load_trusted_checkpoint(path, map_location='cpu')
     identity = saved['experiment_identity']
@@ -70,7 +70,8 @@ def restore_model(recipe, run, checkpoint, device):
     model, provider = build(recipe, device=device, **options)
     if not provider_identity_matches_for_inference(recipe, identity['provider_identity'], dict(provider.identity_payload())):
         raise ValueError('The recipe or native provider differs from the saved run.')
-    model.load_state_dict(saved['model_state_dict'], strict=True)
+    from honf_runtime.parameter_averaging import load_inference_weights
+    load_inference_weights(model, saved, weights=weights)
     model.to(device)
     restore = getattr(provider, 'load_training_state_dict', None)
     if callable(restore):

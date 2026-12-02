@@ -76,7 +76,8 @@ def main():
     model = nn.Linear(1, 1)
     provider = OrderedLossProvider(config)
     settings = replace(_config(), total_epochs=4, monitor_every=1, checkpoint_epochs=(2, 4),
-                       training_mode='joint', progress_enabled=False)
+                       training_mode='joint', progress_enabled=False,
+                       parameter_averaging=config.get('parameter_averaging'))
     # Plot rendering is unrelated to the CSV/checkpoint contract being tested.
     runtime._render_loss_curves = lambda *args, **kwargs: None
     TrainingEngine(settings, device='cpu').fit(

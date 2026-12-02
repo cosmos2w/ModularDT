@@ -134,3 +134,44 @@ def test_local_profile_saved_edit_restore_uses_shared_dispatcher(monkeypatch):
     assert path == 'saved.pt' and actual is saved
     assert calls[0] == ('dispatch', recipe, 'cpu', {'resume_payload': saved})
     assert ('provider', saved['provider_training_state']) in calls
+
+
+def test_shared_restore_selects_average_without_changing_raw_parent(monkeypatch):
+    import torch
+    from torch import nn
+    from honf_runtime.parameter_averaging import ParameterAveraging
+    from tools import thermal_state_response_evaluate as restore_module
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor([2.]))
+            self.register_buffer('physical_frame', torch.tensor(7, dtype=torch.int64))
+
+    raw = Model()
+    average = ParameterAveraging({'start_epoch': 1, 'half_life_epochs': 1})
+    average.completed_epoch(raw, 1)
+    with torch.no_grad():
+        raw.weight.fill_(10.)
+        raw.physical_frame.fill_(9)
+    average.completed_epoch(raw, 2)
+    recipe = {'training_profile': 'field_response'}
+    saved = {'epoch': 2, 'experiment_identity': {'recipe': recipe, 'provider_identity': {'case': 'fixture'}},
+             'model_state_dict': raw.state_dict(), 'parameter_averaging_state': average.state_dict(),
+             'provider_training_state': {'calibration': 'unchanged'}}
+    restored_states = []
+
+    class Provider:
+        def identity_payload(self): return {'case': 'fixture'}
+        def load_training_state_dict(self, state): restored_states.append(state)
+
+    monkeypatch.setattr(restore_module, 'resolve_checkpoint', lambda *_: 'raw_parent.pt')
+    monkeypatch.setattr(restore_module, 'load_trusted_checkpoint', lambda *_, **__: saved)
+    monkeypatch.setattr(restore_module, 'build', lambda *_, **__: (Model(), Provider()))
+    model, _, returned, path = restore_module.restore_model(recipe, 'run', 'latest', 'cpu', weights='averaged')
+    assert model.weight.item() == 6.
+    assert model.physical_frame.item() == 9
+    assert not model.training
+    assert returned is saved and path == 'raw_parent.pt'
+    assert saved['model_state_dict']['weight'].item() == 10.
+    assert restored_states == [saved['provider_training_state']]

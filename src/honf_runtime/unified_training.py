@@ -30,6 +30,7 @@ from torch import nn
 from tqdm.auto import tqdm
 
 from .paths import PROJECT_ROOT
+from .parameter_averaging import ParameterAveraging, validate_parameter_averaging_config
 from .reproducibility import environment_snapshot, source_state_snapshot
 from .run_layout import RunLayout, resolve_checkpoint
 # Keep these imports for existing callers and saved-history tools.
@@ -268,6 +269,7 @@ class EngineConfig:
     sampling_version: str = SamplingKey.LEGACY_VERSION
     training_mode: str = "refinement"
     write_initial_artifacts: bool = False
+    parameter_averaging: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("refinement", "joint"):
@@ -276,6 +278,8 @@ class EngineConfig:
             raise ValueError("Initial artifact control must be boolean.")
         if type(self.progress_enabled) is not bool:
             raise ValueError("Progress display control must be boolean.")
+        if self.parameter_averaging is not None:
+            validate_parameter_averaging_config(self.parameter_averaging)
         if self.sampling_version not in SamplingKey.SUPPORTED_VERSIONS:
             raise ValueError(f"Unsupported query sampling version {self.sampling_version!r}.")
         if min(self.microbatch_cases, self.effective_cases, self.total_epochs, self.monitor_every) < 1:
@@ -330,7 +334,8 @@ def _engine_config_payload(config: EngineConfig) -> dict[str, Any]:
                           ("latest_every", None), ("curve_every", 10),
                           ("progress_enabled", True),
                           ("sampling_version", SamplingKey.LEGACY_VERSION),
-                          ("training_mode", "refinement"), ("write_initial_artifacts", False)):
+                          ("training_mode", "refinement"), ("write_initial_artifacts", False),
+                          ("parameter_averaging", None)):
         if payload[name] == default:
             payload.pop(name)
     # Older identities omitted both the default (None) and explicit disabled
@@ -1019,25 +1024,52 @@ def _cpu_tree(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def capture_rng_state() -> dict[str, Any]:
-    """Capture all process RNGs needed for exact epoch-boundary continuation."""
+def capture_rng_state(device: torch.device | str | None = None) -> dict[str, Any]:
+    """Capture host RNGs and, when specified, only the selected CUDA stream.
+
+    Omitting ``device`` retains the historical all-visible-device snapshot for
+    callers that use it to preserve a whole process around diagnostics.
+    """
 
     state: dict[str, Any] = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch_cpu": torch.get_rng_state().clone(),
     }
-    if torch.cuda.is_available():
+    selected = torch.device(device) if device is not None else None
+    if selected is not None and selected.type == "cuda":
+        index = torch.cuda.current_device() if selected.index is None else selected.index
+        state["torch_cuda_selected"] = torch.cuda.get_rng_state(index).clone()
+        state["torch_cuda_selected_source_index"] = index
+    elif selected is None and torch.cuda.is_available():
         state["torch_cuda"] = [item.clone() for item in torch.cuda.get_rng_state_all()]
     return state
 
 
-def restore_rng_state(state: Mapping[str, Any]) -> None:
+def restore_rng_state(state: Mapping[str, Any], *, device: torch.device | str | None = None) -> None:
+    """Restore a saved selected CUDA stream onto the current selected device.
+
+    Old all-device checkpoints retain their historical ordinal restoration; a
+    single saved legacy stream can also be mapped to a different target ordinal.
+    """
     random.setstate(state["python"])
     np.random.set_state(state["numpy"])
     torch.set_rng_state(state["torch_cpu"].cpu())
-    if "torch_cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all([item.cpu() for item in state["torch_cuda"]])
+    target = torch.device(device) if device is not None else None
+    if "torch_cuda_selected" in state:
+        if target is not None and target.type != "cuda":
+            return
+        if not torch.cuda.is_available():
+            return
+        if target is None:
+            target = torch.device("cuda", int(state["torch_cuda_selected_source_index"]))
+        torch.cuda.set_rng_state(state["torch_cuda_selected"].cpu(), device=target)
+    elif "torch_cuda" in state and torch.cuda.is_available():
+        streams = state["torch_cuda"]
+        if target is not None and target.type == "cuda" and len(streams) == 1:
+            torch.cuda.set_rng_state(streams[0].cpu(), device=target)
+        elif target is None or target.type == "cuda":
+            torch.cuda.set_rng_state_all([item.cpu() for item in streams])
 
 
 def named_optimizer_state(model: nn.Module, optimizer: torch.optim.Optimizer) -> dict[str, Any]:
@@ -1910,7 +1942,7 @@ class TrainingEngine:
         sampling_records: list[str] = []
         work: dict[str, float] = {}
         batch_records: list[dict[str, Any]] = []
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         original_training = model.training
         buffer_snapshot = {
             name: value.detach().clone() for name, value in model.named_buffers()
@@ -2011,7 +2043,7 @@ class TrainingEngine:
                     provider_state_loader(provider_state)
             finally:
                 if restore_random_state:
-                    restore_rng_state(rng_state)
+                    restore_rng_state(rng_state, device=self.device)
 
         def _norm(rows: Mapping[str, torch.Tensor], selected: Sequence[str]) -> float:
             values = [rows[name] for name in selected if name in rows]
@@ -2184,7 +2216,7 @@ class TrainingEngine:
         weighted_losses = {name: 0.0 for name in planned}
         sampling_records: list[str] = []
         batch_records: list[dict[str, Any]] = []
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         original_training = model.training
         buffer_snapshot = {
             name: value.detach().clone() for name, value in model.named_buffers()
@@ -2247,7 +2279,7 @@ class TrainingEngine:
                 if provider_state is not None and callable(provider_state_loader):
                     provider_state_loader(provider_state)
             finally:
-                restore_rng_state(rng_state)
+                restore_rng_state(rng_state, device=self.device)
         for name, expected in planned.items():
             if not math.isclose(observed[name], expected, rel_tol=1.0e-6, abs_tol=1.0e-7):
                 raise ValueError(f"Actual denominator for {name!r} ({observed[name]}) differs from prepass ({expected}).")
@@ -2361,13 +2393,13 @@ class TrainingEngine:
                 (spec.name, tuple(spec.parameter_names)) for spec in source_specs)
 
         results: dict[str, Any] = {}
-        comparison_rng = capture_rng_state()
+        comparison_rng = capture_rng_state(self.device)
         provider_state_reader = getattr(provider, "training_state_dict", None)
         provider_state_loader = getattr(provider, "load_training_state_dict", None)
         starting_provider_state = copy.deepcopy(provider_state_reader()) if callable(provider_state_reader) else None
         try:
             for arm_name, overrides in interventions.items():
-                restore_rng_state(comparison_rng)
+                restore_rng_state(comparison_rng, device=self.device)
                 clone = copy.deepcopy(clone_template).to(self.device)
                 clone.train(True)
                 initial = {
@@ -2464,7 +2496,7 @@ class TrainingEngine:
                     if starting_provider_state is not None and callable(provider_state_loader):
                         provider_state_loader(starting_provider_state)
                 finally:
-                    restore_rng_state(comparison_rng)
+                    restore_rng_state(comparison_rng, device=self.device)
         return {
             "optimizer_updates": declared_optimizer_updates,
             "optimizer_state_start": "checkpoint_named_state" if optimizer_state_by_name is not None else "fresh_zero_moments",
@@ -3043,7 +3075,7 @@ class TrainingEngine:
         del phase
         validation_phase = "joint" if self.config.training_mode == "joint" else "hard"
         previous_mode = model.training
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         records: list[Mapping[str, Any]] = []
         reader_records: dict[str, list[Mapping[str, Any]]] = {}
         loss_totals: dict[str, dict[str, float]] = {}
@@ -3070,7 +3102,7 @@ class TrainingEngine:
                     state_reader = getattr(provider, "training_state_dict", None)
                     state_restorer = getattr(provider, "load_training_state_dict", None)
                     provider_state = copy.deepcopy(state_reader()) if callable(state_reader) else None
-                    objective_rng = capture_rng_state()
+                    objective_rng = capture_rng_state(self.device)
                     objective_mode = model.training
                     try:
                         objective_predictor = getattr(provider, "validation_objective_predictions", None)
@@ -3086,7 +3118,7 @@ class TrainingEngine:
                             loss_predictions, batch.targets, loss_auxiliary, batch=batch, arm=arm)
                     finally:
                         model.train(objective_mode)
-                        restore_rng_state(objective_rng)
+                        restore_rng_state(objective_rng, device=self.device)
                         if provider_state is not None and callable(state_restorer):
                             state_restorer(provider_state)
                     if not isinstance(terms, Mapping):
@@ -3127,13 +3159,13 @@ class TrainingEngine:
                 state_reader = getattr(provider, "training_state_dict", None)
                 state_restorer = getattr(provider, "load_training_state_dict", None)
                 provider_state = copy.deepcopy(state_reader()) if callable(state_reader) else None
-                auxiliary_rng = capture_rng_state()
+                auxiliary_rng = capture_rng_state(self.device)
                 auxiliary_mode = model.training
                 try:
                     terms = auxiliary_validation(model, epoch=epoch, arm=arm)
                 finally:
                     model.train(auxiliary_mode)
-                    restore_rng_state(auxiliary_rng)
+                    restore_rng_state(auxiliary_rng, device=self.device)
                     if provider_state is not None and callable(state_restorer):
                         state_restorer(provider_state)
                 if not isinstance(terms, Mapping):
@@ -3178,7 +3210,7 @@ class TrainingEngine:
         finally:
             torch.set_grad_enabled(previous_grad_mode)
             model.train(previous_mode)
-            restore_rng_state(rng_state)
+            restore_rng_state(rng_state, device=self.device)
         result["validation_execution_mode"] = arm
         result["validation_route_phase"] = validation_phase
         return result
@@ -3198,6 +3230,7 @@ class TrainingEngine:
         group_specs: Sequence[OptimizerGroupSpec],
         provider_training_state: Mapping[str, Any] | None = None,
         source_read_auxiliary_state: Mapping[str, Any] | None = None,
+        parameter_averaging_state: Mapping[str, Any] | None = None,
         include_history: bool = True,
     ) -> dict[str, Any]:
         payload = {
@@ -3209,7 +3242,7 @@ class TrainingEngine:
             "current_epoch": int(epoch),
             "model_state_dict": _cpu_tree(model.state_dict()),
             "optimizer_state_by_name": named_optimizer_state(model, optimizer),
-            "rng_state": _cpu_tree(capture_rng_state()),
+            "rng_state": _cpu_tree(capture_rng_state(self.device)),
             "sampler_state": _cpu_tree(sampler_state),
             "best_field_score": float(best_field),
             "best_response_guarded_score": float(best_guarded),
@@ -3224,6 +3257,8 @@ class TrainingEngine:
             payload["checkpoint_schema_version"] = 2
         if source_read_auxiliary_state is not None:
             payload["source_read_auxiliary_state"] = _cpu_tree(source_read_auxiliary_state)
+        if parameter_averaging_state is not None:
+            payload["parameter_averaging_state"] = _cpu_tree(parameter_averaging_state)
         return payload
 
     @_exclusive_training_run
@@ -4187,7 +4222,14 @@ class TrainingEngine:
             from .state_priority import recording_columns_and_definitions
             declared, column_definitions = recording_columns_and_definitions(provider)
             base_columns = ("epoch", "phase", "arm", "temperature", "case_visits", "optimizer_updates",
-                            "microbatches", "partial_update_cases", "train_seconds", "train_loss_total")
+                            "microbatches", "partial_update_cases", "train_seconds")
+            if self.config.parameter_averaging is not None:
+                from .parameter_averaging import parameter_averaging_recording_columns
+
+                averaging_columns, averaging_definitions = parameter_averaging_recording_columns()
+                base_columns += averaging_columns
+                column_definitions = {**column_definitions, **averaging_definitions}
+            base_columns += ("train_loss_total",)
             csv_columns = (*base_columns,
                 *(f"learning_rates.{group['group_name']}" for group in optimizer.param_groups), *declared)
             metadata_reader = getattr(provider, "loss_metadata", None)
@@ -4293,7 +4335,14 @@ class TrainingEngine:
                     target_device=self.device,
                 )
             else:
-                restore_rng_state(restored_rng)
+                restore_rng_state(restored_rng, device=self.device)
+        parameter_average = (ParameterAveraging(self.config.parameter_averaging)
+                             if self.config.parameter_averaging is not None else None)
+        if parameter_average is not None and source_payload is not None:
+            saved_average = source_payload.get("parameter_averaging_state")
+            if saved_average is None:
+                raise ValueError("Averaging-enabled resume requires the saved parameter averaging state.")
+            parameter_average.load_state_dict(saved_average, model, checkpoint_epoch=int(source_payload["epoch"]))
         if relation_guided_transfer is not None or joint_member_routing_transfer is not None:
             provider.prepare_transfer_health(model, source_epoch=int(source_payload["epoch"]))
         if source_read_child is not None:
@@ -5091,6 +5140,17 @@ class TrainingEngine:
                 epoch_hook = getattr(provider, "completed_training_epoch", None)
                 if callable(epoch_hook):
                     epoch_hook(model, self, epoch, output, row)
+                if parameter_average is not None:
+                    if epoch >= parameter_average.start_epoch:
+                        if self.device.type == "cuda":
+                            torch.cuda.synchronize(self.device)
+                        averaging_started = time.perf_counter()
+                        parameter_average.completed_epoch(model, epoch)
+                        if self.device.type == "cuda":
+                            torch.cuda.synchronize(self.device)
+                        row["parameter_averaging_seconds"] = time.perf_counter() - averaging_started
+                    else:
+                        row["parameter_averaging_seconds"] = 0.0
                 clean_stop_request = _read_clean_stop_request(output, clean_stop_name)
                 clean_stop_requested = clean_stop_request is not None
                 review = (epoch % self.config.monitor_every == 0 or epoch in self.config.monitor_epochs
@@ -5283,7 +5343,9 @@ class TrainingEngine:
                         provider_training_state=getattr(provider, "training_state_dict", dict)(),
                         source_read_auxiliary_state=(
                             source_read_manager.state_dict() if source_read_manager is not None else None
-                        ), include_history=not csv_output)
+                        ), parameter_averaging_state=(parameter_average.state_dict()
+                                                     if parameter_average is not None else None),
+                        include_history=not csv_output)
                     if resume_amendments:
                         payload["resume_amendments"] = resume_amendments
                     if branch_parent is not None:
@@ -5340,7 +5402,7 @@ class TrainingEngine:
                         response_metadata = metadata_reader() if callable(metadata_reader) else {}
                         curve_identity = {**provider_identity,
                                           "state_response_calibration": response_metadata.get("calibration")}
-                    curve_rng = capture_rng_state()
+                    curve_rng = capture_rng_state(self.device)
                     try:
                         _render_loss_curves(
                             history,
@@ -5354,7 +5416,7 @@ class TrainingEngine:
                             **({"separate_totals": True} if csv_output else {}),
                         )
                     finally:
-                        restore_rng_state(curve_rng)
+                        restore_rng_state(curve_rng, device=self.device)
                 completed_visits += len(ordered_cases)
                 completed_updates += len(update_rows)
                 _atomic_json(layout.write_path("progress.json"), {

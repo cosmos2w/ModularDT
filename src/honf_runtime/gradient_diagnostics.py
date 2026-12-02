@@ -11,14 +11,19 @@ import torch
 
 
 @contextmanager
-def preserved_state(model, optimizer=None):
-    """Restore parameters, buffers, gradients, mode, optimizer and all RNGs even on error."""
+def preserved_state(model, optimizer=None, *, device=None):
+    """Restore model and RNG state, optionally limiting CUDA to the selected device."""
     state = copy.deepcopy(model.state_dict())
     modes = [(m, m.training) for m in model.modules()]
     grads = [(p, None if p.grad is None else p.grad.detach().clone()) for p in model.parameters()]
     optim = copy.deepcopy(optimizer.state_dict()) if optimizer is not None else None
-    rng = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
-           torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None)
+    if device is None:
+        rng = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+               torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None)
+    else:
+        from .unified_training import capture_rng_state
+
+        rng = capture_rng_state(device)
     try:
         yield
     finally:
@@ -29,9 +34,14 @@ def preserved_state(model, optimizer=None):
             param.grad = grad
         if optimizer is not None:
             optimizer.load_state_dict(optim)
-        random.setstate(rng[0]); np.random.set_state(rng[1]); torch.set_rng_state(rng[2])
-        if rng[3] is not None:
-            torch.cuda.set_rng_state_all(rng[3])
+        if device is None:
+            random.setstate(rng[0]); np.random.set_state(rng[1]); torch.set_rng_state(rng[2])
+            if rng[3] is not None:
+                torch.cuda.set_rng_state_all(rng[3])
+        else:
+            from .unified_training import restore_rng_state
+
+            restore_rng_state(rng, device=device)
 
 
 def _parameters(model):
@@ -86,7 +96,7 @@ def _cos(a, b):
     return float(sum((x.double() * y.double()).sum().item() for x, y in zip(a, b)) / (na * nb))
 
 
-def gradient_diagnostics(model, loss_fns, parameter_groups=None, *, require_nonzero=False):
+def gradient_diagnostics(model, loss_fns, parameter_groups=None, *, require_nonzero=False, rng_device=None):
     """Return mean losses, global/group gradient norms and pairwise cosine similarities.
 
     parameter_groups maps names to iterables of exact model parameter names. Unused
@@ -103,7 +113,7 @@ def gradient_diagnostics(model, loss_fns, parameter_groups=None, *, require_nonz
                 raise ValueError(f'Invalid parameter group: {name}')
             groups[name] = members
     losses, gradients = {}, {}
-    with preserved_state(model):
+    with preserved_state(model, device=rng_device):
         for key, fn in loss_fns.items():
             losses[key], gradients[key] = _gradient(fn, params)
             if require_nonzero and _norm(gradients[key]) == 0:

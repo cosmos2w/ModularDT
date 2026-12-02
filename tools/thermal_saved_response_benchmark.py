@@ -148,7 +148,7 @@ def select_panel(panel, selections):
     return result
 
 
-def strict_request(model, checkpoint, epoch, panel, output, *, device):
+def strict_request(model, checkpoint, epoch, panel, output, *, device, weights='raw'):
     """Evaluate the saved seven-candidate request and persist choices before truth."""
     import torch
     from channelthermal.native_design import build_native_design, score_native_design
@@ -194,7 +194,7 @@ def strict_request(model, checkpoint, epoch, panel, output, *, device):
             selections[mode] = {'action': chosen, 'predicted_delta': deltas[chosen]}
     output = Path(output)
     prediction_path = output.with_name(output.stem + '_predictions.json')
-    _write_new(prediction_path, {'checkpoint': str(checkpoint), 'request': request,
+    _write_new(prediction_path, {'checkpoint': str(checkpoint), 'inference_weights': weights, 'request': request,
                                  'states': states, 'model_only_selections': selections})
     # Re-open physical outcomes only after all choices are persisted.
     physical_manifest = _read(action_manifest_path)
@@ -234,7 +234,7 @@ def strict_request(model, checkpoint, epoch, panel, output, *, device):
                                        'it does not certify a safe deployed decision.'}
 
 
-def evaluate(panel_path, checkpoint, output_dir, *, device, roles=None, include_strict=True):
+def evaluate(panel_path, checkpoint, output_dir, *, device, roles=None, include_strict=True, weights='raw'):
     panel_path, checkpoint = Path(panel_path).resolve(strict=True), Path(checkpoint).resolve(strict=True)
     panel = _read(panel_path)
     subset = panel.get('action_subset') is True
@@ -268,9 +268,10 @@ def evaluate(panel_path, checkpoint, output_dir, *, device, roles=None, include_
         raise FileExistsError('Choose an empty evaluation output directory.')
     saved = load_trusted_checkpoint(checkpoint, map_location='cpu')
     validation_case = original_heldout_case_ids(saved)[0]
-    model, provider = build_native_checkpoint_inference(saved, validation_case_ids=(validation_case,), device=device)
+    model, provider = build_native_checkpoint_inference(saved, validation_case_ids=(validation_case,), device=device,
+                                                       **({'weights': weights} if weights != 'raw' else {}))
     exposure = native_exposure(panel, provider.training_case_ids)
-    exposure.update(checkpoint=str(checkpoint), epoch=int(saved['epoch']), panel=str(panel_path))
+    exposure.update(checkpoint=str(checkpoint), epoch=int(saved['epoch']), panel=str(panel_path), inference_weights=weights)
     _write_new(output / 'native_exposure.json', exposure)
     for role in requested:
         families = panel['roles'][role]['families']
@@ -280,19 +281,20 @@ def evaluate(panel_path, checkpoint, output_dir, *, device, roles=None, include_
         board = family_board(model, provider, historical, role, panel['training_inputs'], destination,
                              selected_families=ids, expected_actions=expected, source_paths=panel['source_paths'],
                              allow_action_subset=subset)
-        board.update(checkpoint=str(checkpoint), epoch=int(saved['epoch']), fixed_panel=str(panel_path),
+        board.update(checkpoint=str(checkpoint), epoch=int(saved['epoch']), fixed_panel=str(panel_path), inference_weights=weights,
                      historical_population_count=panel['roles'][role]['historical_population_count'],
                      exposure_record=str(output / 'native_exposure.json'))
         _write_new(destination, board)
         print(json.dumps({'role': role, 'families': len(ids), 'status': 'complete'}), flush=True)
     if include_strict:
         strict_path = output / 'strict.json'
-        strict = strict_request(model, checkpoint, saved['epoch'], panel, strict_path, device=device)
+        strict = strict_request(model, checkpoint, saved['epoch'], panel, strict_path, device=device, weights=weights)
+        strict['inference_weights'] = weights
         strict['native_baseline_in_current_training'] = panel['strict_request']['case_id'] in set(map(str, provider.training_case_ids))
         _write_new(strict_path, strict)
     evaluated_families = sum(len(panel['roles'][role]['families']) for role in requested)
     evaluated_edits = sum(len(family['actions']) for role in requested for family in panel['roles'][role]['families'])
-    _write_new(output / 'evaluation_summary.json', {'checkpoint': str(checkpoint), 'epoch': int(saved['epoch']),
+    _write_new(output / 'evaluation_summary.json', {'checkpoint': str(checkpoint), 'epoch': int(saved['epoch']), 'inference_weights': weights,
         'panel': str(panel_path), 'roles': list(requested), 'family_count': evaluated_families,
         'edit_count': evaluated_edits, 'fixed_panel_family_count': panel['family_count'],
         'fixed_panel_edit_count': panel['edit_count'], 'action_subset': subset,
@@ -323,6 +325,7 @@ def main(argv=None):
     run.add_argument('--checkpoint', type=Path, required=True)
     run.add_argument('--output-dir', type=Path, required=True)
     run.add_argument('--device', default='cpu')
+    run.add_argument('--weights', choices=('raw', 'averaged'), default='raw')
     run.add_argument('--role', choices=ROLES, action='append', help='Evaluate only these saved roles; repeat as needed')
     run.add_argument('--skip-strict-request', action='store_true', help='Omit the separate saved seven-candidate request')
     args = parser.parse_args(argv)
@@ -341,7 +344,7 @@ def main(argv=None):
                           'edits': panel['edit_count']}))
     else:
         evaluate(args.panel, args.checkpoint, args.output_dir, device=args.device,
-                 roles=args.role, include_strict=not args.skip_strict_request)
+                 roles=args.role, include_strict=not args.skip_strict_request, weights=args.weights)
 
 
 if __name__ == '__main__':

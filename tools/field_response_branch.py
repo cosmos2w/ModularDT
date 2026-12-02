@@ -20,6 +20,8 @@ def main(argv=None):
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--calibration', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--technical-wind-tile-change', action='store_true',
+                        help='For technical timing only, branch a Wind 1024-tile prefix into a 512-tile child')
     args = parser.parse_args(argv)
     recipe = json.loads(args.recipe.read_text())
     calibration = json.loads(args.calibration.read_text())
@@ -30,9 +32,10 @@ def main(argv=None):
     # This records no training and changes no source-run artifact.
     from honf_runtime.state_response_storage import prepare_state_response_storage
     prepare_state_response_storage(recipe, args.output, model, completed_epoch=0,
-        stop_after=recipe['training']['local_horizon'], checkpoint_epochs=engine.config.checkpoint_epochs)
+        stop_after=engine.config.total_epochs, checkpoint_epochs=engine.config.checkpoint_epochs)
     receipt = initialize_native_prefix_child(args.source, args.output, recipe, model,
-                                             provider, engine, calibration=calibration)
+                                             provider, engine, calibration=calibration,
+                                             technical_wind_tile_change=args.technical_wind_tile_change)
     print(json.dumps({'output': str(args.output.resolve()), **receipt}, indent=2))
     return 0
 

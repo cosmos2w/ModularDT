@@ -38,9 +38,11 @@ def _native_recipe(recipe):
         result.pop('thermal_local_response', None)
     for key in ('name', 'storage', 'field_response_parent'):
         result.pop(key, None)
-    response = result.get('thermal_field_response', {})
-    for key in ('variant', 'label', 'calibration', 'difference_weight_amplitude'):
-        response.pop(key, None)
+    for field_key in ('thermal_field_response', 'wind_field_response'):
+        response = result.get(field_key, {})
+        for key in ('variant', 'label', 'calibration', 'difference_weight_amplitude',
+                    'difference_contribution_multiplier'):
+            response.pop(key, None)
     result.get('execution_config', {}).pop('native_retention_fraction', None)
     if result.get('execution_config') == {}:
         result.pop('execution_config')
@@ -49,8 +51,56 @@ def _native_recipe(recipe):
     return result
 
 
+def validate_native_prefix_recipes(parent_recipe, recipe, *, technical_wind_tile_change=False):
+    """Check that a paired child changes only its permitted auxiliary operation."""
+    wind = parent_recipe.get('dataset') == 'wind'
+    field_key = 'wind_field_response' if wind else 'thermal_field_response'
+    parent_batch = parent_recipe.get('training', {}).get('microbatch_cases')
+    child_batch = recipe.get('training', {}).get('microbatch_cases')
+    local_profile = recipe.get('training_profile') == 'local_multisecant_response'
+    observation_profile = recipe.get('training_profile') == 'observation_response'
+    amplitude = recipe.get('thermal_field_response', {}).get('difference_weight_amplitude', 0)
+    if amplitude not in (0, 0.5, 0.7):
+        raise ValueError('The inactive prefix permits only the declared auxiliary weighting strengths.')
+    if (local_profile or observation_profile) and (wind or parent_batch != child_batch):
+        raise ValueError('General-response children must preserve the Thermal native prefix microbatch.')
+    if observation_profile:
+        prior = recipe.get('member_routing', {}).get('model', {}).get('within_role_access_prior')
+        if prior not in (None, 'measure_only'):
+            raise ValueError('A native-prefix organization control supports only within-role measure-only priors.')
+    if parent_batch != child_batch and not (parent_batch == 24 and child_batch in (6, 12)
+            and recipe.get('training', {}).get('effective_batch_size') == 48):
+        raise ValueError('Only the declared effective-batch-preserving microbatch changes are supported.')
+    field = recipe.get(field_key, {})
+    multiplier = field.get('difference_contribution_multiplier')
+    if multiplier is not None:
+        from .state_response import field_response_difference_multiplier
+        if field.get('variant') != 'field_response':
+            raise ValueError('A difference contribution multiplier requires field_response.')
+        field_response_difference_multiplier(multiplier)
+    if (parent_recipe.get('training_profile') != 'field_response'
+            or parent_recipe.get(field_key, {}).get('variant') != 'field_only'
+            or not ((recipe.get('training_profile') == 'field_response'
+                     and field.get('variant') in ('field_anchors', 'field_response'))
+                    or (local_profile and recipe.get('thermal_local_response', {}).get('variant') in
+                        ('state_anchors', 'uniform_response', 'multisecant_response', 'soft_inverse_response',
+                         'targeted_reynolds_response', 'trace_matched_uniform_response'))
+                    or (observation_profile and recipe.get('observation_response', {}).get('variant') in
+                        ('anchors', 'contrasts', 'spatial_contrasts')))):
+        raise ValueError('Field-response children require the completed native-only epoch-ten prefix.')
+    native_parent, native_child = _native_recipe(parent_recipe), _native_recipe(recipe)
+    if technical_wind_tile_change:
+        if (not wind or parent_recipe.get('query_tile_size') != 1024
+                or recipe.get('query_tile_size') != 512):
+            raise ValueError('Technical Wind tile comparison only supports the declared 1024-to-512 change.')
+        native_child['query_tile_size'] = native_parent['query_tile_size']
+    if native_parent != native_child:
+        raise ValueError('Common-prefix branching cannot change native data, model, objective, sampling or schedule.')
+
+
 def initialize_native_prefix_child(source_checkpoint, output, recipe, model, provider, engine,
-                                   *, calibration=None, render_curves=True):
+                                   *, calibration=None, render_curves=True,
+                                   technical_wind_tile_change=False):
     """Initialize a fresh child, inheriting native training state and scalar rows.
 
     The caller builds the child through its maintained entry point. Calibration
@@ -70,37 +120,19 @@ def initialize_native_prefix_child(source_checkpoint, output, recipe, model, pro
         raise ValueError('Common-prefix field-response branching requires case_epoch_v1 sampling.')
     parent_identity = source['experiment_identity']
     parent_recipe = parent_identity['recipe']
-    amplitude = recipe.get('thermal_field_response', {}).get('difference_weight_amplitude', 0)
-    if amplitude not in (0, 0.5, 0.7):
-        raise ValueError('The inactive prefix permits only the declared auxiliary weighting strengths.')
     parent_batch = parent_recipe.get('training', {}).get('microbatch_cases')
     child_batch = recipe.get('training', {}).get('microbatch_cases')
     local_profile = recipe.get('training_profile') == 'local_multisecant_response'
     observation_profile = recipe.get('training_profile') == 'observation_response'
-    if (local_profile or observation_profile) and parent_batch != child_batch:
-        raise ValueError('General-response children must preserve the native prefix microbatch.')
-    if observation_profile:
-        prior = recipe.get('member_routing', {}).get('model', {}).get('within_role_access_prior')
-        if prior not in (None, 'measure_only'):
-            raise ValueError('A native-prefix organization control supports only within-role measure-only priors.')
-    if parent_batch != child_batch and not (parent_batch == 24 and child_batch in (6, 12)
-            and recipe.get('training', {}).get('effective_batch_size') == 48):
-        raise ValueError('Only the declared effective-batch-preserving microbatch changes are supported.')
-    if (source.get('epoch') != 10 or parent_recipe.get('training_profile') != 'field_response'
-            or parent_recipe.get('thermal_field_response', {}).get('variant') != 'field_only'
-            or not ((recipe.get('training_profile') == 'field_response'
-                     and recipe.get('thermal_field_response', {}).get('variant') in
-                     ('field_anchors', 'field_response'))
-                    or (local_profile and recipe.get('thermal_local_response', {}).get('variant') in
-                        ('state_anchors', 'uniform_response', 'multisecant_response', 'soft_inverse_response',
-                         'targeted_reynolds_response', 'trace_matched_uniform_response'))
-                    or (observation_profile and recipe.get('observation_response', {}).get('variant') in
-                        ('anchors', 'contrasts', 'spatial_contrasts')))):
+    if source.get('epoch') != 10:
         raise ValueError('Field-response children require the completed native-only epoch-ten prefix.')
-    if _native_recipe(parent_recipe) != _native_recipe(recipe):
-        raise ValueError('Common-prefix branching cannot change native data, model, objective, sampling or schedule.')
+    validate_native_prefix_recipes(parent_recipe, recipe,
+                                   technical_wind_tile_change=technical_wind_tile_change)
     if calibration is None:
         raise ValueError('Paired children require the one shared TRAIN-only prefix calibration.')
+    recorded_source = calibration.get('source_checkpoint') if isinstance(calibration, dict) else None
+    if recorded_source is not None and Path(recorded_source).expanduser().resolve() != source_path:
+        raise ValueError('The calibration belongs to a different native prefix checkpoint.')
     parent_layout = RunLayout(source_run)
     parent_rows = read_scalar_rows(parent_layout.read_path('history.csv'))[:10]
     committed = source.get('committed_validation_rows')
@@ -133,6 +165,10 @@ def initialize_native_prefix_child(source_checkpoint, output, recipe, model, pro
     else:
         provider_state = {**native_state, 'field_response': {'calibration': copy.deepcopy(calibration)}}
     provider.load_training_state_dict(provider_state)
+    validate_calibration = getattr(provider, 'set_field_response_calibration', None)
+    if callable(validate_calibration) and not (observation_profile or local_profile):
+        validate_calibration(calibration)
+        provider_state = copy.deepcopy(provider.training_state_dict())
     model.load_state_dict(source['model_state_dict'], strict=True)
     arm = source['arm']
     specs = tuple(provider.optimizer_groups(model, arm, engine.config.stage_for_epoch(11)))
@@ -160,9 +196,15 @@ def initialize_native_prefix_child(source_checkpoint, output, recipe, model, pro
         if identity.get(key) != parent_identity.get(key):
             raise ValueError(f'Common-prefix branching changed {key}.')
     base_columns = ('epoch', 'phase', 'arm', 'temperature', 'case_visits', 'optimizer_updates',
-                    'microbatches', 'partial_update_cases', 'train_seconds', 'train_loss_total')
+                    'microbatches', 'partial_update_cases', 'train_seconds')
     from .state_priority import recording_columns_and_definitions
     provider_columns, provider_definitions = recording_columns_and_definitions(provider)
+    if engine.config.parameter_averaging is not None:
+        from .parameter_averaging import parameter_averaging_recording_columns
+        averaging_columns, averaging_definitions = parameter_averaging_recording_columns()
+        base_columns += averaging_columns
+        provider_definitions = {**provider_definitions, **averaging_definitions}
+    base_columns += ('train_loss_total',)
     columns = (*base_columns, *(f'learning_rates.{name}' for name in source['optimizer_group_names']),
                *provider_columns)
     definitions = training_recording_definitions(columns, dict(provider.loss_metadata()),
@@ -183,6 +225,8 @@ def initialize_native_prefix_child(source_checkpoint, output, recipe, model, pro
                'history_scope': 'Ten native-only rows; added auxiliary columns are unmeasured.',
                'selectors': 'Inherit the selector value stored in the epoch-ten checkpoint.',
                'calibration': copy.deepcopy(calibration)}
+    if technical_wind_tile_change:
+        receipt['technical_query_tile_comparison'] = {'source': 1024, 'child': 512}
     payload = copy.deepcopy(source)
     payload.update(experiment_identity=identity, provider_training_state=provider_state,
                    best_field_score=float(score), branch_parent=receipt,

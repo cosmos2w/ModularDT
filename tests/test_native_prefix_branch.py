@@ -175,8 +175,9 @@ def test_prefix_rejects_mismatched_earlier_visit_count(tmp_path):
         _run('branch', recipe_file, tmp_path / 'child', RunLayout(parent).read_path('epoch_0010_model.pt'))
 
 
-@pytest.mark.parametrize('variant', ['field_anchors', 'field_response'])
-def test_prefix_children_and_fresh_process_resume(tmp_path, variant):
+@pytest.mark.parametrize(('variant', 'multiplier'),
+                         [('field_anchors', None), ('field_response', 0.), ('field_response', 1.)])
+def test_prefix_children_and_fresh_process_resume(tmp_path, variant, multiplier):
     recipe = {'training_profile': 'field_response', 'thermal_field_response': {'variant': 'field_only'},
               'terms': {'zeta': {'weight': 1., 'unit': 'scaled', 'meaning': 'zeta error'},
                         'alpha': {'weight': .5, 'unit': 'scaled', 'meaning': 'alpha error'}}}
@@ -187,6 +188,8 @@ def test_prefix_children_and_fresh_process_resume(tmp_path, variant):
     parent_before = _hashes(parent)
     source = RunLayout(parent).read_path('epoch_0010_model.pt')
     recipe['thermal_field_response']['variant'] = variant
+    if multiplier is not None:
+        recipe['thermal_field_response']['difference_contribution_multiplier'] = multiplier
     child_recipe = tmp_path / 'child_recipe.json'
     child_recipe.write_text(json.dumps(recipe))
     control, resumed = tmp_path / 'control', tmp_path / 'resumed'
@@ -222,3 +225,47 @@ def test_prefix_children_and_fresh_process_resume(tmp_path, variant):
         assert {k: v for k, v in left.items() if k != 'train_seconds'} == \
                {k: v for k, v in right.items() if k != 'train_seconds'}
     assert _hashes(parent) == parent_before
+
+
+def test_technical_wind_tile_change_is_explicit_and_narrow():
+    from honf_runtime.native_prefix_branch import validate_native_prefix_recipes
+
+    parent = {'dataset': 'wind', 'training_profile': 'field_response', 'query_tile_size': 1024,
+              'seed': 42, 'wind_field_response': {'variant': 'field_only', 'pair_seed': 0}}
+    child = {**parent, 'query_tile_size': 512,
+             'wind_field_response': {'variant': 'field_response', 'pair_seed': 0,
+                                     'difference_contribution_multiplier': 0.}}
+    with pytest.raises(ValueError, match='cannot change'):
+        validate_native_prefix_recipes(parent, child)
+    validate_native_prefix_recipes(parent, child, technical_wind_tile_change=True)
+    with pytest.raises(ValueError, match='cannot change'):
+        validate_native_prefix_recipes(parent, {**child, 'seed': 43}, technical_wind_tile_change=True)
+    with pytest.raises(ValueError, match='1024-to-512'):
+        validate_native_prefix_recipes(parent, {**child, 'query_tile_size': 256},
+                                       technical_wind_tile_change=True)
+
+
+def test_prefix_preserves_initialized_average_and_csv_columns(tmp_path):
+    recipe = {'training_profile': 'field_response', 'thermal_field_response': {'variant': 'field_only'},
+              'training': {'parameter_averaging': {'start_epoch': 10, 'half_life_epochs': 2}},
+              'terms': {'zeta': {'weight': 1., 'unit': 'scaled', 'meaning': 'zeta error'},
+                        'alpha': {'weight': .5, 'unit': 'scaled', 'meaning': 'alpha error'}}}
+    parent_recipe = tmp_path / 'parent.json'
+    parent_recipe.write_text(json.dumps(recipe))
+    parent, child = tmp_path / 'parent', tmp_path / 'child'
+    _run('parent', parent_recipe, parent, 10)
+    source = RunLayout(parent).read_path('epoch_0010_model.pt')
+    source_state = torch.load(source, map_location='cpu', weights_only=False)
+    recipe['thermal_field_response'].update(variant='field_response', difference_contribution_multiplier=0.)
+    child_recipe = tmp_path / 'child.json'
+    child_recipe.write_text(json.dumps(recipe))
+    _run('branch', child_recipe, child, source)
+    _equal(source_state['parameter_averaging_state'], _checkpoint(child)['parameter_averaging_state'])
+    with RunLayout(child).read_path('history.csv').open(newline='') as stream:
+        reader = csv.DictReader(stream)
+        columns, inherited = reader.fieldnames, list(reader)
+    assert columns.index('parameter_averaging_seconds') == columns.index('train_seconds') + 1
+    assert columns.index('train_loss_total') == columns.index('parameter_averaging_seconds') + 1
+    assert len(inherited) == 10 and inherited[-1]['parameter_averaging_seconds'] != ''
+    _run('fit', RunLayout(child).read_path('resolved_config.json'), child, 12)
+    assert _checkpoint(child)['parameter_averaging_state']['last_completed_epoch'] == 12

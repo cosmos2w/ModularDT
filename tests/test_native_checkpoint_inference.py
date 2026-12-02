@@ -81,6 +81,28 @@ def test_native_inference_requires_strict_matching_architecture(monkeypatch):
         module.build_native_checkpoint_inference(saved, validation_case_ids=['0644'])
 
 
+def test_native_inference_selects_averaged_parameters_from_the_same_checkpoint(monkeypatch):
+    from honf_runtime.parameter_averaging import ParameterAveraging
+
+    saved = _saved()
+    source = torch.nn.Linear(2, 1)
+    source.load_state_dict(saved['model_state_dict'])
+    average = ParameterAveraging({'start_epoch': 1, 'half_life_epochs': 50})
+    average.completed_epoch(source, 1)
+    with torch.no_grad():
+        source.weight.add_(3)
+    saved.update(epoch=1, model_state_dict=copy.deepcopy(source.state_dict()),
+                 parameter_averaging_state=copy.deepcopy(average.state_dict()))
+    provider = SimpleNamespace(validation_case_ids=('0644',), configure_native=lambda: None)
+    monkeypatch.setattr(module, '_build_thermal_member_routing_task',
+                        lambda *a, **kw: (torch.nn.Linear(2, 1), provider))
+    raw, _ = module.build_native_checkpoint_inference(saved, validation_case_ids=['0644'])
+    averaged, _ = module.build_native_checkpoint_inference(saved, validation_case_ids=['0644'], weights='averaged')
+    assert torch.equal(raw.weight, source.weight)
+    assert torch.equal(averaged.weight, average.shadow['weight'])
+    assert not torch.equal(raw.weight, averaged.weight)
+
+
 def test_original_heldout_uses_existing_population_in_source_order(monkeypatch):
     from channelthermal.data import development_split
 

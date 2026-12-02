@@ -61,7 +61,8 @@ def main():
     random.seed(123); np.random.seed(123); torch.manual_seed(123)
     model, provider = nn.Linear(1, 1), PrefixProvider(recipe)
     settings = replace(_config(), total_epochs=12, monitor_every=1, checkpoint_epochs=(10, 12),
-                       training_mode='joint', progress_enabled=False, sampling_version=SamplingKey.CASE_EPOCH_VERSION)
+                       training_mode='joint', progress_enabled=False, sampling_version=SamplingKey.CASE_EPOCH_VERSION,
+                       parameter_averaging=recipe.get('training', {}).get('parameter_averaging'))
     engine = TrainingEngine(settings, device='cpu')
     runtime._render_loss_curves = lambda *args, **kwargs: None
     if action == 'branch':

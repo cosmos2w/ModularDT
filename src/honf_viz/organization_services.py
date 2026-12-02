@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from .organization_data import (
-    FigureArtifact, OrganizationScene, apply_style, decorate_domain, plot_cells,
+    FigureArtifact, OrganizationScene, apply_figure_scope, apply_style, decorate_domain, plot_cells,
     require_matched, save_figure,
 )
 
@@ -194,10 +194,12 @@ def render_donor_services(scenes: list[OrganizationScene], output: Path, *,
         )
         if not present_routes:
             caption += " No matching actual M-receiver gate was exported, so no M gate overlay is drawn."
-        artifacts.append(save_figure(fig, output, f"03_directory_services_{len(artifacts) + 1:02d}", title,
-                                     caption, {"weight": "prepared directory weights for E services; actual G for M receivers",
-                                               "selection": members, "panels": panel_evidence,
-                                               "C_scale": [c_norm.vmin, c_norm.vmax], "G_scale": [0, 1]}))
+        stem = f"03_directory_services_{len(artifacts) + 1:02d}"
+        evidence = {"weight": "prepared directory weights for E services; actual G for M receivers",
+                    "selection": members, "panels": panel_evidence,
+                    "C_scale": [c_norm.vmin, c_norm.vmax], "G_scale": [0, 1]}
+        title, caption = apply_figure_scope(fig, stem, title, caption, evidence, scenes)
+        artifacts.append(save_figure(fig, output, stem, title, caption, evidence))
     return artifacts
 
 
@@ -297,6 +299,7 @@ def render_incoming_neighborhoods(scenes: list[OrganizationScene], output: Path,
         "prepared directory weights or executed query weights."
     )
     stem = "05_four_route_context_neighborhoods" + (f"_{receiver_role}" if receiver_role else "")
-    return save_figure(fig, output, stem, title, caption,
-                       {"weight": "actual applied contextual G", "selection": selection,
-                        "panels": panels, "scale": [0, 1]})
+    evidence = {"weight": "actual applied contextual G", "selection": selection,
+                "panels": panels, "scale": [0, 1]}
+    title, caption = apply_figure_scope(fig, stem, title, caption, evidence, scenes)
+    return save_figure(fig, output, stem, title, caption, evidence)

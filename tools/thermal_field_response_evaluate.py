@@ -281,6 +281,8 @@ def main(argv=None):
     parser.add_argument('--recipe', required=True, type=Path)
     parser.add_argument('--run', required=True, type=Path)
     parser.add_argument('--checkpoint', default='latest')
+    parser.add_argument('--weights', choices=('raw', 'averaged'), default='raw',
+                        help='Select inference parameters within the raw parent checkpoint.')
     parser.add_argument('--panels', type=Path)
     parser.add_argument('--assessment9', action='store_true', help='Use the fixed historically exposed nine-case assessment.')
     parser.add_argument('--stage', required=True, choices=('development', 'formal'))
@@ -306,7 +308,8 @@ def main(argv=None):
         cases, pairs = panels[args.split + '_case_ids'], panels[args.split + '_pairs']
     if len(args.export_case) > 4 or not set(args.export_case) <= set(cases):
         raise ValueError('Export at most four declared panel cases.')
-    model, provider, saved, checkpoint = restore_model(recipe, args.run, args.checkpoint, args.device)
+    model, provider, saved, checkpoint = restore_model(recipe, args.run, args.checkpoint, args.device,
+                                                      weights=args.weights)
     if args.assessment9:
         provider = bind_assessment9(provider)
     model.core.query_tile_size = recipe['evaluation'].get('inference_query_tile_size', 1024)
@@ -315,6 +318,7 @@ def main(argv=None):
         include_thermal_functionals=args.thermal_functionals,
         local_contrast_diagnostics=args.local_contrast_diagnostics, recipe=recipe)
     result.update(checkpoint=str(checkpoint), recipe=str(args.recipe), read_mode=args.read_mode,
+                  inference_weights=args.weights,
                   epoch=saved['epoch'], stage=args.stage, evaluation_case_fraction='approximately 10% fixed IDs')
     if args.assessment9:
         result.update(panel='historically_exposed_assessment9', original_h5_split='test',
