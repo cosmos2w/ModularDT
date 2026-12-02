@@ -57,7 +57,7 @@ def pair_summary(evidence):
 
 
 def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pairs=(), output,
-             export_row=None, export_pair=None):
+             export_row=None, export_pair=None, response_only=False):
     started = time.perf_counter()
     model, provider, saved, path = restore_model(recipe, run, checkpoint, device, weights=weights)
     if recipe.get('dataset') != 'wind':
@@ -66,6 +66,10 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
     pairs = tuple(tuple(map(int, pair)) for pair in pairs)
     if any(len(pair) != 2 or not set(pair) <= set(selected) for pair in pairs) or len(set(pairs)) != len(pairs):
         raise ValueError('Response pairs must be unique and lie within the admitted panel.')
+    if response_only and not pairs:
+        raise ValueError('Response-only evaluation requires at least one admitted pair.')
+    if response_only and export_row is not None:
+        raise ValueError('Response-only evaluation cannot export a native row.')
     if export_row is not None and export_row not in selected:
         raise ValueError('The exported row must belong to the admitted panel.')
     if export_pair is not None and tuple(export_pair) not in pairs:
@@ -85,37 +89,40 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
     parameter_device = next(model.parameters()).device
     if parameter_device.type == 'cuda':
         torch.cuda.reset_peak_memory_stats(parameter_device)
-    # Historical profiles retain their original producer. For this explicitly
-    # admitted inference-only panel, use the declared Q4096 and batch4 workload.
-    provider.validation_query_count = 4096
-    provider.validation_microbatch_cases = 4
-    provider.primary_queries = 4096
+    # Historical profiles retain their original producer. Only native panel
+    # evaluation needs the declared Q4096 and batch4 workload.
+    if not response_only:
+        provider.validation_query_count = 4096
+        provider.validation_microbatch_cases = 4
+        provider.primary_queries = 4096
     records, exports = [], []
     model.eval()
-    with torch.no_grad():
-        for batch in provider.native_evaluation_batches(split, selected, microbatch_size=4):
-            scene = provider.make_scene(batch.scene_inputs)
-            predictions, auxiliary = provider.predict_native(model, scene, batch.receivers,
-                model.architecture, 'joint', epoch=saved['epoch'])
-            records.append(provider.validation_metrics(predictions, batch.targets, auxiliary))
-            if export_row is not None and export_row in batch.case_keys:
-                index = tuple(batch.case_keys).index(export_row)
-                file = output.with_name(output.stem + f'_row_{export_row}.npz')
-                reference = np.asarray(batch.targets.velocity_mps)[index]
-                np.savez_compressed(file,
-                    coordinates_D=batch.receivers.coordinates_D[index],
-                    prediction_mps=predictions.main_mps[index].cpu().numpy(),
-                    reference_mps=reference,
-                    finite_reference_mask=np.isfinite(reference),
-                    role_ids=predictions.role_ids[index].cpu().numpy(),
-                    native_ids=batch.receivers.flat_indices[index],
-                    module_ids=batch.scene_inputs[index].module_ids,
-                    module_centers_D=batch.scene_inputs[index].module_centers_D)
-                exports.append(str(file))
-    native = dict(provider.reduce_native_metrics(records, expected_rows=selected))
-    for role, metrics in native['roles'].items():
-        values = np.asarray([row['roles'][role]['vector_rmse_mps'] for row in native['rows']])
-        metrics['vector_rmse_mps_p90'] = float(np.quantile(values, .9))
+    native = None
+    if not response_only:
+        with torch.no_grad():
+            for batch in provider.native_evaluation_batches(split, selected, microbatch_size=4):
+                scene = provider.make_scene(batch.scene_inputs)
+                predictions, auxiliary = provider.predict_native(model, scene, batch.receivers,
+                    model.architecture, 'joint', epoch=saved['epoch'])
+                records.append(provider.validation_metrics(predictions, batch.targets, auxiliary))
+                if export_row is not None and export_row in batch.case_keys:
+                    index = tuple(batch.case_keys).index(export_row)
+                    file = output.with_name(output.stem + f'_row_{export_row}.npz')
+                    reference = np.asarray(batch.targets.velocity_mps)[index]
+                    np.savez_compressed(file,
+                        coordinates_D=batch.receivers.coordinates_D[index],
+                        prediction_mps=predictions.main_mps[index].cpu().numpy(),
+                        reference_mps=reference,
+                        finite_reference_mask=np.isfinite(reference),
+                        role_ids=predictions.role_ids[index].cpu().numpy(),
+                        native_ids=batch.receivers.flat_indices[index],
+                        module_ids=batch.scene_inputs[index].module_ids,
+                        module_centers_D=batch.scene_inputs[index].module_centers_D)
+                    exports.append(str(file))
+        native = dict(provider.reduce_native_metrics(records, expected_rows=selected))
+        for role, metrics in native['roles'].items():
+            values = np.asarray([row['roles'][role]['vector_rmse_mps'] for row in native['rows']])
+            metrics['vector_rmse_mps_p90'] = float(np.quantile(values, .9))
     objective = getattr(provider, 'wind_field_response_objective', None) or WindFieldResponseObjective(provider)
     natural = []
     for pair in pairs:
@@ -142,11 +149,15 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
     if parameter_device.type == 'cuda':
         torch.cuda.synchronize(parameter_device)
     result = {'checkpoint': str(path), 'epoch': saved['epoch'], 'inference_weights': weights,
-              'split': split, 'panel_rows': list(selected), 'query_count_per_row': 4096,
-              'evaluation_batch_size': 4, 'native': native, 'natural_response': natural,
+              'split': split, 'panel_rows': list(selected), 'query_count_per_row': 0 if response_only else 4096,
+              'native_evaluated': not response_only,
+              'native_query_count': 0 if response_only else len(selected) * 4096,
+              'evaluation_batch_size': None if response_only else 4, 'native': native, 'natural_response': natural,
               'exports': exports, 'elapsed_process_seconds': time.perf_counter()-started,
               'device': str(parameter_device), 'physical_reference': 'saved CFD velocity fields; no new solves',
-              'sampling': 'Input-selected approximately 10% rows; native five-role weighted draws with replacement',
+              'sampling': ('Admitted rows and declared pairs; finite shared valid positions with saved volume weights; no native-role sampling'
+                           if response_only else
+                           'Input-selected approximately 10% rows; native five-role weighted draws with replacement'),
               'design': 'No Wind design-success claim or new design search'}
     if export_row is not None:
         result['native_row_export_validity'] = {
@@ -173,13 +184,16 @@ def main(argv=None):
     parser.add_argument('--pair', type=int, nargs=2, action='append', default=[])
     parser.add_argument('--export-row', type=int)
     parser.add_argument('--export-pair', type=int, nargs=2)
+    parser.add_argument('--response-only', action='store_true',
+                        help='Evaluate declared pairs without repeating native panel predictions.')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
     result = evaluate(json.loads(args.recipe.read_text()), args.run, args.checkpoint, device=args.device,
         weights=args.weights, split=args.split, rows=args.rows, pairs=args.pair, output=args.output,
-        export_row=args.export_row, export_pair=args.export_pair)
+        export_row=args.export_row, export_pair=args.export_pair, response_only=args.response_only)
     print(json.dumps({'output': str(args.output), 'epoch': result['epoch'],
-                      'inference_weights': args.weights, 'field_score': result['native']['field_score']}))
+                      'inference_weights': args.weights,
+                      'field_score': None if result['native'] is None else result['native']['field_score']}))
     return 0
 
 
