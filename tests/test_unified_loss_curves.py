@@ -394,6 +394,37 @@ def test_r13_5_full_train_history_uses_canonical_val89_label(tmp_path, monkeypat
     assert metadata["validation_scope"] == "exposed canonical VAL89 joint inference; not an independent TEST result"
 
 
+@pytest.mark.parametrize("recorded_count", [True, False])
+@pytest.mark.parametrize("case_count", [9, 89])
+def test_joint_curve_uses_recorded_validation_coverage(tmp_path, monkeypatch, recorded_count, case_count):
+    from honf_runtime.unified_training import _curve_provider_identity
+
+    validation = {"field_score": 0.3, "scope": "canonical_VAL89_exposed"}
+    if recorded_count:
+        validation["case_count"] = case_count
+    history = [{"epoch": 1, "arm": "R14-Detail-LocalECover", "phase": "joint",
+                "case_visits": 600, "train_losses": {"flow/u": 0.2}, "validation": validation}]
+    before = copy.deepcopy(history)
+    identity = {"validation_case_ids": [str(i) for i in range(case_count)],
+                "validation_scope": ("explicit_input_selected_validation" if case_count == 9
+                                     else "canonical89_exposed_original_test_excluding_0273"),
+                "recipe": {"evaluation": {"validation_split": (
+                    "input_selected_pair_enriched_VAL9_of_89" if case_count == 9 else "canonical_VAL89")}}}
+    captured = _capture_figures(monkeypatch, tmp_path)
+
+    _render_loss_curves(history, tmp_path, "field_score", provider_identity=_curve_provider_identity(identity))
+
+    title = "Input-selected val9 of 89 field error" if case_count == 9 else "Exposed val89 field error"
+    figure = captured[0]
+    index = figure["titles"].index(title)
+    assert np.allclose(figure["lines"][index][0], [0.3])
+    metadata = json.loads((tmp_path / "loss_curves_metadata.json").read_text())
+    label = "input-selected VAL9 of 89" if case_count == 9 else "exposed canonical VAL89"
+    assert metadata["validation_scope"] == f"{label} joint inference; not an independent TEST result"
+    assert label.lower() in metadata["panel_definitions"]["field_selector"].lower()
+    assert history == before
+
+
 @pytest.mark.parametrize('observation_spec', [
     {'variant': 'native_control', 'reader_policy': 'sampled_equal_probability'},
     {'variant': 'sampled_reader_response'},

@@ -178,13 +178,14 @@ def read_training_history(path: Path) -> list[dict[str, Any]]:
 
 
 def _curve_provider_identity(provider_identity: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """Pass profile metadata only for renderers that define profile-specific labels."""
+    """Pass saved validation coverage and metadata for profile-specific labels."""
     if (provider_identity.get('thermal_state_response')
             or provider_identity.get('state_response', {}).get('enabled', False)
             or provider_identity.get('recipe', {}).get('r16_10_family')
             or provider_identity.get('local_response')
             or provider_identity.get('observation_response')
-            or provider_identity.get('field_response')):
+            or provider_identity.get('field_response')
+            or provider_identity.get('validation_case_ids')):
         return provider_identity
     return None
 
@@ -376,16 +377,52 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         or str(row.get("arm", "")).startswith(joint_member_routing_arm_prefixes)
         or row.get("arm") in ("R13-8-A-EAnchor", "R13-8-L-LocalECover", "R14-Detail-LocalECover") for row in history
     )
-    canonical_val89_joint = any(
+    validation_counts: set[int] = set()
+    for row in history:
+        validation = row.get("validation")
+        if not isinstance(validation, Mapping):
+            continue
+        try:
+            count = float(validation.get("case_count"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(count) and count > 0 and count.is_integer():
+            validation_counts.add(int(count))
+    validation_ids = provider_identity.get("validation_case_ids", ()) if provider_identity else ()
+    if not validation_counts and isinstance(validation_ids, Sequence) and not isinstance(validation_ids, str):
+        if validation_ids:
+            validation_counts.add(len(validation_ids))
+    # Older full-data histories may lack both the count and the saved case IDs.
+    # Retain their established label only when actual coverage is unavailable.
+    canonical_val89_joint = (validation_counts == {89} if validation_counts else any(
         (isinstance(row.get("validation"), Mapping)
-         and (row["validation"].get("scope") == "canonical_VAL89_exposed"
-              or row["validation"].get("case_count") == 89))
+         and row["validation"].get("scope") == "canonical_VAL89_exposed")
         or (str(row.get("arm", "")).startswith(
                 ("R13-3-", "R13-4-", "R13-8-", "R14-", *joint_member_routing_arm_prefixes))
             and row.get("case_visits") == 600)
         for row in history
-    )
+    ))
+    explicit_validation_label = None
+    historical_dev22 = (validation_counts == {22} and any(
+        isinstance(row.get("validation"), Mapping)
+        and row["validation"].get("scope") == "fixed25_v1_DEV22_exposed" for row in history))
+    if validation_counts and not canonical_val89_joint and not historical_dev22:
+        if len(validation_counts) > 1:
+            explicit_validation_label = "validation panels with varying case counts"
+        else:
+            count = next(iter(validation_counts))
+            evaluation = (provider_identity.get("recipe", {}).get("evaluation", {})
+                          if provider_identity else {})
+            split = str(evaluation.get("validation_split", ""))
+            if (split.startswith("input_selected_") and f"VAL{count}_of_89" in split):
+                explicit_validation_label = f"input-selected VAL{count} of 89"
+            elif provider_identity and provider_identity.get("validation_scope") == "explicit_input_selected_validation":
+                explicit_validation_label = f"input-selected validation panel ({count} cases)"
+            else:
+                explicit_validation_label = f"validation panel ({count} cases)"
     joint_validation_label = "exposed VAL89" if canonical_val89_joint else "exposed DEV"
+    if explicit_validation_label:
+        joint_validation_label = explicit_validation_label
     if scratch_family_run:
         joint_validation_label = "sampled VAL9/89"
     elif observation_response_run:
@@ -1298,6 +1335,7 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
     }
     if joint_run:
         validation_label = ("checkpoint selector panel" if observation_response_run else
+                            explicit_validation_label if explicit_validation_label else
                             "exposed canonical VAL89" if canonical_val89_joint else "fixed exposed DEV")
         metadata["validation_scope"] = f"{validation_label} joint inference; not an independent TEST result"
         metadata["prediction_path_comparison"] = (
