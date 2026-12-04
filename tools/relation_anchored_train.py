@@ -344,8 +344,8 @@ def engine_for(recipe, *, device, execution_horizon=None):
                                     and recipe.get("thermal_field_response", {}).get("variant") in
                                     ("field_anchors", "field_response")
                                     and policy.get("membership") == "full_train600"
-                                    and horizon == 100 and policy.get("optimizer_schedule_horizon") == 2000
-                                    and tuple(checkpoints) == (100,))
+                                    and horizon in (100, 2000) and policy.get("optimizer_schedule_horizon") == 2000
+                                    and (horizon != 100 or tuple(checkpoints) == (100,)))
         local_response_extension = (thermal and recipe.get("training_profile") == "local_multisecant_response"
                                     and recipe.get("thermal_local_response", {}).get("variant") in
                                     ("state_anchors", "uniform_response", "multisecant_response", "soft_inverse_response",
@@ -358,7 +358,7 @@ def engine_for(recipe, *, device, execution_horizon=None):
                 or type(execution_horizon) is not int or execution_horizon <= horizon
                 or (not (native_pair_extension or field_response_extension or local_response_extension or observation_extension) and execution_horizon % 100)):
             raise ValueError("Unsupported explicit same-lineage horizon extension.")
-        if observation_extension:
+        if observation_extension or (field_response_extension and horizon == 2000):
             checkpoints = _extend_observation_checkpoints(tuple(checkpoints), horizon, execution_horizon)
         else:
             checkpoints = range(100, execution_horizon + 1, 100)
@@ -480,13 +480,17 @@ def main(argv=None):
             training = recipe.get("training", {})
             completed = int(source_payload["epoch"])
             saved_horizon = source_payload["experiment_identity"]["engine_config"]["total_epochs"]
-            if (training.get("membership") != "full_train600" or training.get("local_horizon") != 100
+            allowed_recipe_horizons = ((100, 2000) if recipe.get("training_profile") == "field_response" else (100,))
+            if (training.get("membership") != "full_train600" or training.get("local_horizon") not in allowed_recipe_horizons
                     or training.get("optimizer_schedule_horizon") != 2000
                     or type(saved_horizon) is not int or not 100 <= completed <= saved_horizon
                     or not completed < args.stop_after):
                 raise ValueError("Formal extension requires at least a completed formal epoch 100 and a later stop.")
         saved_field_response_child = (recipe.get("training_profile") == "field_response"
-                                      and (source_payload.get("branch_parent") or {}).get("kind") == "field_response_child")
+            and ((source_payload.get("branch_parent") or {}).get("kind") == "field_response_child"
+                 or (isinstance(recipe.get("dataset"), dict) and recipe["dataset"].get("name") == "thermal"
+                     and source_payload["experiment_identity"]["engine_config"]["total_epochs"]
+                     > recipe.get("training", {}).get("local_horizon", 0))))
         if args.command == "fit" and (recipe.get("training_profile") == "observation_response"
                                        or saved_field_response_child):
             completed = int(source_payload["epoch"])
@@ -525,10 +529,8 @@ def main(argv=None):
     engine = engine_for(recipe, device=args.device)
     observation_resume = (args.command == "fit" and source_payload is not None
                           and recipe.get("training_profile") == "observation_response")
-    field_response_child_resume = (args.command == "fit" and source_payload is not None
-                                  and recipe.get("training_profile") == "field_response"
-                                  and (source_payload.get("branch_parent") or {}).get("kind") == "field_response_child")
-    saved_horizon_resume = observation_resume or field_response_child_resume
+    saved_horizon_resume = observation_resume or (args.command == "fit" and source_payload is not None
+                                                    and saved_field_response_child)
     if args.extend_horizon or (saved_horizon_resume and saved_horizon > engine.config.total_epochs):
         if saved_horizon_resume and not args.extend_horizon:
             requested_horizon = saved_horizon

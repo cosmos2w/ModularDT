@@ -148,7 +148,8 @@ def test_local_profile_saved_edit_restore_uses_shared_dispatcher(monkeypatch):
     assert ('provider', saved['provider_training_state']) in calls
 
 
-def test_shared_restore_selects_average_without_changing_raw_parent(monkeypatch):
+@pytest.mark.parametrize('epoch', [2, 2500, 3000])
+def test_shared_restore_selects_average_without_changing_raw_parent(monkeypatch, epoch):
     import torch
     from torch import nn
     from honf_runtime.parameter_averaging import ParameterAveraging
@@ -168,8 +169,12 @@ def test_shared_restore_selects_average_without_changing_raw_parent(monkeypatch)
         raw.physical_frame.fill_(9)
     average.completed_epoch(raw, 2)
     recipe = {'training_profile': 'field_response'}
-    saved = {'epoch': 2, 'experiment_identity': {'recipe': recipe, 'provider_identity': {'case': 'fixture'}},
-             'model_state_dict': raw.state_dict(), 'parameter_averaging_state': average.state_dict(),
+    average_state = average.state_dict()
+    # Exercise public loading at an extended checkpoint age without fitting a model.
+    average_state.update(last_completed_epoch=epoch, count=epoch)
+    saved = {'epoch': epoch, 'experiment_identity': {'recipe': recipe, 'provider_identity': {'case': 'fixture'},
+                                                     'engine_config': {'total_epochs': max(2000, epoch)}},
+             'model_state_dict': raw.state_dict(), 'parameter_averaging_state': average_state,
              'provider_training_state': {'calibration': 'unchanged'}}
     restored_states = []
 
@@ -187,3 +192,5 @@ def test_shared_restore_selects_average_without_changing_raw_parent(monkeypatch)
     assert returned is saved and path == 'raw_parent.pt'
     assert saved['model_state_dict']['weight'].item() == 10.
     assert restored_states == [saved['provider_training_state']]
+    raw_model, _, _, _ = restore_module.restore_model(recipe, 'run', 'latest', 'cpu', weights='raw')
+    assert raw_model.weight.item() == 10. and raw_model.physical_frame.item() == 9

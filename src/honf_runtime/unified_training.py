@@ -436,15 +436,32 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
                 expected_schedule = {"peak_lr": 3e-4, "warmup_start_lr": 3e-4,
                     "warmup_epochs": 0, "hold_through_epoch": 1000,
                     "total_epochs": 2000, "final_lr": 3e-5}
+                original_horizon = native_training.get("local_horizon")
+                if profile == "field_response" and original_horizon == 2000:
+                    # The original fresh run can include earlier milestones
+                    # (for example its shared epoch-10 prefix). Keep all of
+                    # them and add only future 100-epoch milestones.
+                    try:
+                        expected_after = _extend_observation_checkpoints(
+                            native_training.get("checkpoint_epochs", list(range(100, 2001, 100))),
+                            2000, after)
+                        expected_before = [epoch for epoch in expected_after if epoch <= before]
+                    except (TypeError, ValueError):
+                        raise ValueError(message) from None
+                    minimum_before = 2000
+                else:
+                    expected_before = list(range(100, before + 1, 100)) if type(before) is int else None
+                    expected_after = list(range(100, after + 1, 100)) if type(after) is int else None
+                    minimum_before = 100
                 if (allow_microbatch_change or allow_query_tile_change
                         or variant not in allowed_variants
                         or native_training.get("membership") != "full_train600"
-                        or native_training.get("local_horizon") != 100
+                        or original_horizon not in ((100, 2000) if profile == "field_response" else (100,))
                         or native_training.get("optimizer_schedule_horizon") != 2000
                         or type(before) is not int or type(after) is not int
-                        or not 100 <= before < after
-                        or old["engine_config"].get("checkpoint_epochs") != list(range(100, before + 1, 100))
-                        or new["engine_config"].get("checkpoint_epochs") != list(range(100, after + 1, 100))
+                        or not minimum_before <= before < after
+                        or old["engine_config"].get("checkpoint_epochs") != expected_before
+                        or new["engine_config"].get("checkpoint_epochs") != expected_after
                         or len(schedules) != 1 or schedules[0].get("schedule") != expected_schedule
                         or old.get("provider_identity", {}).get("training", {}).get("optimizer_schedule") != expected_schedule):
                     raise ValueError(message)

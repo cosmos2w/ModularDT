@@ -445,3 +445,140 @@ def test_field_response_child_cli_ordinary_resume_uses_its_saved_horizon(tmp_pat
     assert not calls[-1][1]['allow_horizon_extension']
     with pytest.raises(ValueError, match='saved execution horizon'):
         cli.main(args[:-1]+['3501'])
+
+
+def fresh_field_response_identity():
+    from honf_runtime.unified_training import _engine_config_payload
+    from tools.relation_anchored_train import engine_for
+
+    old, _ = native_pair_formal_identities()
+    recipe = old['recipe']
+    recipe['training_profile'] = 'field_response'
+    recipe['thermal_field_response'] = {'variant': 'field_response'}
+    recipe['thermal_state_response'] = {'enabled': False}
+    recipe['training'].update(local_horizon=2000, checkpoint_epochs=[10, *range(100, 2001, 100)],
+                              parameter_averaging={'start_epoch': 1000, 'half_life_epochs': 50})
+    old['engine_config'] = _engine_config_payload(engine_for(recipe, device='cpu').config)
+    return old
+
+
+def test_fresh_full_field_response_extensions_keep_original_schedule_and_milestones():
+    from honf_runtime.unified_training import ScheduleSpec, _engine_config_payload
+    from tools.relation_anchored_train import engine_for
+
+    original = fresh_field_response_identity()
+    previous = original
+    for horizon in (2500, 3000):
+        extended = copy.deepcopy(previous)
+        extended['engine_config'] = _engine_config_payload(
+            engine_for(original['recipe'], device='cpu', execution_horizon=horizon).config)
+        with pytest.raises(ValueError):
+            _resume_identity_amendment(previous, extended)
+        result = _resume_identity_amendment(previous, extended, allow_horizon_extension=True)
+        assert result['kind'] == 'explicit_field_response_formal_horizon_extension'
+        assert result['optimizer_schedule_unchanged']
+        assert extended['engine_config']['checkpoint_epochs'] == (10, *range(100, horizon + 1, 100))
+        assert extended['recipe'] == original['recipe']
+        assert extended['provider_identity'] == original['provider_identity']
+        assert extended['optimizer_schedule_contract'] == original['optimizer_schedule_contract']
+        assert extended['engine_config']['parameter_averaging'] == original['engine_config']['parameter_averaging']
+        previous = extended
+    schedule = ScheduleSpec(**original['optimizer_schedule_contract'][0]['schedule'])
+    assert all(schedule.value(epoch) == 3e-5 for epoch in (2000, 2001, 2500, 3000))
+    invalid = copy.deepcopy(previous)
+    invalid['engine_config']['checkpoint_epochs'] = tuple(range(100, 3001, 100))
+    with pytest.raises(ValueError):
+        _resume_identity_amendment(original, invalid, allow_horizon_extension=True)
+    invalid = copy.deepcopy(previous)
+    invalid['optimizer_schedule_contract'][0]['schedule']['total_epochs'] = 3000
+    with pytest.raises(ValueError):
+        _resume_identity_amendment(original, invalid, allow_horizon_extension=True)
+
+
+def test_fresh_field_response_cli_resumes_saved_extended_horizon(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import tools.relation_anchored_train as cli
+    from honf_runtime.unified_training import _engine_config_payload
+
+    identity = fresh_field_response_identity()
+    recipe = identity['recipe']
+    recipe_path = tmp_path / 'recipe.json'
+    recipe_path.write_text(json.dumps(recipe, sort_keys=True))
+    checkpoint = {'epoch': 2000, 'experiment_identity': identity,
+                  'branch_parent': {'kind': 'native_only_epoch_ten_common_prefix'}}
+    provider, model, calls = SimpleNamespace(), object(), []
+    monkeypatch.setattr(cli, 'resolve_checkpoint', lambda *args: tmp_path / 'latest.pt')
+    monkeypatch.setattr(cli, 'load_trusted_checkpoint', lambda *args, **kwargs: checkpoint)
+    monkeypatch.setattr(cli, 'build', lambda recipe, *, device, resume_payload: (model, provider))
+    monkeypatch.setattr(cli, 'bind_training_budget', lambda *args: None)
+    monkeypatch.setattr(cli, 'prepare_profile_fit', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli.TrainingEngine, 'fit', lambda engine, *args, **kwargs:
+                        calls.append((engine.config, kwargs)) or {})
+    args = ['fit', '--recipe', str(recipe_path), '--output', str(tmp_path / 'run'), '--device', 'cpu',
+            '--resume', 'latest']
+    assert cli.main(args + ['--extend-horizon', '--stop-after', '2500']) == 0
+    assert calls[-1][0].total_epochs == provider._round6_sampling_epoch_limit == 2500
+    assert calls[-1][0].checkpoint_epochs == (10, *range(100, 2501, 100))
+    checkpoint['epoch'] = 2200
+    checkpoint['experiment_identity'] = copy.deepcopy(identity)
+    checkpoint['experiment_identity']['engine_config'] = _engine_config_payload(calls[-1][0])
+    assert cli.main(args + ['--stop-after', '2500']) == 0
+    assert calls[-1][0].total_epochs == provider._round6_sampling_epoch_limit == 2500
+    assert calls[-1][1]['allow_horizon_extension'] is False
+    with pytest.raises(ValueError, match='saved execution horizon'):
+        cli.main(args + ['--stop-after', '2501'])
+    checkpoint['epoch'] = 2500
+    assert cli.main(args + ['--extend-horizon', '--stop-after', '3000']) == 0
+    assert calls[-1][0].total_epochs == provider._round6_sampling_epoch_limit == 3000
+    assert calls[-1][0].checkpoint_epochs == (10, *range(100, 3001, 100))
+    assert calls[-1][1]['identity']['recipe'] == recipe
+
+
+def test_fresh_field_response_extension_retains_optimizer_average_and_csv(tmp_path):
+    import csv
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import torch
+    from tests.test_csv_resume_handoff import assert_tree_equal
+
+    identity = fresh_field_response_identity()
+    recipe = identity['recipe']
+    # A shorter averaging boundary exercises the same saved shadow clock in a CPU fixture.
+    recipe['training']['parameter_averaging'] = {'start_epoch': 2, 'half_life_epochs': 50}
+    path = tmp_path / 'recipe.json'
+    path.write_text(json.dumps(recipe))
+    root = Path(__file__).resolve().parents[1]
+    worker = Path(__file__).with_name('field_response_horizon_handoff_worker.py')
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='')
+    env['PYTHONPATH'] = os.pathsep.join((str(root), str(root / 'src'), str(root / 'Case_ThermalChannel/src'),
+                                         str(root / 'Case_WindFarm/src'), env.get('PYTHONPATH', '')))
+
+    def fit(output, horizon, stop, resume=False):
+        subprocess.run([sys.executable, str(worker), str(path), str(output), str(horizon), str(stop),
+                        'latest' if resume else '-'], cwd=root, env=env, check=True, capture_output=True, text=True)
+        return torch.load(output / 'checkpoints/latest_model.pt', map_location='cpu', weights_only=False)
+
+    reference, resumed = tmp_path / 'reference', tmp_path / 'resumed'
+    expected = fit(reference, 2500, 101)
+    source = fit(resumed, 2000, 100)
+    history = resumed / 'metrics/history.csv'
+    definitions = resumed / 'configs/metric_definitions.json'
+    prefix, schema = history.read_bytes(), definitions.read_bytes()
+    actual = fit(resumed, 2500, 101, resume=True)
+    assert history.read_bytes().startswith(prefix) and definitions.read_bytes() == schema
+    assert source['parameter_averaging_state']['count'] == 99
+    assert actual['parameter_averaging_state']['count'] == 100
+    assert actual['parameter_averaging_state']['last_completed_epoch'] == 101
+    assert actual['optimizer_schedule_contract'] == source['optimizer_schedule_contract']
+    for key in ('model_state_dict', 'optimizer_state_by_name', 'rng_state', 'sampler_state',
+                'provider_training_state', 'parameter_averaging_state'):
+        assert_tree_equal(actual[key], expected[key])
+    with history.open(newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    with (reference / 'metrics/history.csv').open(newline='') as stream:
+        expected_rows = list(csv.DictReader(stream))
+    assert [row['train_loss_total'] for row in rows] == [row['train_loss_total'] for row in expected_rows]
