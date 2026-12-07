@@ -192,25 +192,46 @@ def _native(model, case, positions_m):
                      "read_work": dict(work), **_memory(device)}}
 
 
-def _baseline_head_inputs(model, baseline):
-    """Prepare and charge separate baseline proposal inputs; parity is diagnostic."""
-    device = next(model.parameters()).device
+def _proposal_baseline(model, case, positions_m, ordinary_baseline):
+    """Time one complete baseline read that also retains the proposal inputs."""
+    parameter = next(model.parameters())
+    device = parameter.device
     _reset_memory(device)
-    prepared, query = baseline["prepared"], baseline["query"]
+    start = time.perf_counter()
+    positions_D = np.asarray(positions_m, dtype=np.float64) / float(case.diameter_m)
+    case.geometry_for_queries(positions_D)
+    def prepare():
+        scene = model.make_scene(case)
+        query = model.make_query(scene, torch.as_tensor(positions_D, device=device, dtype=parameter.dtype))
+        return query, model.core.prepare(scene)
+    (query, prepared), preparation_s = _clock(device, prepare)
     inputs, input_s = _clock(device, lambda: model.core.decode_head_inputs(prepared, query, read_mode="full"))
-    cost = {"total_s": input_s, "read_work": dict(inputs.work_counts), **_memory(device)}
+    fields, head_s = _clock(device, lambda: model.core.evaluate_head_inputs(inputs))
+    physical, transform_s = _clock(device, lambda: model.transforms.physical_velocity(fields, query.coordinates)[0])
+    velocity, transfer_s = _clock(device, lambda: physical[0].detach().cpu().numpy().copy())
+    cost = {"total_s": time.perf_counter() - start, "preparation_s": preparation_s,
+            "full_read_head_inputs_s": input_s, "head_evaluation_s": head_s,
+            "physical_transform_s": transform_s, "device_to_host_s": transfer_s,
+            "execution": "single full head-input read and joint-head evaluation",
+            "prepare_work": dict(prepared.work_counts), "read_work": dict(inputs.work_counts),
+            "joint_head_query_rows": int(inputs.query_mask.sum()), **_memory(device)}
+
+    # The ordinary full read and the message-only read are validation work;
+    # neither is part of the proposal baseline's standalone charged time.
     def validate():
         message = model.core.decode_message_only(prepared, query, read_mode="full").message
         fields = model.core.evaluate_head_inputs(inputs, message)
-        velocity = model.transforms.physical_velocity(fields, query.coordinates)[0][0].detach().cpu().numpy()
-        return message, velocity
-    (message, velocity), parity_s = _clock(device, validate)
+        zero_velocity = model.transforms.physical_velocity(fields, query.coordinates)[0][0].detach().cpu().numpy()
+        return message, zero_velocity
+    (message, zero_velocity), parity_s = _clock(device, validate)
     torch.testing.assert_close(message, inputs.receiver_message, rtol=2e-5, atol=2e-6)
-    np.testing.assert_allclose(velocity, baseline["velocity"], rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(velocity, ordinary_baseline["velocity"], rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(zero_velocity, velocity, rtol=2e-5, atol=2e-6)
     parity = {"message_max_abs": float((message - inputs.receiver_message).abs().max()),
-              "physical_max_abs_mps": float(np.abs(velocity - baseline["velocity"]).max()),
+              "physical_max_abs_mps": float(np.abs(velocity - ordinary_baseline["velocity"]).max()),
+              "zero_edit_physical_max_abs_mps": float(np.abs(zero_velocity - velocity).max()),
               "diagnostic_seconds": parity_s}
-    return inputs, cost, parity
+    return inputs, velocity, cost, parity
 
 
 def _preview(model, case, positions_m, baseline_inputs):
@@ -308,13 +329,21 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
             base = _native(model, cases[baseline_row], positions)
             baseline = field_summary(base["velocity"], masks)
             arrays[f"full_row_{baseline_row}"] = base["velocity"]
+            # Each policy is charged its own baseline read. Do not retain the
+            # ordinary baseline's GPU organization during the proposal read.
+            base.pop("prepared", None)
+            base.pop("query", None)
             record = {**request, "baseline": baseline, "baseline_cost": base["cost"], "candidates": {},
                       "policies": {}}
             alternatives = [row for row in rows if row != baseline_row]
             previews, finalists = {}, []
             if not direct_only:
-                baseline_inputs, input_cost, parity = _baseline_head_inputs(model, base)
-                record["baseline_proposal_inputs_cost"] = input_cost
+                baseline_inputs, proposal_baseline_field, proposal_baseline_cost, parity = _proposal_baseline(
+                    model, cases[baseline_row], positions, base)
+                proposal_baseline = field_summary(proposal_baseline_field, masks)
+                arrays[f"proposal_baseline_row_{baseline_row}"] = proposal_baseline_field
+                record["baseline_proposal"] = proposal_baseline
+                record["baseline_proposal_cost"] = proposal_baseline_cost
                 record["zero_edit_parity"] = parity
                 for row in alternatives:
                     previews[row] = _preview(model, cases[row], positions, baseline_inputs)
@@ -323,7 +352,8 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
                                                         "proposal_cost": previews[row]["cost"]}
                     previews[row].pop("message", None)
                 predicted = {row: record["candidates"][str(row)]["proposal"] for row in alternatives}
-                reuse_finalist, had_feasible = proposal_finalist(baseline, predicted)
+                reuse_finalist, had_feasible = proposal_finalist(proposal_baseline, predicted)
+                del baseline_inputs
                 geometry_start = time.perf_counter()
                 distances = {row: geometry_distance(cases[baseline_row], cases[row]) for row in alternatives}
                 geometry_finalist = min(alternatives, key=lambda row: (distances[row], row))
@@ -345,14 +375,14 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
                 "charged_seconds": base["cost"]["total_s"] + sum(full[row]["cost"]["total_s"] for row in alternatives),
                 "full_alternative_replays": len(alternatives)}
             if not direct_only:
-                for name, finalist, overhead in (
-                        ("reused_message", reuse_finalist, input_cost["total_s"] +
+                for name, finalist, policy_baseline, baseline_cost, overhead in (
+                        ("reused_message", reuse_finalist, proposal_baseline, proposal_baseline_cost["total_s"],
                          sum(previews[row]["cost"]["total_s"] for row in alternatives)),
-                        ("input_geometry", geometry_finalist, geometry_s)):
+                        ("input_geometry", geometry_finalist, baseline, base["cost"]["total_s"], geometry_s)):
                     record["policies"][name] = {
                         "finalist_row": finalist,
-                        "locked_row": choose_final(baseline_row, baseline, finalist, predicted_full[finalist]),
-                        "charged_seconds": base["cost"]["total_s"] + overhead + full[finalist]["cost"]["total_s"],
+                        "locked_row": choose_final(baseline_row, policy_baseline, finalist, predicted_full[finalist]),
+                        "charged_seconds": baseline_cost + overhead + full[finalist]["cost"]["total_s"],
                         "full_alternative_replays": 1}
                 record["proposal_has_feasible_alternative"] = had_feasible
                 record["geometry_distance_D"] = {str(row): distances[row] for row in alternatives}
@@ -418,6 +448,10 @@ def score(recipe, run, checkpoint, *, device, weights, lock_path, output):
             truth_sensitivity = {row: field_summary(values, sensitivity_masks) for row, values in references_sensitivity.items()}
             baseline_truth = truth_primary[baseline_row]
             baseline_prediction = np.asarray(predictions[f"full_row_{baseline_row}"])
+            proposal_baseline_key = f"proposal_baseline_row_{baseline_row}"
+            proposal_baseline_prediction = (np.asarray(predictions[proposal_baseline_key])
+                                            if proposal_baseline_key in predictions else baseline_prediction)
+            proposal_baseline = request.get("baseline_proposal", request["baseline"])
             row_results = {}
             for row in request["rows"]:
                 predicted = np.asarray(predictions[f"full_row_{row}"])
@@ -449,9 +483,9 @@ def score(recipe, run, checkpoint, *, device, weights, lock_path, output):
                     preview_key = f"preview_{request['request_id']}_row_{row}"
                     if preview_key in predictions:
                         preview = np.asarray(predictions[preview_key])
-                        proposal_feasible = feasible(candidate["proposal"], request["baseline"])
+                        proposal_feasible = feasible(candidate["proposal"], proposal_baseline)
                         result.update({"proposal_state_rmse_mps": _rmse(preview, actual),
-                                       "proposal_change_rmse_mps": _rmse(preview.astype(np.float64) - baseline_prediction.astype(np.float64),
+                                       "proposal_change_rmse_mps": _rmse(preview.astype(np.float64) - proposal_baseline_prediction.astype(np.float64),
                                                                            actual - references_primary[baseline_row]),
                                        "proposal_false_feasible": proposal_feasible and not truth_feasible,
                                        "proposal_false_infeasible": truth_feasible and not proposal_feasible})
@@ -467,7 +501,7 @@ def score(recipe, run, checkpoint, *, device, weights, lock_path, output):
                                               key=lambda row: (-predicted_scores[row]["core_ux_mps"], row)),
             }
             if "reused_message" in request["policies"]:
-                proposal_scores = {baseline_row: request["baseline"], **{
+                proposal_scores = {baseline_row: proposal_baseline, **{
                     int(row): values["proposal"] for row, values in request["candidates"].items()}}
                 objective_order["proposal_rows"] = sorted(request["rows"],
                     key=lambda row: (-proposal_scores[row]["core_ux_mps"], row))

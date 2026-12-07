@@ -8,7 +8,7 @@ import torch
 from honf_forward_core.content_hypergraph import ContentHypergraphCoreV2
 from honf_forward_core.models import relation_anchored_config
 from tools.wind_receiver_message_board import (
-    _baseline_head_inputs, _native, _preview, board_requests, choose_final, feasible,
+    _native, _preview, _proposal_baseline, board_requests, choose_final, feasible,
     field_summary, geometry_distance, proposal_finalist, quadrature,
 )
 from windfarm.normalization import VelocityNormalizer, VerticalProfileBaseline
@@ -91,14 +91,18 @@ def test_real_wind_adapter_message_only_and_zero_edit_on_identical_probes(monkey
     monkeypatch.setattr(model.core, "decode", capture_decode)
     with torch.no_grad():
         full_base = _native(model, baseline, positions)
-        base_inputs, base_cost, base_parity = _baseline_head_inputs(model, full_base)
+        base_inputs, base_velocity, base_cost, base_parity = _proposal_baseline(model, baseline, positions, full_base)
         zero_edit = _preview(model, baseline, positions, base_inputs)
         preview = _preview(model, candidate, positions, base_inputs)
         full_candidate = _native(model, candidate, positions)
-        candidate_inputs, _, _ = _baseline_head_inputs(model, full_candidate)
+        candidate_inputs, _, _, _ = _proposal_baseline(model, candidate, positions, full_candidate)
     assert len(calls) == 2 and all(call["intervention"] == {"read_mode": "full"} for call in calls)
     assert full_base["cost"]["execution"] == "ordinary full core.decode"
     assert base_cost["total_s"] >= 0 and base_parity["physical_max_abs_mps"] < 1e-12
+    assert base_parity["zero_edit_physical_max_abs_mps"] < 1e-12
+    assert base_cost["execution"] == "single full head-input read and joint-head evaluation"
+    assert base_cost["joint_head_query_rows"] == len(positions)
+    np.testing.assert_allclose(base_velocity, full_base["velocity"], atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(zero_edit["velocity"], full_base["velocity"], atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(preview["message"], candidate_inputs.receiver_message, atol=1e-12, rtol=1e-12)
     assert preview["cost"]["read_work"].get("query_unique_union_raw_score_pairs_E", 0) == 0
@@ -112,7 +116,7 @@ def test_lock_precedes_truth_join_and_scoring_uses_the_locked_choice(tmp_path, m
     lock_path = tmp_path / "locked.json"
     score_path = tmp_path / "scored.json"
     checkpoint_path = tmp_path / "epoch_1000.pt"
-    calls = {"reference_reads": 0, "full_replays": []}
+    calls = {"reference_reads": 0, "full_replays": [], "proposal_baselines": []}
     metadata = {}
     cases = {}
     for row in (1, 2, 3):
@@ -153,26 +157,33 @@ def test_lock_precedes_truth_join_and_scoring_uses_the_locked_choice(tmp_path, m
         calls["full_replays"].append(case.index)
         return {"velocity": array(positions, *full[case.index]), "prepared": SimpleNamespace(row=case.index),
                 "query": object(), "cost": {"total_s": 1., "execution": "ordinary full core.decode"}}
-    def head_inputs(model, baseline):
-        return SimpleNamespace(receiver_message=torch.tensor([float(baseline["prepared"].row)])), {"total_s": .3}, {}
+    def proposal_baseline(model, case, positions, ordinary_baseline):
+        calls["proposal_baselines"].append(case.index)
+        assert "prepared" not in ordinary_baseline and "query" not in ordinary_baseline
+        return (SimpleNamespace(receiver_message=torch.tensor([float(case.index)])),
+                array(positions, *full[case.index]), {"total_s": 1.4}, {})
     def preview(model, case, positions, baseline_inputs):
         return {"velocity": array(positions, *proposals[case.index]),
                 "message": torch.tensor([float(case.index)]), "cost": {"total_s": .2}}
     def reference(run, positions):
         return None, None, array(positions, *physical[run.index])
     monkeypatch.setattr(board, "_native", native)
-    monkeypatch.setattr(board, "_baseline_head_inputs", head_inputs)
+    monkeypatch.setattr(board, "_proposal_baseline", proposal_baseline)
     monkeypatch.setattr(board, "_preview", preview)
     monkeypatch.setattr(board, "_native_stencils", reference)
     locked = board.lock({"dataset": "wind"}, tmp_path, "latest", definition=DEFINITION,
                         device="cpu", weights="raw", output=lock_path)
     assert calls["reference_reads"] == 0
     assert sorted(calls["full_replays"]) == [1, 2, 3]
+    assert calls["proposal_baselines"] == [1]
     policies = locked["requests"][0]["policies"]
     assert (policies["reused_message"]["finalist_row"], policies["reused_message"]["locked_row"]) == (3, 1)
     assert (policies["input_geometry"]["finalist_row"], policies["input_geometry"]["locked_row"]) == (2, 2)
     assert policies["direct"]["locked_row"] == 2
-    assert policies["reused_message"]["charged_seconds"] == pytest.approx(2.7)
+    assert policies["reused_message"]["charged_seconds"] == pytest.approx(1.4 + .2 + .2 + 1.)
+    assert policies["direct"]["charged_seconds"] == pytest.approx(3.)
+    assert locked["requests"][0]["baseline_proposal_cost"]["total_s"] == 1.4
+    assert locked["requests"][0]["baseline_proposal"] == locked["requests"][0]["baseline"]
     scored = board.score({"dataset": "wind"}, tmp_path, "latest", device="cpu", weights="raw",
                          lock_path=lock_path, output=score_path)
     assert calls["reference_reads"] == 3
@@ -182,3 +193,6 @@ def test_lock_precedes_truth_join_and_scoring_uses_the_locked_choice(tmp_path, m
     assert request["policies"]["input_geometry"]["complete_pool_regret_mps"] == 0.
     assert request["rows_scored"]["3"]["proposal_false_feasible"]
     assert request["rows_scored"]["2"]["proposal_false_infeasible"]
+    board.lock({"dataset": "wind"}, tmp_path, "latest", definition=DEFINITION,
+               device="cpu", weights="raw", output=tmp_path / "direct_locked.json", direct_only=True)
+    assert calls["proposal_baselines"] == [1]
