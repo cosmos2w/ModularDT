@@ -94,6 +94,11 @@ def _response_validation_ids(recipe, candidates):
         raise ValueError("Validation population must contain unique input IDs.")
     evaluation = recipe.get("evaluation", {})
     explicit = evaluation.get("validation_case_ids")
+    coverage = evaluation.get("validation_coverage")
+    if coverage is not None:
+        if coverage != "full" or explicit is not None or float(evaluation.get("sample_fraction", 1.0)) != 1.0:
+            raise ValueError("Full validation requires validation_coverage='full', sample_fraction=1 and no explicit panel.")
+        return candidates
     if explicit is None:
         fraction = float(evaluation.get("sample_fraction", .1))
         if not np.isfinite(fraction) or not 0 < fraction <= 1:
@@ -201,7 +206,8 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
     validation_sampling_indices = None
     if recipe.get("training_profile") == "state_response":
         validation_ids = _response_validation_population(recipe, catalog, validation_ids)
-        if recipe.get('coupled_native_runtime') is True:
+        if (recipe.get('coupled_native_runtime') is True
+                or recipe.get('evaluation', {}).get('validation_coverage') == 'full'):
             validation_sampling_indices = {case_id: index for index, case_id in enumerate(validation_ids)}
         validation_ids = _response_validation_ids(recipe, validation_ids)
     if saved_adapter_state is None:

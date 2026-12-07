@@ -5303,7 +5303,8 @@ class TrainingEngine:
                         for name in recorded_total_order if name in row["train_losses"])
                     append_scalar_rows(history_path, csv_columns, [training_scalar_row(row, csv_columns)])
                     if review:
-                        validation_records = validation_scalar_rows(row)
+                        validation_records = validation_scalar_rows(
+                            row, wind_velocity_components=getattr(provider, "wind_validation_csv_components", False))
                         append_scalar_rows(layout.write_path("validation.csv"), VALIDATION_COLUMNS,
                                            validation_records)
                         validation_record_count += len(validation_records)

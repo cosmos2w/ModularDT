@@ -20,14 +20,19 @@ from honf_runtime.unified_training import _atomic_json
 from windfarm.training.field_response import WindFieldResponseObjective
 
 
-def admitted_rows(provider, recipe, split, requested=None):
+def admitted_rows(provider, recipe, split, requested=None, *, all_validation=False):
     available = tuple(map(int, provider.train_rows if split == 'train' else provider.validation_rows))
     configured = recipe.get('evaluation_train_rows' if split == 'train' else 'evaluation_validation_rows')
-    rows = tuple(map(int, requested if requested is not None else configured or ()))
+    if all_validation and (split != 'validation' or requested is not None):
+        raise ValueError('Complete validation requires the validation split and no explicit rows.')
+    full_validation = split == 'validation' and (all_validation or recipe.get('validation_membership') == 'full')
     limit = 9 if split == 'train' and len(available) == 72 else math.ceil(.1 * len(available))
-    if not rows or len(set(rows)) != len(rows) or not set(rows) <= set(available) or len(rows) > limit:
+    default = available if full_validation else (configured if configured is not None else available[:limit])
+    rows = tuple(map(int, requested if requested is not None else default))
+    if (not rows or len(set(rows)) != len(rows) or not set(rows) <= set(available)
+            or (not full_validation and len(rows) > limit)):
         raise ValueError('Declare a unique approximately 10% input-selected panel within the source split.')
-    if configured is not None and not set(rows) <= set(map(int, configured)):
+    if not full_validation and configured is not None and not set(rows) <= set(map(int, configured)):
         raise ValueError('Requested rows exceed the saved profile evaluation panel.')
     return rows
 
@@ -57,12 +62,16 @@ def pair_summary(evidence):
 
 
 def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pairs=(), output,
-             export_row=None, export_pair=None, response_only=False):
+             export_row=None, export_pair=None, response_only=False, all_validation=False):
     started = time.perf_counter()
     model, provider, saved, path = restore_model(recipe, run, checkpoint, device, weights=weights)
     if recipe.get('dataset') != 'wind':
         raise ValueError('This evaluator requires a Wind profile.')
-    selected = admitted_rows(provider, recipe, split, rows)
+    selected = admitted_rows(provider, recipe, split, rows, all_validation=all_validation)
+    if all_validation and hasattr(provider, 'evaluation_validation_rows'):
+        # This is an inference-only provider. Keep the saved recipe and its
+        # historical training/selector records untouched.
+        provider.evaluation_validation_rows = tuple(map(int, provider.validation_rows))
     pairs = tuple(tuple(map(int, pair)) for pair in pairs)
     if any(len(pair) != 2 or not set(pair) <= set(selected) for pair in pairs) or len(set(pairs)) != len(pairs):
         raise ValueError('Response pairs must be unique and lie within the admitted panel.')
@@ -157,7 +166,9 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
               'device': str(parameter_device), 'physical_reference': 'saved CFD velocity fields; no new solves',
               'sampling': ('Admitted rows and declared pairs; finite shared valid positions with saved volume weights; no native-role sampling'
                            if response_only else
-                           'Input-selected approximately 10% rows; native five-role weighted draws with replacement'),
+                           ('Complete declared validation membership; ' if len(selected) == len(provider.validation_rows)
+                            and split == 'validation' else 'Input-selected evaluation rows; ')
+                           + 'native five-role weighted draws with replacement'),
               'design': 'No Wind design-success claim or new design search'}
     if export_row is not None:
         result['native_row_export_validity'] = {
@@ -181,6 +192,8 @@ def main(argv=None):
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--split', choices=('train', 'validation'), default='validation')
     parser.add_argument('--rows', type=int, nargs='+')
+    parser.add_argument('--all-validation', action='store_true',
+                        help='Evaluate the complete declared validation membership, including for historical narrow-panel runs.')
     parser.add_argument('--pair', type=int, nargs=2, action='append', default=[])
     parser.add_argument('--export-row', type=int)
     parser.add_argument('--export-pair', type=int, nargs=2)
@@ -190,7 +203,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     result = evaluate(json.loads(args.recipe.read_text()), args.run, args.checkpoint, device=args.device,
         weights=args.weights, split=args.split, rows=args.rows, pairs=args.pair, output=args.output,
-        export_row=args.export_row, export_pair=args.export_pair, response_only=args.response_only)
+        export_row=args.export_row, export_pair=args.export_pair, response_only=args.response_only,
+        all_validation=args.all_validation)
     print(json.dumps({'output': str(args.output), 'epoch': result['epoch'],
                       'inference_weights': args.weights,
                       'field_score': None if result['native'] is None else result['native']['field_score']}))

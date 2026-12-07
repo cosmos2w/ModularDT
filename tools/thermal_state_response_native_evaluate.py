@@ -89,21 +89,40 @@ def main(argv=None):
     parser.add_argument('--recipe', type=Path, required=True)
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--checkpoint', default='latest')
+    parser.add_argument('--weights', choices=('raw', 'averaged'), default='raw',
+                        help='Select saved raw or averaged parameters for native inference.')
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--split', choices=('validation', 'train'), default='validation')
     panel = parser.add_mutually_exclusive_group()
     panel.add_argument('--cases', help='Explicit comma-separated case IDs')
     panel.add_argument('--all-cases', action='store_true', help='Evaluate all available cases in this provider')
+    panel.add_argument('--all-validation', action='store_true',
+                       help='Evaluate canonical VAL89, including for historical narrow-panel checkpoints.')
     parser.add_argument('--read-mode', choices=('restricted', 'full'), default='restricted')
     parser.add_argument('--export-cases', help='At most four explicit IDs from the evaluated panel')
     args = parser.parse_args(argv)
     recipe = json.loads(args.recipe.read_text())
-    model, provider, saved, checkpoint = restore_model(recipe, args.run, args.checkpoint, args.device)
+    if args.all_validation:
+        if args.split != 'validation':
+            parser.error('--all-validation requires --split validation')
+        from channelthermal.training.native_checkpoint import build_native_checkpoint_inference, original_heldout_case_ids
+        from honf_runtime.compat import load_trusted_checkpoint
+        from honf_runtime.run_layout import resolve_checkpoint
+        checkpoint = resolve_checkpoint(args.run, args.checkpoint)
+        saved = load_trusted_checkpoint(checkpoint, map_location='cpu')
+        if saved['experiment_identity']['recipe'] != recipe:
+            raise ValueError('The recipe differs from the saved run.')
+        ids = original_heldout_case_ids(saved)
+        model, provider = build_native_checkpoint_inference(saved, validation_case_ids=ids,
+                                                             device=args.device, weights=args.weights)
+    else:
+        model, provider, saved, checkpoint = restore_model(recipe, args.run, args.checkpoint, args.device,
+                                                           weights=args.weights)
     available = provider.training_case_ids if args.split == 'train' else provider.validation_case_ids
     presampled = args.split == 'validation' and recipe.get('training_profile') == 'state_response'
     cases = select_evaluation_ids(available, requested=tuple(args.cases.split(',')) if args.cases is not None else None,
-                                  all_ids=args.all_cases, presampled=presampled)
+                                  all_ids=args.all_cases or args.all_validation, presampled=presampled)
     exports = tuple(args.export_cases.split(',')) if args.export_cases else ()
     if (not cases or len(set(cases)) != len(cases) or not set(cases).issubset(available)
             or len(exports) > 4 or not set(exports).issubset(cases)):
@@ -111,7 +130,7 @@ def main(argv=None):
     result = evaluate_native_panel(model, provider, epoch=int(saved['epoch']), split=args.split,
         case_ids=cases, mode=args.read_mode, export_cases=exports, output=args.output)
     result.update(schema='thermal_state_response_native_evaluation_v1', checkpoint=str(checkpoint),
-                  epoch=int(saved['epoch']), recipe=str(args.recipe),
+                  epoch=int(saved['epoch']), recipe=str(args.recipe), inference_weights=args.weights,
                   read_mode='all_native' if getattr(model.core, 'reader_capability', None) == 'all_native' else args.read_mode)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.name + '.tmp')

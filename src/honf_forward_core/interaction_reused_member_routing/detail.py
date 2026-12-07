@@ -35,6 +35,8 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             raise ValueError("Unsupported detail reader capability.")
         if reader_capability == "all_native" and kwargs.get("within_role_access_prior", "learned") != "learned":
             raise ValueError("All-native reads have no selected access rows for a within-role prior.")
+        if reader_capability == "all_native" and kwargs.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Receiver-specific message reuse requires receiver-addressed member reads.")
         self.reader_capability = reader_capability
         super().__init__(base_model_config, locator_mode=locator_mode, **kwargs)
         # Do not change any inherited initialization or the caller's RNG state.
@@ -61,6 +63,8 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             raise ValueError("Unsupported detail reader capability.")
         if capability == "all_native" and config.get("within_role_access_prior", "learned") != "learned":
             raise ValueError("All-native reads have no selected access rows for a within-role prior.")
+        if capability == "all_native" and config.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Receiver-specific message reuse requires receiver-addressed member reads.")
         super().validate_config(config)
         if config["locator_mode"] != "local_e_cover":
             raise ValueError("R14 detail requires local_e_cover.")
@@ -83,7 +87,8 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
                    ee_initial_tau=config.get("ee_initial_tau"),
                    environment_read_statistic=config.get("environment_read_statistic", "count_normalized_entropy"),
-                   reader_capability=config.get("reader_capability", "anchored"))
+                   reader_capability=config.get("reader_capability", "anchored"),
+                   message_reuse=config.get("message_reuse", "coefficient_only"))
 
     def _packed_memberships(self, prepared, query, table, intervention):
         if self.reader_capability != "all_native":

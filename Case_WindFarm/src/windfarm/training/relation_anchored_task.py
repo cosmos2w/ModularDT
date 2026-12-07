@@ -136,7 +136,9 @@ class WindRelationAnchoredTask(WindContentHypergraphTaskV2):
                 "sampling_epoch": 0, "partition": ("original fixed VALID90" if self.recipe["protocol"] == "full_train1000" else "fixed DEV24"),
             }
             if hasattr(self, "evaluation_validation_rows"):
-                result["validation"]["partition"] = "explicit input-selected validation panel"
+                result["validation"]["partition"] = (
+                    "complete declared validation membership" if self.recipe.get("validation_membership") == "full"
+                    else "explicit input-selected validation panel")
         result["uncovered_train_module_count_strata"] = list(
             self.manifest.get("train_layout_selection", {}).get("uncovered_turbine_count_strata_by_limited_selection", ()))
         return result
@@ -335,6 +337,32 @@ def _validate_generic_recipe(value):
         raise ValueError("Wind generic recipe requires existing train-fitted calibration bindings.")
     if "initialization_seed" in value and (type(value["initialization_seed"]) is not int or value["initialization_seed"] < 0):
         raise ValueError("Wind initialization_seed must be a nonnegative integer.")
+    if value.get("message_reuse", "coefficient_only") not in ("coefficient_only", "receiver_specific"):
+        raise ValueError("Wind message_reuse must be coefficient_only or receiver_specific.")
+
+def _configure_evaluation_panels(provider, value):
+    """Bind explicit TRAIN diagnostics and either sampled or full validation."""
+    membership = value.get("validation_membership")
+    if membership not in (None, "full"):
+        raise ValueError("validation_membership must be 'full' when specified.")
+    if membership == "full" and "evaluation_validation_rows" in value:
+        raise ValueError("Full validation derives its rows from the declared split; omit evaluation_validation_rows.")
+    if membership == "full" or "evaluation_validation_rows" in value or "evaluation_train_rows" in value:
+        for field, available in (("evaluation_train_rows", provider.train_rows),
+                                 ("evaluation_validation_rows", provider.validation_rows)):
+            raw = list(map(int, available)) if field == "evaluation_validation_rows" and membership == "full" else value.get(field)
+            limit = 9 if field == "evaluation_train_rows" and len(available) == 72 else int(np.ceil(.1 * len(available)))
+            if field == "evaluation_validation_rows" and membership == "full":
+                limit = len(available)
+            if (not isinstance(raw, list) or not raw or any(type(row) is not int for row in raw)
+                    or len(raw) != len(set(raw)) or not set(raw) <= set(map(int, available))
+                    or len(raw) > limit):
+                raise ValueError(f"{field} must declare unique input-selected rows within its allowed split coverage.")
+            setattr(provider, field, tuple(raw))
+        provider.training_output_policy = "csv_v3"
+        if membership == "full":
+            provider.wind_validation_csv_components = True
+
 
 def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
     """Build from a case-specific validated workload without changing legacy validation."""
@@ -365,7 +393,8 @@ def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
         query_input_dim=7, operating_input_dim=11, output_dim=3, architecture="A2-D", context_dim=128,
         num_heads=4, context_depth=2, local_hidden_dim=128, dropout=0.0, init_seed=initialization_seed).get_config()
     config = relation_anchored_config("relation_anchored", base, input_dataset="wind",
-                                      query_tile_size=int(value["query_tile_size"]))
+                                      query_tile_size=int(value["query_tile_size"]),
+                                      message_reuse=value.get("message_reuse", "coefficient_only"))
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(initialization_seed)
         model = WindRelationAnchoredAdapter(provider.adapter.normalizer, provider.adapter.background_profile,
@@ -373,15 +402,5 @@ def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
     provider.__class__ = WindRelationAnchoredTask
     provider._native_identity = native_identity
     provider.model, provider.recipe, provider.total_epochs, provider.device = model, value, int(value["total_epochs"]), torch.device(device)
-    if "evaluation_validation_rows" in value or "evaluation_train_rows" in value:
-        for field, available in (("evaluation_train_rows", provider.train_rows),
-                                 ("evaluation_validation_rows", provider.validation_rows)):
-            raw = value.get(field)
-            limit = 9 if field == "evaluation_train_rows" and len(available) == 72 else int(np.ceil(.1 * len(available)))
-            if (not isinstance(raw, list) or not raw or any(type(row) is not int for row in raw)
-                    or len(raw) != len(set(raw)) or not set(raw) <= set(map(int, available))
-                    or len(raw) > limit):
-                raise ValueError(f"{field} must declare unique input-selected rows within 10% of its split.")
-            setattr(provider, field, tuple(raw))
-        provider.training_output_policy = "csv_v3"
+    _configure_evaluation_panels(provider, value)
     return model, provider

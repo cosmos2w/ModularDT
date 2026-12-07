@@ -54,6 +54,8 @@ class HyperedgeNonlinearReadCore(DetailAnchoredMemberRoutingCore):
     def __init__(self, base_model_config: Mapping[str, Any], *, hyperedge_mode: str, **kwargs):
         if hyperedge_mode not in ("C", "G"):
             raise ValueError("hyperedge_mode must be 'C' or 'G'.")
+        if kwargs.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Nonlinear hyperedge reads do not support receiver-specific message reuse.")
         self.hyperedge_mode = hyperedge_mode
         super().__init__(base_model_config, **kwargs)
         if self.reader_capability != "anchored":
@@ -81,6 +83,8 @@ class HyperedgeNonlinearReadCore(DetailAnchoredMemberRoutingCore):
             raise ValueError("A saved nonlinear hyperedge mode C or G is required.")
         if config.get("reader_capability", "anchored") != "anchored":
             raise ValueError("Nonlinear hyperedge reads require actual anchored directory rows.")
+        if config.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Nonlinear hyperedge reads do not support receiver-specific message reuse.")
         super().validate_config(config)
 
     @classmethod

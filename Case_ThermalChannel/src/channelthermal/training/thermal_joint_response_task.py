@@ -1032,7 +1032,9 @@ def build_thermal_joint_response_task(recipe, *, arm=None, device='cpu', resume_
         return result
     provider.identity_payload = MethodType(identity_with_response_config, provider)
     provider.state_response_metadata = MethodType(lambda self: {'calibration': None}, provider)
-    provider.validation_scope = ('explicit_input_selected_validation' if recipe.get('evaluation', {}).get('validation_case_ids') is not None
+    evaluation = recipe.get('evaluation', {})
+    provider.validation_scope = ('complete_declared_validation_membership' if evaluation.get('validation_coverage') == 'full'
+                                 else 'explicit_input_selected_validation' if evaluation.get('validation_case_ids') is not None
                                  else 'input_only_sample_of_declared_validation')
     if not config.enabled:
         return model, provider

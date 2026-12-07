@@ -83,6 +83,36 @@ def configure_observation_native_retention(model, provider, fraction):
     provider.identity_payload = identity_payload
 
 
+def configure_wind_field_native_retention(provider, recipe, resume_payload):
+    """Apply new Wind retention without changing legacy unapplied resumes."""
+    from honf_forward_core.interaction_reused_member_routing.anchored import anchored_decoder_execution
+
+    fraction = recipe.get("execution_config", {}).get("native_retention_fraction", 0.0)
+    with anchored_decoder_execution(fraction):
+        pass
+    saved_identity = None if resume_payload is None else resume_payload["experiment_identity"]
+    if saved_identity is not None:
+        saved_fraction = saved_identity["recipe"].get("execution_config", {}).get("native_retention_fraction", 0.0)
+        if fraction != saved_fraction:
+            raise ValueError("Wind native retention cannot change on an ordinary resume.")
+    if fraction == 0:
+        if saved_identity is not None and "native_retention_execution" in saved_identity["provider_identity"]:
+            raise ValueError("Saved Wind retention execution differs from the requested policy.")
+        return
+    execution = {"schema": "anchored_native_tile_retention_v1", "fraction": float(fraction),
+                 "scope": "native_prediction"}
+    if saved_identity is not None:
+        saved_execution = saved_identity["provider_identity"].get("native_retention_execution")
+        if saved_execution is None:
+            # Historical Wind dispatch returned before wrapping predict_native.
+            return
+        if saved_execution != execution:
+            raise ValueError("Saved Wind retention execution differs from the requested policy.")
+    identity = provider.identity_payload
+    configure_native_retention(provider, fraction)
+    provider.identity_payload = lambda: {**identity(), "native_retention_execution": dict(execution)}
+
+
 def configure_observation_execution(recipe):
     """Apply an explicitly saved numerical runtime policy for new profiles."""
     if recipe.get('training_profile') != 'observation_response':
@@ -133,7 +163,9 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
     if profile == "field_response":
         if recipe.get("dataset") == "wind":
             from windfarm.training.field_response import build_wind_field_response_task
-            return build_wind_field_response_task(recipe, device=device, resume_payload=resume_payload)
+            model, provider = build_wind_field_response_task(recipe, device=device, resume_payload=resume_payload)
+            configure_wind_field_native_retention(provider, recipe, resume_payload)
+            return model, provider
         if not thermal:
             raise ValueError("Field-response fitting requires the Thermal or Wind adapter.")
         from channelthermal.training.thermal_field_response import build_thermal_field_response_task

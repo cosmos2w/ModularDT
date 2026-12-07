@@ -187,7 +187,7 @@ def training_scalar_row(row: Mapping[str, object], columns: tuple[str, ...]) -> 
     return result
 
 
-def validation_scalar_rows(row: Mapping[str, object]) -> list[dict[str, object]]:
+def validation_scalar_rows(row: Mapping[str, object], *, wind_velocity_components: bool = False) -> list[dict[str, object]]:
     """Flatten measured validation scalars, retaining case/member identifiers."""
     result: list[dict[str, object]] = []
     epoch = int(row["epoch"])
@@ -199,9 +199,17 @@ def validation_scalar_rows(row: Mapping[str, object]) -> list[dict[str, object]]
                 if key not in {"case_id", "member_id", "count", "loss_objective"}:
                     emit(item, f"{metric}.{key}" if metric else str(key), case_id, member_id, count)
         elif isinstance(value, (list, tuple)):
-            for item in value:
-                if isinstance(item, Mapping):
-                    emit(item, metric, str(item.get("case_id", case_id)), str(item.get("member_id", member_id)), count)
+            component_name = metric.rsplit(".", 1)[-1]
+            if (wind_velocity_components and component_name in {
+                    "component_rmse_mps", "component_rmse_mps_mean", "component_rmse_mps_worst",
+                    "component_rmse_mps_p95", "component_scales_mps"} and len(value) == 3):
+                for name, item in zip(("Ux", "Uy", "Uz"), value):
+                    emit(item, f"{metric}.{name}", case_id, member_id, count)
+            else:
+                for item in value:
+                    if isinstance(item, Mapping):
+                        identifier = item.get("case_id", item.get("row_index", case_id) if wind_velocity_components else case_id)
+                        emit(item, metric, str(identifier), str(item.get("member_id", member_id)), count)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             result.append({"epoch": epoch, "partition": "VALIDATION", "case_id": case_id,
                            "member_id": member_id, "metric": metric, "value": value, "count": count})

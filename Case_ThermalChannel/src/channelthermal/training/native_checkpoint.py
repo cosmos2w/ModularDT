@@ -64,6 +64,9 @@ def build_native_checkpoint_inference(saved, *, validation_case_ids, device='cpu
     # Later native-pair and observation-response builders already make the
     # same state_response base before attaching their training-only losses.
     recipe['training_profile'] = 'state_response'
+    # The native inference request supplies its own panel, independently of
+    # the source run's scheduled-validation policy.
+    recipe.setdefault('evaluation', {}).pop('validation_coverage', None)
     recipe['evaluation']['validation_case_ids'] = list(panel)
     recipe['evaluation']['validation_population'] = 'canonical_VAL89'
     # Retain the physical native-port extraction settings, with no corpus path,

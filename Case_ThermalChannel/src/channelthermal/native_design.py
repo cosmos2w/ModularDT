@@ -133,26 +133,51 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
     )
 
 
-def score_native_design(model: Any, design: NativeThermalDesign, *, tau: float,
-                        mode: str = "restricted", intervention: Any = None) -> dict[str, Any]:
-    """Freshly prepare/decode one design and return physical fields, J/P and work.
-
-    Tensors and their gradients are retained. The caller owns evaluation mode,
-    synchronization, timing, and any separate reference/physical-acceptance join.
-    """
+def prepare_native_design(model: Any, design: NativeThermalDesign):
+    """Prepare the physical cell centres and candidate-specific extraction stencils."""
     if (model.nx, model.ny) != (design.nx, design.ny):
         raise ValueError("The model grid and prescribed native design grid differ.")
-    if mode not in ("restricted", "full"):
-        raise ValueError("Native member read mode must be restricted or full.")
     if model.training:
         raise ValueError("Native design scoring requires the model in evaluation mode.")
-    prepared = model.prepare_native(
+    return model.prepare_native(
         design.structure, design.fluid_xy, physical_heat=design.heat,
         local_query_points=design.local_query_points, ntheta=64, scene_key=(design.case_id,),
     )
+
+
+def score_native_design(model: Any, design: NativeThermalDesign, *, tau: float,
+                        mode: str = "restricted", intervention: Any = None) -> dict[str, Any]:
+    """Freshly prepare/decode one design and return physical fields, J/P and work."""
+    if mode not in ("restricted", "full"):
+        raise ValueError("Native member read mode must be restricted or full.")
+    prepared = prepare_native_design(model, design)
     options = {} if intervention is None else {"intervention": intervention}
     with model.core.read_execution(mode):
         native, counts, _ = model.apply_native_with_work_counts(prepared, design.heat, **options)
+    result = _score_native_roles(design, prepared, native, tau)
+    result["work"][f"member_routing_read_mode_{mode}"] = 1
+    result["work"].update({f"core_decode_primary_{key}": int(value) for key, value in counts.items()})
+    return result
+
+
+def score_native_design_field(model: Any, design: NativeThermalDesign, prepared,
+                              joint_fields: torch.Tensor, *, tau: float) -> dict[str, Any]:
+    """Score normalized joint channels at this candidate's shared physical cell centres.
+
+    The field may come from a complete prediction or a message substitution.
+    The candidate's material interpolation, pressure mask and output transforms
+    always determine the resulting physical quantities.
+    """
+    structure = {**design.structure, "heat_powers": design.heat}
+    model.validate_prepared(prepared, structure=structure, fluid_xy=design.fluid_xy,
+                            local_query_points=design.local_query_points)
+    if joint_fields.shape != (*prepared.union.grid_indices.shape, 4):
+        raise ValueError("Design fields must align with the candidate's native union and four joint channels.")
+    native = model._extract_native_roles(prepared, joint_fields[..., 3:4], joint_fields[..., :3])
+    return _score_native_roles(design, prepared, native, tau)
+
+
+def _score_native_roles(design, prepared, native, tau):
     field, interface = native["pred_field"], native["pred_interface"]
     material = native["pred_internal_temperature"][..., 0]
     present = prepared.source_present[..., None].bool()
@@ -170,12 +195,11 @@ def score_native_design(model: Any, design: NativeThermalDesign, *, tau: float,
                                      design.fluid_xy[..., 0], design.domain_length_x, tau)
     work = {"native_fluid_queries": int(design.fluid_xy.shape[1]),
             "native_union_rows": int(prepared.union.unique_counts.sum().item()),
-            "native_local_pairs": int(prepared.query_batch.local_weights.numel()),
-            f"member_routing_read_mode_{mode}": 1}
+            "native_local_pairs": int(prepared.query_batch.local_weights.numel())}
     work.update({f"core_prepare_primary_{key}": int(value) for key, value in prepared.organization.work_counts.items()})
-    work.update({f"core_decode_primary_{key}": int(value) for key, value in counts.items()})
     return {"fields": fields, "functionals": {"J": j, "P": p}, "work": work,
             "native": native, "prepared": prepared}
 
 
-__all__ = ["NativeThermalDesign", "build_native_design", "score_native_design"]
+__all__ = ["NativeThermalDesign", "build_native_design", "prepare_native_design",
+           "score_native_design", "score_native_design_field"]

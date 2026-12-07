@@ -13,6 +13,62 @@ from torch.nn import functional as F
 
 
 @dataclass(frozen=True)
+class ReceiverSpecificContextMessage:
+    """Live final E←M value reduction and its physical-receiver mean.
+
+    Coefficients retain the actual executed [B,E,M,H] guarded reduction,
+    including any nonzero values for present zero-measure receivers. The
+    receiver mask marks the positive-measure population used for the mean.
+    Values are the stage's projected M values [B,M,H,D], before later stages.
+    """
+    coefficients: Tensor
+    donor_values: Tensor
+    receiver_mean: Tensor
+    output_weight: Tensor
+    receiver_ids: Tensor
+    donor_ids: Tensor
+    receiver_mask: Tensor
+    receiver_present_mask: Tensor
+    donor_mask: Tensor
+    stage_identity: str
+    tensor_stamps: tuple
+
+    def tensor_values(self):
+        return (self.coefficients, self.donor_values, self.receiver_mean,
+                self.output_weight, self.receiver_ids, self.donor_ids,
+                self.receiver_mask, self.receiver_present_mask, self.donor_mask)
+
+    def assert_current(self, scene, expected_stage, expected_output_weight):
+        from ..native_retrieval.contracts import tensor_versions
+        if (self.stage_identity != expected_stage
+                or self.output_weight is not expected_output_weight
+                or self.receiver_ids is not scene.environment_ids
+                or self.donor_ids is not scene.module_ids
+                or self.receiver_present_mask is not scene.environment_mask
+                or self.donor_mask is not scene.module_mask):
+            raise ValueError("Captured receiver-specific message provenance changed; rebuild the organization.")
+        if self.tensor_stamps != tensor_versions(*self.tensor_values()):
+            raise ValueError("Captured receiver-specific message tensors changed; rebuild the organization.")
+
+
+def make_receiver_specific_message(capture, scene, output_weight, stage_identity):
+    """Build the one live final-stage capture, retaining autograd connectivity."""
+    from ..native_retrieval.contracts import tensor_versions
+    coefficients = capture["coefficients"]
+    donor_values = capture["donor_values"]
+    receiver_mask = scene.environment_mask & (scene.environment_measure > 0)
+    measure = torch.where(receiver_mask, scene.environment_measure.to(coefficients.dtype),
+                          torch.zeros_like(scene.environment_measure, dtype=coefficients.dtype))
+    total = measure.sum(dim=1, keepdim=True)
+    weights = measure / torch.where(total > 0, total, torch.ones_like(total))
+    receiver_mean = torch.einsum("be,bejh->bjh", weights, coefficients)
+    values = (coefficients, donor_values, receiver_mean, output_weight,
+              scene.environment_ids, scene.module_ids, receiver_mask,
+              scene.environment_mask, scene.module_mask)
+    return ReceiverSpecificContextMessage(*values, stage_identity, tensor_versions(*values))
+
+
+@dataclass(frozen=True)
 class FrozenContextPlan:
     """A complete frozen reduction, including coefficients and normalizers.
 
@@ -50,7 +106,8 @@ def context_plan_tensors(plan):
 def contextual_value_update(attention, query, key, value, geometry_bias,
                             donor_measure, allowed, destination_mask, policy, *,
                             route_name, stage_identity, destination_ids, donor_ids,
-                            receiver_normalized=None, donor_normalized=None, geometry_features=None):
+                            receiver_normalized=None, donor_normalized=None, geometry_features=None,
+                            live_message_capture=None):
     """Apply b before a guarded native-measure reduction; no pair-value bank."""
     from ..content_hypergraph.staged_attention_v2 import safe_masked_softmax
 
@@ -59,6 +116,11 @@ def contextual_value_update(attention, query, key, value, geometry_bias,
                       destination_ids=destination_ids, donor_ids=donor_ids,
                       donor_measure=donor_measure)
     replacement = getattr(attention, 'content_replacement', None)
+    if live_message_capture is not None and (route_name != "em" or replacement is not None
+            or getattr(attention, "pair_message", None) is not None
+            or isinstance(selected, (FrozenContextPlan, FrozenSDPAContextPlan))
+            or getattr(policy, "all_open", False)):
+        raise ValueError("Receiver-specific capture requires the live guarded E←M value reduction.")
     def replacement_update(coefficients, mass, support):
         if receiver_normalized is None or donor_normalized is None or geometry_features is None:
             raise ValueError('Content replacement requires normalized endpoints and geometry.')
@@ -130,6 +192,11 @@ def contextual_value_update(attention, query, key, value, geometry_bias,
     if gates.device.type == 'cpu' and (bool((gates < 0).any()) or bool((gates > 1 + upper_roundoff).any())
             or bool((gates.masked_select(~allowed) != 0).any())):
         raise ValueError("Contextual incidence must lie in [0,1] on eligible pairs only.")
+    if live_message_capture is not None:
+        # These are exactly the tensors consumed by the guarded reduction.
+        # Transposition only presents the native donor axis first for reads.
+        live_message_capture.update(coefficients=coefficients,
+                                    donor_values=value.permute(0, 2, 1, 3))
     if getattr(policy, "all_open", False) and not isinstance(selected, FrozenContextPlan):
         # Fair all-open contextual control retains the original SDPA kernel.
         additive = geometry_bias + safe_measure.log()[:, None, None, :]

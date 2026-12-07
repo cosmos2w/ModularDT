@@ -783,6 +783,10 @@ class ThermalContentHypergraphTask:
 
     def validation_batches(self) -> Iterable[TaskBatch]:
         if self._validation_batches_cache is not None:
+            # For the complete-panel protocol, count validation visits whether
+            # this process builds the fixed batches or reuses its cached draws.
+            if self.validation_scope == "complete_declared_validation_membership":
+                self.validation_samples += len(self.validation_cases)
             return iter(self._validation_batches_cache)
         batches = []
         for batch_index, start in enumerate(range(0, len(self.validation_cases), self.microbatch_size)):
