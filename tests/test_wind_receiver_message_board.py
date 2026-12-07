@@ -8,7 +8,7 @@ import torch
 from honf_forward_core.content_hypergraph import ContentHypergraphCoreV2
 from honf_forward_core.models import relation_anchored_config
 from tools.wind_receiver_message_board import (
-    _native, _preview, board_requests, choose_final, feasible,
+    _baseline_head_inputs, _native, _preview, board_requests, choose_final, feasible,
     field_summary, geometry_distance, proposal_finalist, quadrature,
 )
 from windfarm.normalization import VelocityNormalizer, VerticalProfileBaseline
@@ -65,7 +65,7 @@ def test_input_only_family_selection_and_assignment_distance():
     assert geometry_distance(first, shifted) == 1
 
 
-def test_real_wind_adapter_message_only_and_zero_edit_on_identical_probes():
+def test_real_wind_adapter_message_only_and_zero_edit_on_identical_probes(monkeypatch):
     normalizer = VelocityNormalizer(mean=np.zeros(3), std=np.ones(3), safe_std=np.ones(3), u_ref_mps=9.)
     profile = VerticalProfileBaseline(np.array([0., 2.]), np.array([[5., 0., 0.], [7., 0., 0.]]), np.array([2, 2]))
     base = ContentHypergraphCoreV2(module_input_dim=2, environment_input_dim=7, coordinate_dim=3,
@@ -83,15 +83,24 @@ def test_real_wind_adapter_message_only_and_zero_edit_on_identical_probes():
     baseline = case(1, [[.2, .3, .8], [1.2, 1., .8]])
     candidate = case(2, [[.3, .4, .8], [1.3, 1.1, .8]])
     positions = np.array([[48., 56., 72.], [112., 96., 88.]])
+    native_decode = model.core.decode
+    calls = []
+    def capture_decode(*args, **kwargs):
+        calls.append(kwargs)
+        return native_decode(*args, **kwargs)
+    monkeypatch.setattr(model.core, "decode", capture_decode)
     with torch.no_grad():
-        full_base = _native(model, baseline, positions, need_inputs=True)
-        zero_edit = _preview(model, baseline, positions, full_base["inputs"])
-        preview = _preview(model, candidate, positions, full_base["inputs"])
-        full_candidate = _native(model, candidate, positions, need_inputs=True)
-        ordinary = _native(model, baseline, positions, need_inputs=False)
+        full_base = _native(model, baseline, positions)
+        base_inputs, base_cost, base_parity = _baseline_head_inputs(model, full_base)
+        zero_edit = _preview(model, baseline, positions, base_inputs)
+        preview = _preview(model, candidate, positions, base_inputs)
+        full_candidate = _native(model, candidate, positions)
+        candidate_inputs, _, _ = _baseline_head_inputs(model, full_candidate)
+    assert len(calls) == 2 and all(call["intervention"] == {"read_mode": "full"} for call in calls)
+    assert full_base["cost"]["execution"] == "ordinary full core.decode"
+    assert base_cost["total_s"] >= 0 and base_parity["physical_max_abs_mps"] < 1e-12
     np.testing.assert_allclose(zero_edit["velocity"], full_base["velocity"], atol=1e-12, rtol=1e-12)
-    np.testing.assert_allclose(full_base["velocity"], ordinary["velocity"], atol=1e-12, rtol=1e-12)
-    torch.testing.assert_close(preview["message"], full_candidate["inputs"].receiver_message, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(preview["message"], candidate_inputs.receiver_message, atol=1e-12, rtol=1e-12)
     assert preview["cost"]["read_work"].get("query_unique_union_raw_score_pairs_E", 0) == 0
     assert preview["cost"]["read_work"].get("query_E_member_query_affine_rows", 0) == 0
     assert full_candidate["cost"]["read_work"]["query_unique_union_raw_score_pairs_E"] > 0
@@ -103,7 +112,7 @@ def test_lock_precedes_truth_join_and_scoring_uses_the_locked_choice(tmp_path, m
     lock_path = tmp_path / "locked.json"
     score_path = tmp_path / "scored.json"
     checkpoint_path = tmp_path / "epoch_1000.pt"
-    calls = {"reference_reads": 0}
+    calls = {"reference_reads": 0, "full_replays": []}
     metadata = {}
     cases = {}
     for row in (1, 2, 3):
@@ -140,26 +149,30 @@ def test_lock_precedes_truth_join_and_scoring_uses_the_locked_choice(tmp_path, m
     full = {1: (3., 3.), 2: (5., 3.1), 3: (6., 2.8)}
     proposals = {2: (10., 2.5), 3: (8., 3.2)}
     physical = {1: (3., 3.), 2: (4., 3.2), 3: (9., 2.9)}
-    def native(model, case, positions, *, need_inputs):
-        value = torch.tensor([float(case.index)])
+    def native(model, case, positions):
+        calls["full_replays"].append(case.index)
         return {"velocity": array(positions, *full[case.index]), "prepared": SimpleNamespace(row=case.index),
-                "query": object(), "inputs": SimpleNamespace(receiver_message=value),
-                "cost": {"total_s": 1.}}
+                "query": object(), "cost": {"total_s": 1., "execution": "ordinary full core.decode"}}
+    def head_inputs(model, baseline):
+        return SimpleNamespace(receiver_message=torch.tensor([float(baseline["prepared"].row)])), {"total_s": .3}, {}
     def preview(model, case, positions, baseline_inputs):
         return {"velocity": array(positions, *proposals[case.index]),
                 "message": torch.tensor([float(case.index)]), "cost": {"total_s": .2}}
     def reference(run, positions):
         return None, None, array(positions, *physical[run.index])
     monkeypatch.setattr(board, "_native", native)
+    monkeypatch.setattr(board, "_baseline_head_inputs", head_inputs)
     monkeypatch.setattr(board, "_preview", preview)
     monkeypatch.setattr(board, "_native_stencils", reference)
     locked = board.lock({"dataset": "wind"}, tmp_path, "latest", definition=DEFINITION,
                         device="cpu", weights="raw", output=lock_path)
     assert calls["reference_reads"] == 0
+    assert sorted(calls["full_replays"]) == [1, 2, 3]
     policies = locked["requests"][0]["policies"]
     assert (policies["reused_message"]["finalist_row"], policies["reused_message"]["locked_row"]) == (3, 1)
     assert (policies["input_geometry"]["finalist_row"], policies["input_geometry"]["locked_row"]) == (2, 2)
     assert policies["direct"]["locked_row"] == 2
+    assert policies["reused_message"]["charged_seconds"] == pytest.approx(2.7)
     scored = board.score({"dataset": "wind"}, tmp_path, "latest", device="cpu", weights="raw",
                          lock_path=lock_path, output=score_path)
     assert calls["reference_reads"] == 3

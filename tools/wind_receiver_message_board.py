@@ -165,7 +165,7 @@ def _clock(device, operation):
     return value, time.perf_counter() - before
 
 
-def _native(model, case, positions_m, *, need_inputs):
+def _native(model, case, positions_m):
     parameter = next(model.parameters())
     device = parameter.device
     _reset_memory(device)
@@ -179,20 +179,38 @@ def _native(model, case, positions_m, *, need_inputs):
         return scene, query, model.core.prepare(scene)
     (scene, query, prepared), preparation_s = _clock(device, prepare)
     def read():
-        if need_inputs:
-            inputs = model.core.decode_head_inputs(prepared, query, read_mode="full")
-            normalized = model.core.evaluate_head_inputs(inputs)
-            return normalized, inputs, inputs.work_counts
         output = model.core.decode(prepared, query, intervention={"read_mode": "full"})
-        return output.joint_fields, None, output.work_counts
-    (normalized, inputs, work), read_s = _clock(device, read)
+        return output.joint_fields, output.work_counts
+    (normalized, work), read_s = _clock(device, read)
     physical, transform_s = _clock(device, lambda: model.transforms.physical_velocity(normalized, query.coordinates)[0])
     values, transfer_s = _clock(device, lambda: physical[0].detach().cpu().numpy().copy())
     elapsed = time.perf_counter() - start
-    return {"velocity": values, "inputs": inputs, "prepared": prepared, "query": query,
+    return {"velocity": values, "prepared": prepared, "query": query,
             "cost": {"total_s": elapsed, "preparation_s": preparation_s, "full_read_and_head_s": read_s,
                      "physical_transform_s": transform_s, "device_to_host_s": transfer_s,
-                     "prepare_work": dict(prepared.work_counts), "read_work": dict(work), **_memory(device)}}
+                     "execution": "ordinary full core.decode", "prepare_work": dict(prepared.work_counts),
+                     "read_work": dict(work), **_memory(device)}}
+
+
+def _baseline_head_inputs(model, baseline):
+    """Prepare and charge separate baseline proposal inputs; parity is diagnostic."""
+    device = next(model.parameters()).device
+    _reset_memory(device)
+    prepared, query = baseline["prepared"], baseline["query"]
+    inputs, input_s = _clock(device, lambda: model.core.decode_head_inputs(prepared, query, read_mode="full"))
+    cost = {"total_s": input_s, "read_work": dict(inputs.work_counts), **_memory(device)}
+    def validate():
+        message = model.core.decode_message_only(prepared, query, read_mode="full").message
+        fields = model.core.evaluate_head_inputs(inputs, message)
+        velocity = model.transforms.physical_velocity(fields, query.coordinates)[0][0].detach().cpu().numpy()
+        return message, velocity
+    (message, velocity), parity_s = _clock(device, validate)
+    torch.testing.assert_close(message, inputs.receiver_message, rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(velocity, baseline["velocity"], rtol=2e-5, atol=2e-6)
+    parity = {"message_max_abs": float((message - inputs.receiver_message).abs().max()),
+              "physical_max_abs_mps": float(np.abs(velocity - baseline["velocity"]).max()),
+              "diagnostic_seconds": parity_s}
+    return inputs, cost, parity
 
 
 def _preview(model, case, positions_m, baseline_inputs):
@@ -287,7 +305,7 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
             cases = {row: provider.view.run(row) for row in rows}
             for case in cases.values():
                 _require_case(case, request["direction_deg"], request["family_count"], positions, definition)
-            base = _native(model, cases[baseline_row], positions, need_inputs=not direct_only)
+            base = _native(model, cases[baseline_row], positions)
             baseline = field_summary(base["velocity"], masks)
             arrays[f"full_row_{baseline_row}"] = base["velocity"]
             record = {**request, "baseline": baseline, "baseline_cost": base["cost"], "candidates": {},
@@ -295,18 +313,15 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
             alternatives = [row for row in rows if row != baseline_row]
             previews, finalists = {}, []
             if not direct_only:
-                # Verify the message-only result on identical coordinates and scene.
-                same, same_s = _clock(next(model.parameters()).device, lambda: model.core.decode_message_only(
-                    base["prepared"], base["query"], read_mode="full"))
-                difference = (same.message - base["inputs"].receiver_message).abs().max().item()
-                torch.testing.assert_close(same.message, base["inputs"].receiver_message, rtol=2e-5, atol=2e-6)
-                record["zero_edit_message_max_abs"] = float(difference)
-                record["zero_edit_diagnostic_s"] = same_s
+                baseline_inputs, input_cost, parity = _baseline_head_inputs(model, base)
+                record["baseline_proposal_inputs_cost"] = input_cost
+                record["zero_edit_parity"] = parity
                 for row in alternatives:
-                    previews[row] = _preview(model, cases[row], positions, base["inputs"])
+                    previews[row] = _preview(model, cases[row], positions, baseline_inputs)
                     arrays[f"preview_{request['request_id']}_row_{row}"] = previews[row]["velocity"]
                     record["candidates"][str(row)] = {"proposal": field_summary(previews[row]["velocity"], masks),
                                                         "proposal_cost": previews[row]["cost"]}
+                    previews[row].pop("message", None)
                 predicted = {row: record["candidates"][str(row)]["proposal"] for row in alternatives}
                 reuse_finalist, had_feasible = proposal_finalist(baseline, predicted)
                 geometry_start = time.perf_counter()
@@ -316,15 +331,12 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
                 finalists = list(dict.fromkeys((reuse_finalist, geometry_finalist)))
             full = {}
             for row in finalists + [row for row in alternatives if row not in finalists]:
-                full[row] = _native(model, cases[row], positions, need_inputs=not direct_only)
+                full[row] = _native(model, cases[row], positions)
+                full[row].pop("prepared", None)
+                full[row].pop("query", None)
                 arrays[f"full_row_{row}"] = full[row]["velocity"]
                 item = record["candidates"].setdefault(str(row), {})
                 item.update(full=field_summary(full[row]["velocity"], masks), full_cost=full[row]["cost"])
-                if not direct_only:
-                    difference = (previews[row]["message"] - full[row]["inputs"].receiver_message).abs().max().item()
-                    torch.testing.assert_close(previews[row]["message"], full[row]["inputs"].receiver_message,
-                                               rtol=2e-5, atol=2e-6)
-                    item["message_only_vs_full_max_abs"] = float(difference)
             predicted_full = {row: record["candidates"][str(row)]["full"] for row in alternatives}
             direct_finalist, _ = proposal_finalist(baseline, predicted_full)
             record["policies"]["direct"] = {
@@ -334,7 +346,8 @@ def lock(recipe, run, checkpoint, *, definition, device, weights, output, direct
                 "full_alternative_replays": len(alternatives)}
             if not direct_only:
                 for name, finalist, overhead in (
-                        ("reused_message", reuse_finalist, sum(previews[row]["cost"]["total_s"] for row in alternatives)),
+                        ("reused_message", reuse_finalist, input_cost["total_s"] +
+                         sum(previews[row]["cost"]["total_s"] for row in alternatives)),
                         ("input_geometry", geometry_finalist, geometry_s)):
                     record["policies"][name] = {
                         "finalist_row": finalist,
