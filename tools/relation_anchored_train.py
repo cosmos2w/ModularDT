@@ -25,13 +25,72 @@ from honf_runtime.unified_training import (
 
 
 def provider_identity_matches_for_inference(recipe, saved, current):
-    """Compare provider identity, including the narrow native schedule repair."""
+    """Compare provider identity without changing training or resume checks."""
     if saved == current:
+        return True
+    if wind_replayed_cache_identity_matches_for_inference(recipe, saved, current):
         return True
     if recipe.get('training_profile') == 'native_pair':
         from channelthermal.training.thermal_native_pair_task import native_pair_inference_identity_matches
         return native_pair_inference_identity_matches(recipe, saved, current)
     return False
+
+
+def wind_replayed_cache_identity_matches_for_inference(recipe, saved, current):
+    """Accept only the filesystem fingerprint drift of replay-verified full Wind caches.
+
+    The builders have independently replayed the full TRAIN transform sample
+    and the TRAIN role-calibration panel against the same saved cache files.
+    This does not establish identity of unobserved values in the dataset.
+    """
+    if (recipe.get('dataset') != 'wind' or recipe.get('protocol') != 'full_train1000'
+            or recipe.get('schema') not in ('wind_relation_anchored_r15_2_v2', 'wind_relation_anchored_v1')):
+        return False
+    def digest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+    before, after = copy.deepcopy(saved), copy.deepcopy(current)
+    try:
+        for identity in (before, after):
+            transform = identity['normalizer_and_background_source']['transform_cache_binding']
+            objective = identity['objective']
+            scales = objective['scale_cache_identity']
+            calibration = objective['scale_calibration']
+            train_rows, validation_rows = identity['train_rows'], identity['validation_rows']
+            train_hash = identity['train_row_indices_sha256']
+            fingerprints = (transform['dataset_fingerprint'], scales['dataset_fingerprint'],
+                            transform['saved_dataset_fingerprint'], scales['saved_dataset_fingerprint'])
+            if (identity['dataset'] != 'WindFarm' or len(train_rows) != 420 or len(set(train_rows)) != 420
+                    or len(validation_rows) != 90 or len(set(validation_rows)) != 90
+                    or set(train_rows) & set(validation_rows)
+                    or transform['mode'] != 'explicit_saved_transform_exact_full_train_replay'
+                    or scales['mode'] != 'explicit_saved_calibration_exact_train_panel_replay'
+                    or scales['all_other_cache_key_fields_equal'] is not True
+                    or scales['all_nonvolatile_calibration_fields_equal'] is not True
+                    or transform['source_rows'] != len(train_rows) or transform['samples_per_row'] != 8192
+                    or transform['training_rows_sha256'] != train_hash
+                    or calibration['training_rows_sha256'] != train_hash
+                    or calibration['training_fingerprint'] != identity['subset_manifest_sha256']
+                    or not calibration['calibration_row_indices']
+                    or not set(calibration['calibration_row_indices']) <= set(train_rows)
+                    or not identity['normalizer_and_background_source']['normalizer']
+                    or not identity['normalizer_and_background_source']['background_profile']
+                    or not objective['component_scales_mps']
+                    or fingerprints[0] != fingerprints[1] or fingerprints[2] != fingerprints[3]
+                    or not all(digest(value) for value in fingerprints)
+                    or not digest(transform['cache_file_sha256']) or not digest(scales['cache_file_sha256'])):
+                return False
+        old_transform = before['normalizer_and_background_source']['transform_cache_binding']
+        new_transform = after['normalizer_and_background_source']['transform_cache_binding']
+        old_scales = before['objective']['scale_cache_identity']
+        new_scales = after['objective']['scale_cache_identity']
+        if old_transform['dataset_fingerprint'] == new_transform['dataset_fingerprint']:
+            return False
+        old_transform['dataset_fingerprint'] = new_transform['dataset_fingerprint']
+        old_scales['dataset_fingerprint'] = new_scales['dataset_fingerprint']
+        return before == after
+    except (KeyError, TypeError):
+        return False
 
 
 def configure_r16_5_execution(recipe, *, device):
