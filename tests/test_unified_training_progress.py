@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import honf_runtime.unified_training as runtime
 import torch
+from honf_runtime.reproducibility import source_state_snapshot
 from honf_runtime.run_layout import RunLayout
 from honf_runtime.unified_training import (
     EngineConfig,
@@ -152,4 +155,25 @@ def test_progress_is_tty_gated_and_reports_completed_macro_updates(tmp_path, mon
     assert (output / "artifact_layout.json").is_file()
     assert (output / "configs" / "experiment_identity.json").is_file()
     assert (output / "environment" / "software.json").is_file()
-    assert (output / "environment" / "source_state.json").is_file()
+    source_state = json.loads((output / "environment" / "source_state.json").read_text())
+    assert "branch" in source_state
+
+
+def test_source_state_snapshot_preserves_full_branch_name_and_detached_commit(tmp_path):
+    branch = "cosmos2w/branch-recording-test"
+    subprocess.run(["git", "init", "--quiet", "--initial-branch", branch, str(tmp_path)], check=True)
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run(
+        [*git, "-c", "user.name=Source State Test", "-c", "user.email=source-state@example.invalid",
+         "commit", "--quiet", "--allow-empty", "-m", "Create source state test history"],
+        check=True,
+    )
+    attached = source_state_snapshot(tmp_path)
+    assert attached["branch"] == branch
+    commit = attached["commit"]
+    assert commit
+
+    subprocess.run([*git, "checkout", "--quiet", "--detach", commit], check=True)
+    detached = source_state_snapshot(tmp_path)
+    assert detached["commit"] == commit
+    assert detached["branch"] is None

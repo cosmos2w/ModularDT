@@ -55,7 +55,7 @@ def environment_snapshot() -> dict[str, Any]:
 
 
 def source_state_snapshot(project_root: str | Path) -> dict[str, Any]:
-    """Return commit and dirty-state provenance without storing patch contents."""
+    """Return branch, commit and dirty-state provenance without storing patch contents."""
 
     root = Path(project_root).resolve()
 
@@ -75,10 +75,12 @@ def source_state_snapshot(project_root: str | Path) -> dict[str, Any]:
 
     commit = git("rev-parse", "HEAD")
     repository_root = git("rev-parse", "--show-toplevel")
+    head_ref = git("symbolic-ref", "--quiet", "HEAD")
     status = git("status", "--porcelain=v1", "--untracked-files=normal")
     return {
         "git_available": commit is not None,
         "repository_root": repository_root,
+        "branch": head_ref.removeprefix("refs/heads/") if head_ref and head_ref.startswith("refs/heads/") else None,
         "commit": commit,
         "dirty": None if status is None else bool(status),
         "changed_path_count": None if status is None else len(status.splitlines()),

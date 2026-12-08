@@ -26,6 +26,6 @@ The [project README](../../README.md) introduces the six model families, equatio
 | [Thermal finite-response dataset](Thermal_Finite_Response_Dataset.md) | Optional historical edited-scene corpus, source precision, roles and direct reader. |
 | [Physical response evaluation](Case_Response_Evaluation.md) | Fresh design preparation, physical-mask comparisons and resolved response metrics. |
 | [Wind native catalogue cache](Wind_Native_Catalogue_Cache.md) | Geometry/cache identity and native precision. |
-| [Root layout and compatibility](../Root_Layout_and_Compatibility.md) | Promoted paths, installation and old checkpoints. |
+| [Root layout and compatibility](../Root_Layout_and_Compatibility.md) | Source checkout, dated local rounds, Run indexes, storage links and history. |
 
 The [project instructions](../../AGENTS.md) govern local storage and authorized execution. For a new case, use [case integration](../case_plugin.md), the [core contract](../../src/honf_forward_core/README.md), and the [electro-thermal handoff](../../Case_ElectroThermal/docs/COWORKER_HANDOFF.md). M/E identify input roles; case adapters own physical units, normalization, geometry and verification.

@@ -33,9 +33,11 @@ Each child copies the committed parent CSV prefix into independent files, saves 
 | `plots/training/` | Initial/current/final loss-curve PDF masters and small PNG previews | First available history, every 10 epochs, validation, pause and completion |
 | `plots/diagnostics/` | Actually requested physical-field, organization or other diagnostic figures | On demand |
 | `evaluations/` | Detailed checkpoint evaluations and their provenance | Declared milestones/final review, on demand |
-| `environment/` | Code revision, relevant local source changes and software/runtime information | Once, with changes recorded if necessary |
+| `environment/` | Full Git branch name, source commit, relevant local source changes and software/runtime information | Once, with changes recorded if necessary |
 
 Create a category directory when its first artifact is written. Empty pre-created directories are not evidence of a measurement. Matched cross-model comparisons belong to the round's comparison location, rather than an empty `comparisons/` in every run. Keep the root's layout marker and existing operational controls such as `.training.lock`, `CLEAN_STOP_REQUEST.json` and stop acknowledgments where their readers require them. Write outputs into their category directly; do not copy a second tree at finalization.
+
+Use `environment/source_state.json` to index the run's recorded source branch and commit. A detached checkout records the commit and a null branch. Previously saved source records are kept on resume. See [local workspace organization](../Root_Layout_and_Compatibility.md#local-workspace-organization) for branch-aware round names.
 
 Large fixed masks, coordinate arrays, region index ranges, reference fields and sampling tables are scientific inputs. Reference their existing dataset/profile and original IDs. If a new reusable input file is necessary, save one HDF5/NPZ with a declared owner and byte budget, not copies in process status, summaries and checkpoints. Preserve exact values and physical definitions. Do not replace numerical recovery state with hashes, or replace necessary provenance with a short but uninterpretable name.
 

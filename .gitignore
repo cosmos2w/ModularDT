@@ -17,6 +17,7 @@ node_modules/
 
 # Local research archives and machine bindings
 /diagnostics
+/tools/diagnostics
 /Trained_Results
 /UpgradePlan
 /docs/reports
@@ -27,7 +28,7 @@ node_modules/
 **/dataset_locations.local.json
 /Case_*/Dataset/links/*
 !/Case_*/Dataset/links/.gitkeep
-/Case_*/diagnostics/
+/Case_*/diagnostics
 /Case_*/artifacts/*
 !/Case_*/artifacts/README.md
 /Case_WindFarm/Dataset/derived/
