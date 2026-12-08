@@ -10,6 +10,7 @@ import torch
 
 from honf_forward_core.content_hypergraph import ContentHypergraphCoreV2
 from honf_forward_core.models import relation_anchored_config
+from honf_runtime.paths import PROJECT_ROOT
 from honf_runtime.unified_training import OptimizerGroupSpec, SamplingKey, ScheduleSpec
 
 from ..relation_anchored import WindRelationAnchoredAdapter
@@ -24,13 +25,21 @@ from .joint_task import (
 from .unified_task import _fit_train_role_scales, _role_counts_for_query_count
 
 
+def _saved_wind_path(value):
+    """Resolve historical paths anchored at the directory containing HONF_Proj."""
+    path = Path(value).expanduser()
+    if path.parts[:1] == ('HONF_Proj',):
+        return PROJECT_ROOT.joinpath(*path.parts[1:])
+    return path
+
+
 def _load_replayed_full_train_transforms(*, existing_cache, **kwargs):
     """Reuse a moved TRAIN420 cache after replaying every TRAIN fit draw."""
     try:
         return _fit_or_load_formal_transforms(**kwargs)
     except FileNotFoundError:
         pass
-    path = Path(existing_cache).expanduser().resolve(strict=True)
+    path = _saved_wind_path(existing_cache).absolute()
     payload = json.loads(path.read_text(encoding="utf-8"))
     key = payload["cache_key"]
     saved = _read_transform_cache(path, key)
@@ -73,7 +82,7 @@ def _load_panel_verified_role_scales(*, existing_cache, **kwargs):
         return _fit_or_load_role_scales(**kwargs)
     except FileNotFoundError:
         pass
-    path = Path(existing_cache).expanduser().resolve(strict=True)
+    path = _saved_wind_path(existing_cache).absolute()
     payload = json.loads(path.read_text(encoding="utf-8"))
     old_key = payload["cache_key"]
     saved = _read_role_scale_cache(path, old_key)
@@ -374,6 +383,12 @@ def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
                       "thermal_response_rank": 0, "local_hidden_dim": 128, "dropout": 0.0})
     if full:
         old["approved_stop_after"] = 1000
+    # Only the native loader receives resolved locations. Keep the recorded
+    # scientific recipe intact for state restoration and identity comparisons.
+    for key in ("pilot_root", "role_scale_cache_dir", "manifest_path",
+                "normalization_path", "normalization_binding_path"):
+        if key in old:
+            old[key] = str(_saved_wind_path(old[key]))
     existing_cache = value["existing_role_scale_cache"]
     _, provider = _build_wind_content_task(old, "cpu", schema_version=2,
         require_prebuilt_catalogue=True,

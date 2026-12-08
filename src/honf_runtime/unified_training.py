@@ -477,6 +477,14 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
             wind_extension = (recipe.get("dataset") == "wind"
                               and recipe.get("schema") in ("wind_relation_anchored_r15_2_v2", "wind_relation_anchored_v1")
                               and type(before) is int and before >= (1000 if recipe.get("schema") == "wind_relation_anchored_r15_2_v2" else 100))
+            if wind_extension and recipe.get("training_profile") == "field_response":
+                try:
+                    expected_checkpoints = _extend_observation_checkpoints(
+                        old["engine_config"].get("checkpoint_epochs"), before, after)
+                except (TypeError, ValueError):
+                    raise ValueError(message) from None
+            else:
+                expected_checkpoints = list(range(100, after + 1, 100)) if type(after) is int else None
             thermal = recipe.get("thermal_port_response", {})
             thermal_extension = (isinstance(recipe.get("dataset"), dict)
                                  and recipe["dataset"].get("name") == "thermal"
@@ -496,8 +504,9 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
             if (allow_microbatch_change or not (wind_extension or thermal_extension or r16_10_extension)
                     or type(before) is not int or type(after) is not int
                     or before % 100 or after <= before or after % 100
-                    or old["engine_config"].get("checkpoint_epochs") != list(range(100, before + 1, 100))
-                    or new["engine_config"].get("checkpoint_epochs") != list(range(100, after + 1, 100))
+                    or (not (wind_extension and recipe.get("training_profile") == "field_response")
+                        and old["engine_config"].get("checkpoint_epochs") != list(range(100, before + 1, 100)))
+                    or new["engine_config"].get("checkpoint_epochs") != expected_checkpoints
                     or not schedules):
                 raise ValueError(message)
             for group in schedules:

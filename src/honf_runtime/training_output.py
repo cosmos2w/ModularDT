@@ -312,7 +312,7 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
             if receipt_path.is_file():
                 history_branch = json.loads(receipt_path.read_text(encoding="utf-8"))
                 break
-    field_response_branch = bool(history_branch and history_branch.get("kind") == "field_response_child")
+    field_response_branch = bool(history_branch and history_branch.get("kind") in ("field_response_child", "scientific_child"))
     inherited_terms: Mapping[str, Any] | None = None
     history_intervals: list[dict[str, Any]] = []
     if history_branch is not None:

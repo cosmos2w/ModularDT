@@ -35,6 +35,25 @@ def test_extension_is_opt_in_and_keeps_original_schedule_and_identity():
     assert _resume_identity_amendment(new, new, allow_horizon_extension=True) is None
 
 
+def test_wind_field_response_extension_retains_early_milestones_and_constant_schedule():
+    import json
+    from pathlib import Path
+    from tools.relation_anchored_train import engine_for
+    recipe = json.loads((Path(__file__).resolve().parents[1] / 'configs/research/r17_18' /
+        'Receiver_Specific_Message_Reuse_Wind_Train420_R17_18.json').read_text())
+    engine = engine_for(recipe, device='cpu', execution_horizon=3000)
+    assert engine.config.checkpoint_epochs == (10, *range(100, 3001, 100))
+    old, new = identities()
+    for identity in (old, new):
+        identity['recipe'] = recipe
+    old['engine_config'].update(total_epochs=2000, checkpoint_epochs=[10, *range(100, 2001, 100)])
+    new['engine_config'].update(total_epochs=3000, checkpoint_epochs=[10, *range(100, 3001, 100)])
+    assert _resume_identity_amendment(old, new, allow_horizon_extension=True)['optimizer_schedule_unchanged']
+    new['engine_config']['checkpoint_epochs'].remove(10)
+    with pytest.raises(ValueError):
+        _resume_identity_amendment(old, new, allow_horizon_extension=True)
+
+
 @pytest.mark.parametrize("path,value", [
     (("recipe", "seed"), 43),
     (("recipe", "primary_queries"), 4096),

@@ -449,7 +449,8 @@ def engine_for(recipe, *, device, execution_horizon=None):
                 or type(execution_horizon) is not int or execution_horizon <= horizon
                 or (not (native_pair_extension or field_response_extension or local_response_extension or observation_extension) and execution_horizon % 100)):
             raise ValueError("Unsupported explicit same-lineage horizon extension.")
-        if observation_extension or (field_response_extension and horizon == 2000):
+        if (observation_extension or (field_response_extension and horizon == 2000)
+                or (wind_extension and recipe.get("training_profile") == "field_response")):
             checkpoints = _extend_observation_checkpoints(tuple(checkpoints), horizon, execution_horizon)
         else:
             checkpoints = range(100, execution_horizon + 1, 100)
@@ -572,13 +573,19 @@ def main(argv=None):
             completed = int(source_payload["epoch"])
             saved_horizon = source_payload["experiment_identity"]["engine_config"]["total_epochs"]
             allowed_recipe_horizons = ((100, 2000) if recipe.get("training_profile") == "field_response" else (100,))
-            if (training.get("membership") != "full_train600" or training.get("local_horizon") not in allowed_recipe_horizons
-                    or training.get("optimizer_schedule_horizon") != 2000
+            thermal_formal = (isinstance(recipe.get("dataset"), dict)
+                and recipe["dataset"].get("name") == "thermal"
+                and training.get("membership") == "full_train600"
+                and training.get("local_horizon") in allowed_recipe_horizons
+                and training.get("optimizer_schedule_horizon") == 2000)
+            wind_formal = (recipe.get("dataset") == "wind" and recipe.get("training_profile") == "field_response"
+                and recipe.get("protocol") == "full_train1000" and recipe.get("total_epochs") == 2000)
+            if (not (thermal_formal or wind_formal)
                     or type(saved_horizon) is not int or not 100 <= completed <= saved_horizon
                     or not completed < args.stop_after):
                 raise ValueError("Formal extension requires at least a completed formal epoch 100 and a later stop.")
         saved_field_response_child = (recipe.get("training_profile") == "field_response"
-            and ((source_payload.get("branch_parent") or {}).get("kind") == "field_response_child"
+            and ((source_payload.get("branch_parent") or {}).get("kind") in ("field_response_child", "scientific_child")
                  or (isinstance(recipe.get("dataset"), dict) and recipe["dataset"].get("name") == "thermal"
                      and source_payload["experiment_identity"]["engine_config"]["total_epochs"]
                      > recipe.get("training", {}).get("local_horizon", 0))))
