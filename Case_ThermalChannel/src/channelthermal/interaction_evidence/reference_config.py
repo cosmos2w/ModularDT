@@ -9,7 +9,12 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, TypeVar
 
-DEFAULT_DATA_DIR = Path(__file__).resolve().parents[4] / '1_Demo_ChannelThermal' / 'Data_Saved'
+_checkout_root = Path(__file__).resolve().parents[4]
+DEFAULT_DEMO_ROOT = _checkout_root / "1_Demo_ChannelThermal"
+_sibling_demo = _checkout_root.parent / DEFAULT_DEMO_ROOT.name
+if not DEFAULT_DEMO_ROOT.is_dir() and _sibling_demo.is_dir():
+    DEFAULT_DEMO_ROOT = _sibling_demo
+DEFAULT_DATA_DIR = DEFAULT_DEMO_ROOT / "Data_Saved"
 
 
 @dataclass

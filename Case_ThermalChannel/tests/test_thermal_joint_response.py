@@ -171,9 +171,8 @@ def test_reference_schema_known_defaults_and_optional_legacy_parity():
     assert defaults['thermal']['solid_k'] == 1.
     assert defaults['local_module']['n_interface_points'] == 64
     assert defaults['execution'] == {'device': 'cpu', 'gpu_id': 0}
-    root = Path(__file__).resolve().parents[2]
     path = Path(os.environ.get('THERMAL_LEGACY_SCHEMA_PATH',
-                str(root / '1_Demo_ChannelThermal/src/_helpers_forward/channelthermal_common.py')))
+                str(reference_config.DEFAULT_DEMO_ROOT / 'src/_helpers_forward/channelthermal_common.py')))
     if not path.exists():
         return
     name = '_test_legacy_thermal_schema'

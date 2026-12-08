@@ -35,6 +35,7 @@ from channelthermal.interaction_evidence.reference_adapter import (
     AnalyticWakeReferenceAdapter,
     load_stored_reference_case,
 )
+from channelthermal.interaction_evidence.reference_config import DEFAULT_DEMO_ROOT
 from channelthermal.interaction_evidence.response_atlas import load_response_atlas_stencil
 from channelthermal.interaction_evidence.response_dataset import ResponseStencil
 from channelthermal.interaction_evidence.storage import load_solve_record
@@ -430,7 +431,7 @@ def _load_fixed_heat_null_controls(
     if not raw_baseline_config.is_file():
         raise FileNotFoundError(f"Stored raw atlas baseline is missing: {raw_baseline_config}")
     raw_baseline_adapter = AnalyticWakeReferenceAdapter(
-        demo_root=Path(__file__).resolve().parents[5] / "1_Demo_ChannelThermal",
+        demo_root=DEFAULT_DEMO_ROOT,
         output_root=panel_dir,
         case_template=json.loads(raw_baseline_config.read_text(encoding="utf-8")),
     )

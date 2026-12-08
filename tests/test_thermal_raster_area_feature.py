@@ -1,13 +1,13 @@
 """Prescribed raster geometry enters only the opted-in original M records."""
 import copy
 import sys
-from pathlib import Path
 import numpy as np
 import pytest
 import torch
 
 from channelthermal.data.datasets import prescribed_raster_geometry
 from channelthermal.data.collation import ChannelThermalBatchCollator
+from channelthermal.interaction_evidence.reference_config import DEFAULT_DEMO_ROOT
 from channelthermal.member_routing import ThermalDetailAnchoredMemberRoutingAdapter
 from channelthermal.native_observations import prescribed_raster_area_ratio
 from channelthermal.training.unified_task import _structure_only
@@ -18,7 +18,7 @@ from tests.test_r14_runtime_integration import STATS
 def source_raster():
     # The original generator is a local, ignored reference asset. Other feature
     # tests remain runnable in a clean checkout without that asset.
-    source = Path(__file__).resolve().parents[1] / '1_Demo_ChannelThermal/src'
+    source = DEFAULT_DEMO_ROOT / 'src'
     if not (source / '_helpers_forward/channelthermal_common.py').is_file():
         pytest.skip('The original local raster generator is unavailable.')
     sys.path.insert(0, str(source))

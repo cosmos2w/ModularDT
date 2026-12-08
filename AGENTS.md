@@ -19,9 +19,9 @@
 
 # Local archives and README resources
 
-- Use the repository root for editable code and publishable configurations. Use `HONF_Proj/docs/README.md` for local navigation and follow [Project layout and compatibility](docs/Root_Layout_and_Compatibility.md) for round names, storage and historical links.
+- Use the Git checkout root for editable code and publishable configurations. Use its local `docs/README.md` for navigation and follow [Project layout and compatibility](docs/Root_Layout_and_Compatibility.md) for round names, storage and historical links.
 - Keep `docs/reports/` and `UpgradePlan/` entirely local and ignored. Preserve their local contents; do not add them to new commits. Historical Git history remains intact.
-- Give each new round a shared `YYYY-MM-DD_<round>_<descriptive_topic>__<branch_label>` folder name across its local plan, report and DATA2 storage. Index the full Git branch and exact source commit with each round. A repeated round name on another branch gets its own entry. Keep one report entry per branch and round under `HONF_Proj/docs/reports/` (also reachable through `docs/reports/`) and editable plans under `HONF_Proj/UpgradePlan/`. Keep historical file names and compatibility paths.
+- Give each new round a shared `YYYY-MM-DD_<round>_<descriptive_topic>__<branch_label>` folder name across its local plan, report and DATA2 storage. Index the full Git branch and exact source commit with each round. A repeated round name on another branch gets its own entry. Keep one report entry per branch and round under `docs/reports/` and editable plans under `UpgradePlan/`, relative to the Git checkout root. Keep historical file names and compatibility paths.
 - Keep the report directory separate from numerical evidence, training runs, intermediate data, caches and one-time helpers. Retain those payloads under the round's ignored DATA2 diagnostics/output locations and link to them from the report. Curated Markdown figure PNG previews and PDF masters belong with the report; evidence exports and disposable staging do not.
 - Curated figures for the project README live only in `docs/assets/readme/`; use relative links, meaningful alt text, appropriate explicit widths and preserved aspect ratio. Keep the selected PNG previews and PDF masters small. Arrays, checkpoints, one-time scripts and other generated figures stay local.
 
