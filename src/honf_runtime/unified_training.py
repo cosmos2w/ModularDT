@@ -5340,7 +5340,8 @@ class TrainingEngine:
                                      or self.config.write_initial_artifacts))
                     or epoch % self.config.curve_every == 0 or epoch == stop_after or clean_stop_requested)
                 if csv_output:
-                    curve_due = (epoch == 1 or review or clean_stop_requested or epoch == stop_after
+                    first_child_history = ((source_payload or {}).get('branch_parent') or {}).get('child_definitions_begin_epoch')
+                    curve_due = (epoch == 1 or epoch == first_child_history or review or clean_stop_requested or epoch == stop_after
                                  or (self.config.curve_every is not None and epoch % self.config.curve_every == 0))
                 should_save = (review or milestone or (curve_due and not identity_is_moment_hyperedge)
                                or (self.config.latest_every is not None and epoch % self.config.latest_every == 0))
