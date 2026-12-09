@@ -15,6 +15,7 @@ import os
 import runpy
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,7 @@ for directory in ('src', 'tools', 'Case_ThermalChannel/src', 'Case_WindFarm/src'
     sys.path.insert(0, str(PROJECT / directory))
 
 import torch
+import numpy as np
 
 # This applies only to disposable qualification workers. Formal fits continue
 # through the ordinary public launcher with their original backend settings.
@@ -37,6 +39,28 @@ from verify_coupled_native_recovery import _reverse_keys
 from verify_field_response_recovery import (_ATOL, _RTOL, _checkpoint, _compare_floating_state,
     _compare_rows, _compare_selector, _pause_worker, _restore_worker as _thermal_restore_worker, _tensor_summary)
 from verify_native_schedule_recovery import _check_schedule, _read_rows, _run
+
+
+def _assert_exact_observations(left, right):
+    """Compare numeric observations and literal IDs without changing types."""
+    if torch.is_tensor(left):
+        torch.testing.assert_close(left, right, rtol=0, atol=0, equal_nan=True)
+    elif isinstance(left, np.ndarray):
+        if not isinstance(right, np.ndarray) or left.dtype != right.dtype:
+            raise AssertionError('Observation array type or dtype changed.')
+        np.testing.assert_array_equal(left, right)
+    elif isinstance(left, Mapping):
+        if not isinstance(right, Mapping) or left.keys() != right.keys():
+            raise AssertionError('Observation metadata keys changed.')
+        for name in left:
+            _assert_exact_observations(left[name], right[name])
+    elif isinstance(left, (tuple, list)):
+        if type(left) is not type(right) or len(left) != len(right):
+            raise AssertionError('Observation metadata sequence changed.')
+        for first, second in zip(left, right):
+            _assert_exact_observations(first, second)
+    elif type(left) is not type(right) or left != right:
+        raise AssertionError('Observation identity or scalar value changed.')
 
 
 def _fit_worker(run, recipe, stop, device):
@@ -83,7 +107,7 @@ def _first_native_calculation(source_path, run, device, horizon):
             'ordered_native_terms': [(name, float(term.numerator), float(term.denominator), float(term.weight))
                                      for name, term in terms.items()]})
         del model, provider
-    torch.testing.assert_close(results[0]['receivers'], results[1]['receivers'], rtol=0, atol=0, equal_nan=True)
+    _assert_exact_observations(results[0]['receivers'], results[1]['receivers'])
     if results[0]['case'] != results[1]['case']:
         raise AssertionError('The fork changed the first native case.')
     differences = []
