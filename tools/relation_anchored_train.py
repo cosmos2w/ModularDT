@@ -188,6 +188,15 @@ def configure_observation_execution(recipe):
 def build(recipe, *, device, response_scales=None, saved_adapter_state=None, saved_normalization_source=None,
           resume_payload=None):
     """Dispatch supported adapters while preserving their saved recipe schemas."""
+    if recipe.get('supported_response') is not None:
+        from honf_runtime.supported_response_task import attach_supported_response
+
+        native_recipe = copy.deepcopy(recipe)
+        native_recipe.pop('supported_response')
+        model, provider = build(native_recipe, device=device, response_scales=response_scales,
+            saved_adapter_state=saved_adapter_state, saved_normalization_source=saved_normalization_source,
+            resume_payload=resume_payload)
+        return attach_supported_response(model, provider, recipe)
     configure_r16_5_execution(recipe, device=device)
     configure_observation_execution(recipe)
     thermal = isinstance(recipe.get("dataset"), dict) and recipe["dataset"].get("name") == "thermal"
