@@ -57,7 +57,7 @@ def _restore_worker(run, recipe_file, destination, device, checkpoint_path=None)
     records = deck.get('exposure_examples', deck.get('examples', ())) or (
         *deck.get('factual_examples', ()), *deck.get('estimated_examples', ()))
     by_id = {str(row['id']): row for row in records}
-    observations = [provider.supported_response_binding.reference_example(by_id[key], epoch=epoch)
+    observations = [provider.supported_response_binding.reference_snapshot(by_id[key], epoch=epoch)
                     for key in selected]
     draws = torch.load(destination, map_location='cpu', weights_only=False)
     draws['supported_response'] = {

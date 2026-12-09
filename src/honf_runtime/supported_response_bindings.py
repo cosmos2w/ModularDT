@@ -161,6 +161,10 @@ class _SupportedBinding:
                     source_kind=record.get('source_kind', 'observed'),
                     reliability=float(record.get('reliability', 1.)), work_counts=counts)
 
+    def reference_snapshot(self, record, *, epoch):
+        """Expose actual deterministic observation draws without predictions."""
+        return dict(self.reference_example(record, epoch=epoch), fields=copy.deepcopy(self.fields))
+
     def make_virtual_input(self, base, control_source, virtual_id):
         """A binding must explicitly supply a complete legal unsolved input."""
         raise ValueError('This native binding has no qualified missing-input proposal.')
@@ -228,7 +232,14 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
         result['observations'] = observations
         return result
 
-    def _member_observations(self, model, record, *, epoch):
+    def reference_snapshot(self, record, *, epoch):
+        result = super().reference_snapshot(record, epoch=epoch)
+        if record.get('source_kind', 'observed') == 'observed':
+            members, _ = self._member_observations(self.provider.model, record, epoch=epoch, reference_only=True)
+            result['member_observations'] = members
+        return result
+
+    def _member_observations(self, model, record, *, epoch, reference_only=False):
         """Reuse native material/port source arrays and their linear extraction.
 
         Membership is verified before source rows are joined. Assignment
@@ -294,22 +305,32 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
                 pair_measures=pair_mass, extractions=tuple(extractions), correspondence='member_attached',
                 coordinate_transport='identity: same original module centres, radius and local points/angles',
                 member_ids=tuple(block.member_ids[int(index)][1] for index in chosen)))
-        union = union_observation_dependencies(selected_blocks)
-        physical, work = execute_observation_dependencies(ThermalObservationBinding(self.provider, self.provider.recipe),
-                                                          model, pair, union)
+        if not reference_only:
+            union = union_observation_dependencies(selected_blocks)
+            physical, work = execute_observation_dependencies(ThermalObservationBinding(self.provider, self.provider.recipe),
+                                                              model, pair, union)
         observations = []
         for index, block in enumerate(selected_blocks):
-            predicted = torch.stack([extract_observations(block, side, physical, union.mappings[index][side])
-                                     for side in range(2)], dim=1)
+            if not reference_only:
+                predicted = torch.stack([extract_observations(block, side, physical, union.mappings[index][side])
+                                         for side in range(2)], dim=1)
             for column, component in enumerate(block.components):
                 field = next(row for row in self.additional_factual_fields if row['name'] == component.name or
                     (row['name'], component.name) in (('temperature/material', 'material_temperature'),
                         ('temperature/surface', 'surface_temperature'), ('q_proxy', 'normal_flux_proxy')))
-                observations.append(dict(field, predictions=predicted[..., column],
+                observation = dict(field,
                     references=np.asarray(block.references)[..., column],
                     absolute_masks=np.asarray(block.absolute_mask)[..., column],
                     absolute_masses=np.asarray(block.absolute_measures)[..., column],
-                    common_mask=np.asarray(block.pair_mask)[..., column], masses=np.asarray(block.pair_measures)[..., column]))
+                    common_mask=np.asarray(block.pair_mask)[..., column], masses=np.asarray(block.pair_measures)[..., column])
+                if reference_only:
+                    observation.update(coordinates=np.asarray(block.coordinates), member_ids=block.member_ids,
+                                       receiver_ids=block.receiver_ids)
+                else:
+                    observation['predictions'] = predicted[..., column]
+                observations.append(observation)
+        if reference_only:
+            return observations, {}
         counts = dict(scene_preparations=int(work['scene_preparations']), neural_queries=int(work['neural_queries']),
             interpolation_terms=int(union.requested_terms),
             absolute_positions=sum(int(np.asarray(block.absolute_mask).any(-1).sum()) for block in selected_blocks),
