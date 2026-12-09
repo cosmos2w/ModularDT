@@ -27,6 +27,9 @@ def test_faithful_child_preserves_raw_state_history_and_historical_selector(tmp_
         json.loads((run / 'configs/metric_definitions.json').read_text()), indent=2, sort_keys=True) + '\n'
     selected = torch.load(output / 'checkpoints/best_by_field_mse_model.pt', weights_only=False)
     assert selected['epoch'] == 2 and selected['best_field_score'] == .1
+    assert selected['experiment_identity'] == child['experiment_identity']
+    parent_selected = torch.load(run / 'checkpoints/best_by_field_mse_model.pt', weights_only=False)
+    assert parent_selected['experiment_identity'] == source['experiment_identity']
     assert receipt['kind'] == 'scientific_child' and receipt['child_definitions_begin_epoch'] == 4
 
 

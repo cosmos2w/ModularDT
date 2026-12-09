@@ -233,9 +233,12 @@ def initialize_scientific_child(source_path, output, recipe, model, provider, en
                 os.fsync(stream.fileno())
         _atomic_json(output / 'metrics/field_response_branch.json', receipt)
         _atomic_torch_save(layout.write_path('latest_model.pt'), payload)
-        # The historical selector remains usable with its own raw/averaged state
-        # and literal source identity. It is replaced only by a better child epoch.
-        _atomic_torch_save(layout.write_path('best_by_field_mse_model.pt'), selected)
+        # Keep the selected weights, optimizer/average state and score, while
+        # binding this child's inference alias to its saved recipe. The receipt
+        # retains the literal historical checkpoint and original selection age.
+        inherited_selected = copy.deepcopy(selected)
+        inherited_selected.update(experiment_identity=identity, branch_parent=receipt)
+        _atomic_torch_save(layout.write_path('best_by_field_mse_model.pt'), inherited_selected)
         if render_curves:
             _render_loss_curves(read_training_history(layout.read_path('history.csv')),
                 layout.write_path('loss_curves.png').parent, engine.selection.field_metric,
