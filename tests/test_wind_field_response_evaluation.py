@@ -161,3 +161,23 @@ def test_response_only_cli_reports_missing_native_score(tmp_path, monkeypatch, c
         '--output', str(tmp_path / 'response.json'), '--response-only']) == 0
     assert calls[0]['response_only'] is True
     assert '"field_score": null' in capsys.readouterr().out
+
+
+def test_isolated_test_geometry_reuses_full_evaluation_law_without_changing_fit_provider():
+    from tools.wind_field_response_evaluate import bind_test_assessment
+
+    original = np.arange(420, 510)
+    test = np.arange(510, 600)
+    cache = object()
+    provider = SimpleNamespace(train_rows=np.arange(420), validation_rows=original,
+        evaluation_validation_rows=tuple(original), _validation_row_set=set(original), catalogue_cache=object(),
+        manifest={'test_row_indices': test.tolist()},
+        view=SimpleNamespace(metadata={'layout_index': np.arange(600) // 3}))
+    bound, rows = bind_test_assessment(provider, catalogue_cache=cache)
+    assert rows == tuple(test) and bound._validation_row_set == set(test)
+    assert bound.catalogue_cache is cache and provider.catalogue_cache is not cache
+    np.testing.assert_array_equal(original, provider.validation_rows)
+    assert provider._validation_row_set == set(original)
+    provider.manifest['test_row_indices'][0] = int(original[0])
+    with pytest.raises(ValueError, match='disjoint'):
+        bind_test_assessment(provider, catalogue_cache=cache)

@@ -143,7 +143,7 @@ class WindFieldResponseObjective:
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, epoch, *map(int, pair)]))
         return rng.choice(population.size, size=min(self.sample_count, population.size), replace=False)
 
-    def _predict_scene(self, model, row, population, selected, scene_index):
+    def _predict_scene(self, model, row, population, selected, scene_index, *, prepared=None):
         indices = population.indices[scene_index][selected]
         coefficients = population.coefficients[scene_index][selected]
         active = coefficients != 0.
@@ -158,8 +158,9 @@ class WindFieldResponseObjective:
         coordinates = np.stack((run.x_m[ix], run.y_m[iy], run.z_m[iz]), axis=1).astype(np.float64) / diameter
         dependencies = tuple(QueryDependency(str(row), _FRAME, _TIME, int(index), tuple(map(float, xyz)))
                              for index, xyz in zip(unique, coordinates))
-        scene, query, _, _ = self.binding.field_request(model, row, dependencies)
-        organization = model.core.prepare(scene)
+        scene, query, _, _ = self.binding.field_request(
+            model, row, dependencies, scene=prepared.scene if prepared is not None else None)
+        organization = model.core.prepare(scene) if prepared is None else prepared
         output = model.core.decode(organization, query)
         physical, _, _ = model.transforms.physical_velocity(output.joint_fields, query.coordinates)
         # Promote before applying the saved FP64 coefficients; the gradient still
@@ -199,10 +200,14 @@ class WindFieldResponseObjective:
         predictions = [[], []]
         query_count = term_count = 0
         with torch.no_grad():
+            # A frozen native scene is independent of the observation chunk.
+            # Reuse exactly the same preparation for all chunks of this pair.
+            prepared = [model.core.prepare(model.make_scene(self.provider.view.run(int(row)))) for row in pair]
             for start in range(0, population.size, self.sample_count):
                 selected = np.arange(start, min(start + self.sample_count, population.size))
                 for scene in range(2):
-                    extracted, queries, terms = self._predict_scene(model, pair[scene], population, selected, scene)
+                    extracted, queries, terms = self._predict_scene(
+                        model, pair[scene], population, selected, scene, prepared=prepared[scene])
                     predictions[scene].append(extracted.detach().cpu().numpy())
                     query_count += queries
                     term_count += terms
@@ -220,7 +225,7 @@ class WindFieldResponseObjective:
                 'normalized_mass': mass, 'state_rmse_mps': state_rmse,
                 'change_rmse_mps': change_rmse, 'absolute_normalized': float(result['absolute']),
                 'difference_normalized': float(result['difference']), 'positions': population.size,
-                'neural_queries': query_count, 'interpolation_terms': term_count,
+                'neural_queries': query_count, 'interpolation_terms': term_count, 'scene_preparations': len(prepared),
                 'inactive_channels': np.flatnonzero(~mask.any(axis=0)).tolist(),
                 'frame': _FRAME, 'physical_reference': 'saved same-direction Wind velocity fields'}
 

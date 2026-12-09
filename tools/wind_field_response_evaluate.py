@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
@@ -20,7 +21,35 @@ from honf_runtime.unified_training import _atomic_json
 from windfarm.training.field_response import WindFieldResponseObjective
 
 
+def bind_test_assessment(provider, *, catalogue_cache=None):
+    """Use the sealed source TEST membership with the native evaluation stream.
+
+    A shallow inference-only copy leaves the fit provider's partitions and its
+    prebuilt TRAIN/VALID geometry policy intact. Callers evaluating several
+    frozen checkpoints can pass the same bounded in-memory TEST geometry cache.
+    """
+    from windfarm.workflows.joint_forward import NativeRoleCatalogueCache
+
+    rows = tuple(map(int, provider.manifest['test_row_indices']))
+    layouts = provider.view.metadata['layout_index']
+    train_valid = set(map(int, provider.train_rows)) | set(map(int, provider.validation_rows))
+    test_layouts = {int(layouts[i]) for i in rows}
+    if (len(rows) != 90 or len(set(rows)) != len(rows) or len(test_layouts) != 30
+            or any(sum(layouts[i] == layout for i in rows) != 3 for layout in test_layouts)
+            or set(rows) & train_valid or test_layouts & {int(layouts[i]) for i in train_valid}):
+        raise ValueError('TEST requires the original 90 distinct rows in 30 disjoint layout groups.')
+    bound = copy.copy(provider)
+    bound.validation_rows = np.asarray(rows, dtype=np.int64)
+    bound.evaluation_validation_rows = rows
+    bound._validation_row_set = frozenset(rows)
+    bound.catalogue_cache = (catalogue_cache if catalogue_cache is not None else
+                             NativeRoleCatalogueCache(max_cached_bytes=24 * 1024**3))
+    return bound, rows
+
+
 def admitted_rows(provider, recipe, split, requested=None, *, all_validation=False):
+    if split not in ('train', 'validation'):
+        raise ValueError('TRAIN/VALID row selection requires a declared native split.')
     available = tuple(map(int, provider.train_rows if split == 'train' else provider.validation_rows))
     configured = recipe.get('evaluation_train_rows' if split == 'train' else 'evaluation_validation_rows')
     if all_validation and (split != 'validation' or requested is not None):
@@ -62,12 +91,19 @@ def pair_summary(evidence):
 
 
 def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pairs=(), output,
-             export_row=None, export_pair=None, response_only=False, all_validation=False):
+             export_row=None, export_pair=None, response_only=False, all_validation=False, test_cache=None):
     started = time.perf_counter()
     model, provider, saved, path = restore_model(recipe, run, checkpoint, device, weights=weights)
     if recipe.get('dataset') != 'wind':
         raise ValueError('This evaluator requires a Wind profile.')
-    selected = admitted_rows(provider, recipe, split, rows, all_validation=all_validation)
+    native_split = split
+    if split == 'test':
+        if recipe.get('protocol') != 'full_train1000' or rows is not None or all_validation:
+            raise ValueError('Source TEST assessment uses the entire original full-protocol split.')
+        provider, selected = bind_test_assessment(provider, catalogue_cache=test_cache)
+        native_split = 'validation'  # same Q4096 role law and case-keyed observation stream
+    else:
+        selected = admitted_rows(provider, recipe, split, rows, all_validation=all_validation)
     if all_validation and hasattr(provider, 'evaluation_validation_rows'):
         # This is an inference-only provider. Keep the saved recipe and its
         # historical training/selector records untouched.
@@ -109,7 +145,7 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
     native = None
     if not response_only:
         with torch.no_grad():
-            for batch in provider.native_evaluation_batches(split, selected, microbatch_size=4):
+            for batch in provider.native_evaluation_batches(native_split, selected, microbatch_size=4):
                 scene = provider.make_scene(batch.scene_inputs)
                 predictions, auxiliary = provider.predict_native(model, scene, batch.receivers,
                     model.architecture, 'joint', epoch=saved['epoch'])
@@ -132,7 +168,9 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
         for role, metrics in native['roles'].items():
             values = np.asarray([row['roles'][role]['vector_rmse_mps'] for row in native['rows']])
             metrics['vector_rmse_mps_p90'] = float(np.quantile(values, .9))
-    objective = getattr(provider, 'wind_field_response_objective', None) or WindFieldResponseObjective(provider)
+    objective = None if split == 'test' else getattr(provider, 'wind_field_response_objective', None)
+    if pairs and objective is None:
+        objective = WindFieldResponseObjective(provider)
     natural = []
     for pair in pairs:
         evidence = objective.evaluate_pair(model, pair)
@@ -170,6 +208,10 @@ def evaluate(recipe, run, checkpoint, *, device, weights, split, rows=None, pair
                             and split == 'validation' else 'Input-selected evaluation rows; ')
                            + 'native five-role weighted draws with replacement'),
               'design': 'No Wind design-success claim or new design search'}
+    if split == 'test':
+        result.update(test_geometry_cache=provider.catalogue_cache.summary(),
+                      sampling='Complete disjoint source TEST90, original coordinates, native Q4096 five-role validation draws.',
+                      inference_partition='test')
     if export_row is not None:
         result['native_row_export_validity'] = {
             'array': 'finite_reference_mask',
@@ -190,7 +232,8 @@ def main(argv=None):
     parser.add_argument('--checkpoint', default='latest')
     parser.add_argument('--weights', choices=('raw', 'averaged'), default='raw')
     parser.add_argument('--device', default='cpu')
-    parser.add_argument('--split', choices=('train', 'validation'), default='validation')
+    parser.add_argument('--split', choices=('train', 'validation', 'test'), default='validation',
+                        help='Use test only after TRAIN/VALID nominations and assessment prescriptions are fixed.')
     parser.add_argument('--rows', type=int, nargs='+')
     parser.add_argument('--all-validation', action='store_true',
                         help='Evaluate the complete declared validation membership, including for historical narrow-panel runs.')

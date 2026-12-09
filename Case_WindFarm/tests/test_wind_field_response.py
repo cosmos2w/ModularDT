@@ -87,6 +87,15 @@ def test_real_wind_population_extraction_full_reader_and_gradient():
         assert response[0]['field_response/difference'].weight > 0
         model.eval()
         result = objective.evaluate_pair(model, pair)
+        assert result['scene_preparations'] == 2
+        with torch.no_grad():
+            for side, row in enumerate(pair):
+                original = []
+                for start in range(0, population.size, objective.sample_count):
+                    selected = np.arange(start, min(start + objective.sample_count, population.size))
+                    extracted, _, _ = objective._predict_scene(model, row, population, selected, side)
+                    original.append(extracted.cpu().numpy())
+                np.testing.assert_array_equal(result['predictions_mps'][side], np.concatenate(original))
     finally:
         torch.set_num_threads(previous_threads)
     assert result['predictions_mps'].shape == (2, 12, 3)

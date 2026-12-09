@@ -182,13 +182,13 @@ class WindObservationBinding:
             extractions=tuple(maps), neighbor_groups=('common_volume',) * n,
             source_times=tuple(run.source_time for run in runs)),)
 
-    def field_request(self, model, case_id, dependencies):
+    def field_request(self, model, case_id, dependencies, *, scene=None):
         """Build one native scene/query and its existing physical field transform."""
         parameter = next(model.parameters())
         if not dependencies or any(str(dependency.scene_id) != str(case_id) for dependency in dependencies):
             raise ValueError('Wind field requests must contain dependencies from the declared scene.')
-        case = self.provider.view.run(int(case_id))
-        scene = model.make_scene(case)
+        if scene is None:
+            scene = model.make_scene(self.provider.view.run(int(case_id)))
         coordinates = torch.as_tensor([dependency.coordinates for dependency in dependencies],
                                       dtype=parameter.dtype, device=parameter.device)
         query_ids = torch.as_tensor([dependency.native_id for dependency in dependencies],
