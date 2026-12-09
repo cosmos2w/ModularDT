@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -54,12 +55,16 @@ def select_evaluation_ids(available, *, requested=None, all_ids=False, presample
     return available[:max(1, int(len(available) * .1 + .5))]
 
 
-def restore_model(recipe, run, checkpoint, device, *, weights='raw'):
+def restore_model(recipe, run, checkpoint, device, *, weights='raw', prediction_only=False):
     path = resolve_checkpoint(run, checkpoint)
     saved = load_trusted_checkpoint(path, map_location='cpu')
     identity = saved['experiment_identity']
     if identity['recipe'] != recipe:
         raise ValueError('The recipe differs from the saved run.')
+    if prediction_only:
+        from honf_runtime.relation_anchored_inference import restore_relation_anchored_predictor
+        model = restore_relation_anchored_predictor(saved, device=device, weights=weights)
+        return model, None, saved, path
     native_identity = identity['provider_identity']
     options = {'resume_payload': saved}
     if 'response_scales' in native_identity:
@@ -67,15 +72,22 @@ def restore_model(recipe, run, checkpoint, device, *, weights='raw'):
     if recipe.get('r16_4_warm_fork') is None and 'adapter_state' in native_identity:
         options['saved_adapter_state'] = native_identity['adapter_state']
         options['saved_normalization_source'] = native_identity.get('source_binding', {}).get('normalization_source')
-    model, provider = build(recipe, device=device, **options)
-    if not provider_identity_matches_for_inference(recipe, identity['provider_identity'], dict(provider.identity_payload())):
+    native_recipe = copy.deepcopy(recipe)
+    native_recipe.pop('supported_response', None)
+    expected_native_identity = copy.deepcopy(native_identity)
+    expected_native_identity.pop('supported_response', None)
+    if isinstance(expected_native_identity.get('recipe'), dict):
+        expected_native_identity['recipe'].pop('supported_response', None)
+    model, provider = build(native_recipe, device=device, **options)
+    if not provider_identity_matches_for_inference(native_recipe, expected_native_identity, dict(provider.identity_payload())):
         raise ValueError('The recipe or native provider differs from the saved run.')
     from honf_runtime.parameter_averaging import load_inference_weights
     load_inference_weights(model, saved, weights=weights)
     model.to(device)
     restore = getattr(provider, 'load_training_state_dict', None)
     if callable(restore):
-        restore(saved.get('provider_training_state', {}))
+        state = saved.get('provider_training_state', {})
+        restore(state['native'] if 'supported_response' in recipe else state)
     model.eval()
     return model, provider, saved, path
 

@@ -21,15 +21,21 @@ CALIBRATION_SCHEMA = 'supported_response_calibration_v1'
 PREFIX = 'supported_response/'
 
 
+def semantic_json_digest(value):
+    """Hash scientific JSON content, retaining all explicitly ordered lists."""
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
 def _json_record(path, expected_hash=None):
     path = Path(path).expanduser().resolve(strict=True)
     raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    if expected_hash is not None and expected_hash != digest:
-        raise ValueError(f'Supported-response artifact hash differs: {path}')
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError('A supported-response artifact must contain a JSON object.')
+    digest = semantic_json_digest(value)
+    if expected_hash is not None and expected_hash != digest:
+        raise ValueError(f'Supported-response scientific content digest differs: {path}')
     return value, digest
 
 
@@ -47,9 +53,11 @@ class SupportedResponseSampler:
         if not self.groups or any(len(values) != len(set(values)) for values in self.groups.values()):
             raise ValueError('The exposure deck requires unique examples and independent source groups.')
         self.rng = np.random.default_rng(seed)
+        self.groups_digest = semantic_json_digest(self.groups)
         self.order, self.cursor, self.draws = [], 0, 0
         if state is not None:
-            if state.get('groups') != {key: list(values) for key, values in self.groups.items()}:
+            if (state.get('schema') != 'supported_response_group_sampler_v2'
+                    or state.get('groups_digest') != self.groups_digest):
                 raise ValueError('The saved auxiliary source groups differ from the exposure deck.')
             self.rng.bit_generator.state = copy.deepcopy(state['rng'])
             self.order, self.cursor, self.draws = list(state['order']), int(state['cursor']), int(state['draws'])
@@ -71,7 +79,7 @@ class SupportedResponseSampler:
         return tuple(result)
 
     def state_dict(self):
-        return {'groups': {key: list(values) for key, values in self.groups.items()},
+        return {'schema': 'supported_response_group_sampler_v2', 'groups_digest': self.groups_digest,
                 'rng': copy.deepcopy(self.rng.bit_generator.state), 'order': list(self.order),
                 'cursor': self.cursor, 'draws': self.draws}
 
@@ -103,7 +111,7 @@ def attach_supported_response(model, provider, recipe, *, binding=None):
     method = spec['method']
     if 'deck' in spec:
         deck = copy.deepcopy(spec['deck'])
-        digest = hashlib.sha256(json.dumps(deck, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = semantic_json_digest(deck)
         if spec.get('deck_sha256', digest) != digest:
             raise ValueError('Inline supported-response deck hash differs.')
     else:
@@ -149,8 +157,11 @@ def attach_supported_response(model, provider, recipe, *, binding=None):
     old_metadata = provider.loss_metadata
     initial_sampler = SupportedResponseSampler(examples, seed=seed).state_dict()
     calibration = copy.deepcopy(spec.get('calibration'))
+    calibration_digest = None if calibration is None else semantic_json_digest(calibration)
     if spec.get('calibration_path'):
-        calibration, _ = _json_record(spec['calibration_path'], spec.get('calibration_sha256'))
+        calibration, calibration_digest = _json_record(spec['calibration_path'], spec.get('calibration_sha256'))
+    elif calibration is not None and spec.get('calibration_sha256', calibration_digest) != calibration_digest:
+        raise ValueError('Inline supported-response calibration scientific content digest differs.')
     if calibration is not None:
         calibration = _validate_calibration(calibration, digest=digest, epoch=calibration_epoch)
     initial = {'schema': SCHEMA, 'deck_sha256': digest, 'calibration': calibration,
@@ -177,6 +188,10 @@ def attach_supported_response(model, provider, recipe, *, binding=None):
             'schema': SCHEMA, 'method': method, 'deck_sha256': digest,
             'auxiliary_seed': seed, 'draws_per_epoch': count, 'warm_start_epoch': start,
             'calibration_epoch': calibration_epoch, 'ramp_epochs': ramp_epochs,
+            'calibration_sha256': calibration_digest,
+            'absolute_gradient_ratio': float(spec.get('absolute_gradient_ratio', .25)),
+            'response_gradient_ratio': float(spec.get('response_gradient_ratio', .10)),
+            'recalibrate_inherited_at_prefix': bool(spec.get('recalibrate_inherited_at_prefix', False)),
             'binding': binding_identity, 'loss_order': list(new_names),
             'group_reduction': 'private shuffled independent groups, uniform alternative within each group',
             'native_draws': 'unchanged; auxiliary generator is separate'}}
@@ -338,18 +353,22 @@ def attach_supported_response(model, provider, recipe, *, binding=None):
                     quota = response_ratio / len(active)
                     for name in active:
                         coefficients[name] = quota * norms['native'] / norms[name]
-                    if 'estimated_difference' in active and weighted_estimated_norm:
+                    if 'estimated_difference' in active:
                         # Reliability attenuates its allocation; it must never
                         # be canceled by division by a reliability-shrunken norm.
-                        maximum = quota * norms['native'] * mean_reliability
-                        actual = coefficients['estimated_difference'] * weighted_estimated_norm
-                        if actual > maximum:
-                            coefficients['estimated_difference'] *= maximum / actual
+                        if weighted_estimated_norm <= gradient_floor or mean_reliability <= 0:
+                            coefficients['estimated_difference'] = 0.
+                        else:
+                            maximum = quota * norms['native'] * mean_reliability
+                            actual = coefficients['estimated_difference'] * weighted_estimated_norm
+                            if actual > maximum:
+                                coefficients['estimated_difference'] *= maximum / actual
                     response_coefficients = {name: coefficients[name] for name in active}
                     composite = gradient_diagnostics(current_model, {'response': auxiliary(response_coefficients)},
                                                      rng_device=self.device)
                     combined_norm = composite['groups']['global']['norms']['response']
-                    allocated = quota * sum(mean_reliability if name == 'estimated_difference' else 1. for name in active)
+                    allocated = quota * sum(mean_reliability if name == 'estimated_difference' else 1.
+                                            for name in active if coefficients[name] > 0)
                     composites[candidate] = {**composite, 'component_gradient_quota': quota,
                         'allocated_response_gradient_ratio': allocated,
                         'unused_response_gradient_ratio': response_ratio - allocated,

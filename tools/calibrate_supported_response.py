@@ -14,6 +14,7 @@ except ImportError:
     from relation_anchored_train import build
 from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.coupled_initialization import _same
+from honf_runtime.supported_response_task import semantic_json_digest
 from honf_runtime.unified_training import _atomic_json, restore_rng_state
 
 
@@ -66,6 +67,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     record = calibrate(json.loads(args.recipe.read_text()), args.source, args.output, device=args.device)
     print(json.dumps({'output': str(args.output), 'source_epoch': record['epoch'],
+        'semantic_content_sha256': semantic_json_digest(record),
         'example_ids': record['example_ids'], 'elapsed_seconds': record['elapsed_seconds'],
         'coefficients_by_method': record['coefficients_by_method']}, indent=2))
     return 0

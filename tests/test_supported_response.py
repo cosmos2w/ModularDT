@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from honf_runtime.supported_response_objective import supported_response_losses
-from honf_runtime.supported_response_task import SupportedResponseSampler, attach_supported_response
+from honf_runtime.supported_response_task import (SupportedResponseSampler, attach_supported_response,
+                                                _json_record, semantic_json_digest)
 from honf_runtime.unified_training import LossTerm
 
 
@@ -110,6 +111,8 @@ def test_private_group_sampler_restores_next_draws_without_consuming_global_rng(
     sampler = SupportedResponseSampler(examples, seed=91)
     sampler.draw(5)
     saved = json.loads(json.dumps(sampler.state_dict()))
+    assert 'groups' not in saved and 'groups_digest' in saved
+    assert all(example['id'] not in json.dumps(saved) for example in examples)
     restored = SupportedResponseSampler(list(reversed(examples)), seed=91, state=saved)
     assert sampler.draw(17) == restored.draw(17)
     np.testing.assert_array_equal(np.random.random(4), expected_global)
@@ -227,6 +230,9 @@ def test_homogeneous_reliability_attenuates_instead_of_recalibrating_away():
     assert allocation['allocated_response_gradient_ratio'] == pytest.approx(.02)
     assert allocation['unused_response_gradient_ratio'] == pytest.approx(.08)
     assert allocation['realized_response_to_native_gradient_ratio'] == pytest.approx(.02)
+    absent = calibration(0.)
+    assert coefficient(absent) == 0.
+    assert absent['composite_diagnostics'][method]['unused_response_gradient_ratio'] == .1
 
 
 def test_public_builder_attaches_after_unchanged_native_dispatch(monkeypatch):
@@ -279,3 +285,41 @@ def test_fresh_prefix_calibration_and_ramp_are_applied_once_across_resume():
     restored.begin_training_epoch(other, 13)
     terms, work = list(restored.auxiliary_update_terms(other, epoch=13, update_index=0, update_count=1))[-1]
     assert work['supported_response_ramp_sum'] == pytest.approx(3 / 40)
+
+
+def test_semantic_json_digests_ignore_format_and_key_order_but_preserve_lists(tmp_path):
+    from verify_coupled_native_recovery import _reverse_keys
+    value = {'units': 'physical units', 'columns': [{'name': 'first', 'dtype': 'float'}, {'name': 'second'}]}
+    path = tmp_path / 'scientific_deck.json'
+    path.write_text(json.dumps(value))
+    _, digest = _json_record(path)
+    path.write_text(json.dumps(_reverse_keys(value), indent=4) + '\n')
+    loaded, actual = _json_record(path, digest)
+    assert digest == actual == semantic_json_digest(loaded)
+    changed = copy.deepcopy(value)
+    changed['columns'].reverse()
+    assert semantic_json_digest(changed) != digest
+
+
+def test_file_inline_and_reformatted_deck_and_calibration_restore_same_content(tmp_path):
+    from verify_coupled_native_recovery import _reverse_keys
+    rows = [{'id': 'observed_one', 'left': 0, 'right': 1, 'group_id': 'physical_group'}]
+    deck = {'factual_examples': rows}
+    spec = {'method': 'Observed_Action_Differences', 'deck': deck, 'warm_start_epoch': 2000, 'draws_per_epoch': 1}
+    model, provider = fixture_provider()
+    _, provider = attach_supported_response(model, provider, {'supported_response': spec}, binding=FixtureBinding())
+    master = provider.calibrate_supported_response(model)
+    provider.begin_training_epoch(model, 2001)
+    list(provider.auxiliary_update_terms(model, epoch=2001, update_index=0, update_count=1))
+    saved = provider.training_state_dict()
+    deck_path, calibration_path = tmp_path / 'deck.json', tmp_path / 'calibration.json'
+    deck_path.write_text(json.dumps(_reverse_keys(deck), indent=3))
+    calibration_path.write_text(json.dumps(_reverse_keys(master), indent=3))
+    file_spec = {key: value for key, value in spec.items() if key != 'deck'}
+    file_spec.update(deck_path=str(deck_path), deck_sha256=semantic_json_digest(deck),
+                     calibration_path=str(calibration_path), calibration_sha256=semantic_json_digest(master))
+    other, restored = fixture_provider()
+    _, restored = attach_supported_response(other, restored, {'supported_response': file_spec}, binding=FixtureBinding())
+    restored.load_training_state_dict(saved)
+    assert restored.training_state_dict() == saved
+    assert restored.supported_response_draws(2002) == provider.supported_response_draws(2002)
