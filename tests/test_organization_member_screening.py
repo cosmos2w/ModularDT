@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
-from honf_forward_core.interaction_reused_member_routing.organization_screening import member_mass, shortlist
+from honf_forward_core.interaction_reused_member_routing.organization_screening import (
+    member_mass, rank_signed_probe_values, select_member_probes, shortlist,
+)
 
 
 def stage(name, ids, receivers, coefficients):
@@ -36,3 +38,29 @@ def test_zero_support_falls_back_and_missing_identifiers_fail():
     np.testing.assert_allclose(member_mass([], [24,7])[0],[.5,.5])
     with pytest.raises(ValueError,match='map uniquely'):
         member_mass([stage('bad',[4],[2],[[[1]]])],[5,6])
+
+
+def test_member_selection_probes_both_signs_and_maps_original_ids():
+    centers = [[0., 0.], [1., 0.], [4., 0.]]
+    right = np.array([[0., 0.], [0., 0.], [1., 0.]])
+    middle = np.array([[0., 0.], [1., 0.], [0., 0.]])
+    edits = {'right_plus': right, 'right_minus': -right, 'mid_plus': middle, 'mid_minus': -middle}
+    graph = select_member_probes([12, 3, 8], centers, edits, learned_mass=[.05, .05, .9])
+    geometric = select_member_probes([12, 3, 8], centers, edits)
+    assert graph['priority_member_id'] == 8 and graph['pair_kind'] == 'isolated_member'
+    assert set(graph['probe_ids']) == {'right_plus', 'right_minus'}
+    assert geometric['priority_member_id'] == 3 and set(geometric['probe_ids']) == {'mid_plus', 'mid_minus'}
+    joint = select_member_probes([12, 3, 8], centers, {'plus': right + middle, 'minus': -right - middle})
+    assert joint['signed_pair'] and joint['pair_kind'] == 'joint_displacement'
+
+
+def test_signed_finite_changes_rank_feasibility_before_gain():
+    base = {'objective': 10., 'constraint': 2.}
+    options = {'near': {'objective': 8., 'constraint': 1.9}, 'far': {'objective': 1., 'constraint': 2.5}}
+    params = dict(objective='objective', guard='constraint', maximize=False, lower_bound=False, threshold=0.)
+    rank = rank_signed_probe_values(base, options, **params)
+    assert rank['finalist_id'] == 'near' and rank['details']['far']['predicted_gain'] == 9.
+    options['near']['constraint'] = 2.25
+    assert rank_signed_probe_values(base, options, **params)['finalist_id'] == 'near'
+    params.update(maximize=True, lower_bound=True)
+    assert rank_signed_probe_values(base, options, **params)['details']['far']['objective_delta'] == -9.

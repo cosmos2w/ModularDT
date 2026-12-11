@@ -117,3 +117,85 @@ def shortlist(active_ids, mass, displacements):
         'retained_mass': float(weights[retained].sum()),
         'scores': scores,
     }
+
+
+def select_member_probes(active_ids, centers, edit_vectors, *, learned_mass=None, count=2):
+    """Choose probeable original members and edits without a model output for an edit."""
+    ids = [int(member) for member in active_ids]
+    xy = np.asarray(centers, dtype=float)
+    if not ids or len(set(ids)) != len(ids) or xy.shape != (len(ids), 2) or not np.isfinite(xy).all():
+        raise ValueError('Expected distinct original IDs with finite baseline XY coordinates.')
+    vectors = {str(key): np.asarray(value, dtype=float) for key, value in edit_vectors.items()}
+    if count != 2 or len(vectors) < count:
+        raise ValueError('A two-probe comparison needs at least two distinct legal edits.')
+    if any(v.shape != xy.shape or not np.isfinite(v).all() for v in vectors.values()):
+        raise ValueError('Each edit needs aligned physical XY displacements for every original member.')
+    lengths = {key: np.linalg.norm(v, axis=1) for key, v in vectors.items()}
+    touched = {key: np.flatnonzero(d > 1e-10).tolist() for key, d in lengths.items()}
+    if any(not members for members in touched.values()):
+        raise ValueError('A declared nonbaseline edit has no physical displacement.')
+    eligible = sorted(set().union(*touched.values()))
+    distance = np.linalg.norm(xy[:, None] - xy[None, :], axis=2)
+    np.fill_diagonal(distance, np.inf)
+    nearest = distance.min(axis=1) if len(ids) > 1 else np.zeros(1)
+    central = np.linalg.norm(xy - xy.mean(axis=0), axis=1)
+    mass = np.zeros(len(ids)) if learned_mass is None else np.asarray(learned_mass, dtype=float)
+    if mass.shape != (len(ids),) or not np.isfinite(mass).all() or np.any(mass < 0):
+        raise ValueError('Invalid original-member donor masses.')
+    order = sorted(eligible, key=lambda i: (-round(float(mass[i]), 12), round(float(nearest[i]), 12),
+                                             round(float(central[i]), 12), ids[i]))
+    def literal(key):
+        return (0, int(key)) if key.isdecimal() else (1, key)
+
+    selected = []
+    members = []
+    pair = False
+    pair_kind = None
+    for i in order:
+        edits = sorted((k for k in vectors if i in touched[k] and k not in selected),
+                       key=lambda k: (len(touched[k]), -round(float(lengths[k][i]), 12), literal(k)))
+        if not selected:
+            paired = [(a, b) for j, a in enumerate(edits) for b in edits[j+1:]
+                      if touched[a] == touched[b] and np.allclose(vectors[a], -vectors[b], rtol=0, atol=1e-10)]
+            if paired:
+                selected = list(paired[0])
+                members.append(ids[i])
+                pair = True
+                pair_kind = 'isolated_member' if touched[selected[0]] == [i] else 'joint_displacement'
+                break
+        if edits:
+            members.append(ids[i])
+            selected.extend(edits[:count - len(selected)])
+        if len(selected) == count:
+            break
+    if len(selected) != count:
+        raise ValueError('Insufficient eligible edited scenes.')
+    return dict(priority_member_id=ids[order[0]], priority_member_ids=members,
+                member_order=[ids[i] for i in order], probe_ids=selected, signed_pair=pair, pair_kind=pair_kind,
+                moved_members={k: [ids[i] for i in touched[k]] for k in vectors},
+                nearest_neighbor_distance=dict(zip(map(str, ids), nearest.tolist())),
+                centroid_distance=dict(zip(map(str, ids), central.tolist())),
+                learned_mass=None if learned_mass is None else dict(zip(map(str, ids), mass.tolist())))
+
+
+def rank_signed_probe_values(baseline, candidates, *, objective, guard, maximize, lower_bound, threshold):
+    """Rank actual finite changes, preserving the strict original physical guard."""
+    if not candidates:
+        raise ValueError('At least one actual edited-scene probe is required.')
+    rows = {}
+    for candidate, values in candidates.items():
+        objective_change = float(values[objective]) - float(baseline[objective])
+        constraint_change = float(values[guard]) - float(baseline[guard])
+        gain = objective_change if maximize else -objective_change
+        excess = threshold - constraint_change if lower_bound else constraint_change - threshold
+        if not np.isfinite([gain, excess]).all():
+            raise ValueError('Nonfinite probed objective or constraint.')
+        rows[str(candidate)] = dict(objective_delta=objective_change, constraint_delta=constraint_change,
+                                    predicted_gain=gain, signed_guard_excess=excess, feasible=excess <= 0)
+    def rank(key):
+        row = rows[key]
+        ident = (0, int(key)) if key.isdecimal() else (1, key)
+        return (not row['feasible'], max(0., row['signed_guard_excess']), -row['predicted_gain'],
+                row['signed_guard_excess'], ident)
+    ranked = sorted(rows, key=rank)
+    return dict(finalist_id=ranked[0], ranked_ids=ranked, details=rows)
