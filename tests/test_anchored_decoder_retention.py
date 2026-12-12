@@ -56,6 +56,53 @@ def test_execution_scope_restores_default_on_exception():
     assert anchored._decoder_execution.get() == 'checkpoint'
 
 
+def test_live_allocation_cutoff_is_scoped_to_the_tile_device(monkeypatch):
+    device = torch.device('cuda')
+    samples = iter((7, 8))
+
+    def allocated(observed):
+        assert observed == device
+        return next(samples)
+
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', allocated)
+    with anchored.anchored_decoder_execution(.5, checkpoint_above_bytes=8):
+        assert anchored._below_retention_cutoff(torch.device('cpu'))
+        assert anchored._below_retention_cutoff(device)
+        with anchored.anchored_decoder_execution('retain'):
+            assert anchored._below_retention_cutoff(device)
+        assert not anchored._below_retention_cutoff(device)
+    assert anchored._below_retention_cutoff(device)
+    for cutoff in (-1, 0, 0.5, True):
+        with pytest.raises(ValueError):
+            with anchored.anchored_decoder_execution('retain', checkpoint_above_bytes=cutoff):
+                pass
+
+
+def test_cutoff_recomputes_only_remaining_tiles_with_equal_gradients(monkeypatch):
+    model, scene, query = fixture('local_e_cover')
+    model.query_tile_size = 3
+    checkpoint = anchored.checkpoint
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(anchored, 'checkpoint', counted)
+    choice = iter((True, False))
+    monkeypatch.setattr(anchored, '_below_retention_cutoff', lambda device: next(choice))
+    gradients = []
+    for mode, expected in [('checkpoint', 2), ('retain', 1)]:
+        calls.clear()
+        with anchored.anchored_decoder_execution(mode):
+            result = model.decode(model.prepare(scene), query)
+        assert len(calls) == expected
+        gradients.append(torch.autograd.grad(result.joint_fields.square().sum(), tuple(model.parameters()),
+                                             allow_unused=True))
+    for left, right in zip(*gradients, strict=True):
+        torch.testing.assert_close(left, right, rtol=1e-9, atol=1e-10)
+
+
 def test_provider_scope_does_not_retain_separate_auxiliary_decode():
     from tools.relation_anchored_train import configure_native_retention
 

@@ -24,6 +24,7 @@ from .primitives import build_joint_member_measure, prior_weighted_scores, read_
 
 
 _decoder_execution = ContextVar("anchored_decoder_execution", default="checkpoint")
+_retention_cutoff = ContextVar("anchored_retention_cutoff", default=None)
 _checkpoint_integer_plans = ContextVar("anchored_checkpoint_integer_plans", default=False)
 _MESSAGE_REUSE_MODES = ("coefficient_only", "receiver_specific")
 _MESSAGE_CONTRAST_MODES = ("native", "off", "head_mean", "head_mean_norm_matched")
@@ -47,8 +48,12 @@ def anchored_checkpoint_integer_plans(enabled: bool):
 
 
 @contextmanager
-def anchored_decoder_execution(mode: str | float):
-    """Scope tile activation handling to predictions in this runtime context."""
+def anchored_decoder_execution(mode: str | float, *, checkpoint_above_bytes: int | None = None):
+    """Optionally recompute selected tiles once live CUDA allocations reach a threshold.
+
+    This is checked before each tile. Leave room for the next tile and backward
+    workspace when choosing the threshold. It is not a hard allocator limit.
+    """
     if isinstance(mode, str):
         if mode not in ("checkpoint", "retain"):
             raise ValueError("Anchored decoder execution must be 'checkpoint' or 'retain'.")
@@ -56,11 +61,20 @@ def anchored_decoder_execution(mode: str | float):
     if (isinstance(mode, bool) or not isinstance(mode, (float, int))
             or not math.isfinite(float(mode)) or not 0 <= mode <= 1):
         raise ValueError("Anchored decoder retained fraction must be finite and in [0, 1].")
+    if checkpoint_above_bytes is not None and (type(checkpoint_above_bytes) is not int or checkpoint_above_bytes < 1):
+        raise ValueError("The activation retention cutoff must be a positive byte count.")
     token = _decoder_execution.set(mode)
+    cutoff_token = _retention_cutoff.set(checkpoint_above_bytes)
     try:
         yield
     finally:
+        _retention_cutoff.reset(cutoff_token)
         _decoder_execution.reset(token)
+
+
+def _below_retention_cutoff(device: torch.device) -> bool:
+    cutoff = _retention_cutoff.get()
+    return cutoff is None or device.type != "cuda" or torch.cuda.memory_allocated(device) < cutoff
 
 
 def retained_decoder_tile_indices(tile_count: int, fraction: float) -> tuple[int, ...]:
@@ -1582,7 +1596,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             count_keys = count_keys + _MESSAGE_COUNT_KEYS
         for tile_index, start in enumerate(range(0, query.num_queries, self.query_tile_size)):
             tile = slice_query_v1(query, start, min(start + self.query_tile_size, query.num_queries))
-            if tile_index not in retained and self.training and torch.is_grad_enabled() and not return_trace:
+            if (self.training and torch.is_grad_enabled() and not return_trace
+                    and (tile_index not in retained or not _below_retention_cutoff(tile.coordinates.device))):
                 integer_plan = ({} if message_output is None and _checkpoint_integer_plans.get()
                                 and self._supports_checkpoint_integer_plan(controls) else None)
                 plan_versions = (tuple(_tensor_version(value) for value in
