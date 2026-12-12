@@ -5544,10 +5544,12 @@ def _sum_mapping(rows: Sequence[Mapping[str, float]]) -> dict[str, float]:
 
 
 def _reported_best_field_score(value: float, *, moment_hyperedge: bool) -> tuple[float | None, str | None]:
-    """Keep pre-eligibility Round5 summaries JSON-safe without changing checkpoint state."""
+    """Keep summaries JSON-safe before the first selection, preserving checkpoint state."""
 
     if math.isfinite(value):
         return float(value), ("selected" if moment_hyperedge else None)
     if moment_hyperedge:
         return None, "not_yet_eligible"
+    if value == math.inf:
+        return None, "no_field_score_yet"
     return float(value), None

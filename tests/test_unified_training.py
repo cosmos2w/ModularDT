@@ -250,6 +250,23 @@ def _tree_hash(run_dir: Path) -> dict[str, str]:
     }
 
 
+def test_pause_before_first_review_reports_pending_and_resumes(tmp_path):
+    output = tmp_path / "before_review"
+    engine = TrainingEngine(_sparse_config(), device="cpu")
+    model = nn.Linear(1, 1)
+    args = dict(identity={"run": "before_review"}, arm="adaptive_detail")
+    result = engine.fit(model, _ToyProvider(), output, stop_after=1, review_terminal_epoch=False, **args)
+    summary = json.loads(_artifact(output, "fit_summary.json").read_text())
+    for record in (summary, result):
+        assert record["best_field_score"] is None
+        assert record["best_field_selection_status"] == "no_field_score_yet"
+    checkpoint = _checkpoint(output)
+    assert torch.load(checkpoint, map_location="cpu", weights_only=False)["best_field_score"] == float("inf")
+    resumed = engine.fit(model, _ToyProvider(), output, stop_after=2, resume_checkpoint=checkpoint, **args)
+    assert np.isfinite(resumed["best_field_score"])
+    assert "best_field_selection_status" not in resumed
+
+
 def test_sparse_outputs_keep_only_milestones_and_update_real_curves(tmp_path):
     provider = _ToyProvider()
     output = tmp_path / "sparse"
