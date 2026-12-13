@@ -51,8 +51,8 @@ class WindFieldPopulation:
         return sys.getsizeof(self) + sum(sys.getsizeof(value) for value in arrays)
 
 
-def _native_stencils(run, positions_m):
-    """Build compact integer corner indices and precise trilinear weights."""
+def _native_stencil_map(run, positions_m):
+    """Compute native indices and trilinear weights independently of field values."""
     axes = tuple(np.asarray(getattr(run, f'{axis}_m'), dtype=np.float64) for axis in 'xyz')
     low, high, fractions = [], [], []
     for dim, axis in enumerate(axes):
@@ -73,6 +73,12 @@ def _native_stencils(run, positions_m):
                                         for dim in range(3)]), axis=0))
     indices = np.stack(indices, axis=1).astype(np.int64, copy=False)
     weights = np.stack(weights, axis=1).astype(np.float64, copy=False)
+    return indices, weights
+
+
+def _native_stencils(run, positions_m):
+    """Read the physical references on the same native interpolation map."""
+    indices, weights = _native_stencil_map(run, positions_m)
     references = np.zeros((len(positions_m), 3), dtype=np.float64)
     for corner in range(8):
         active = weights[:, corner] != 0.
@@ -425,6 +431,8 @@ def build_wind_factual_task(recipe, *, device='cpu', resume_payload=None):
         previous = binding.identity_payload
 
         def binding_identity(current):
+            # The canonical view indices stay fixed even when the executor
+            # materializes only index zero for the native factual objective.
             return {**previous(), 'prediction_view_order': ['full', 'restricted'],
                 'native_view_indices': list(current.native_views),
                 'native_prediction_views': list(current.native_view_names),

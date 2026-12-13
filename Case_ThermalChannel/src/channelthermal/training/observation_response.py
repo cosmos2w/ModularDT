@@ -125,8 +125,10 @@ def _individual_block(name, pair, xy, scene_rows, components, physical_weights, 
     receiver_ids, neighbor_groups, member_ids = [], [], []
     maps = []
     start = 0
-    for scene_index, (scene_id, row, terms, dependencies) in enumerate(zip(pair, scene_rows, stencils,
-                                                                            (_deps(pair[0],xy),_deps(pair[1],xy)))):
+    cells = np.asarray(xy).reshape(-1, 2)
+    if not np.isfinite(cells).all():
+        raise ValueError('Thermal native cell coordinates must be finite.')
+    for scene_index, (scene_id, row, terms) in enumerate(zip(pair, scene_rows, stencils)):
         size = len(row['coordinates']); end = start + size
         refs[scene_index,start:end] = row['references']
         valid[scene_index,start:end] = row['valid']
@@ -135,7 +137,15 @@ def _individual_block(name, pair, xy, scene_rows, components, physical_weights, 
         member_ids.extend((scene_id,int(member)) for member in row['members'])
         neighbor_groups.extend((scene_id,int(member)) for member in row['members'])
         dep, obs, comp, coef = terms
-        maps.append(_extraction(dependencies, dep, np.asarray(obs)+start, comp,
+        # Material and port stencils touch only a subset of the native cells.
+        # Sorted original IDs preserve union order even after later sampling.
+        # Keep repeated and signed terms intact, including zero coefficients.
+        cell_ids, inverse = np.unique(dep, return_inverse=True)
+        if cell_ids.size and (cell_ids[0] < 0 or cell_ids[-1] >= len(cells)):
+            raise ValueError('Thermal extraction refers to an unavailable native cell.')
+        dependencies = tuple(QueryDependency(scene_id, _FRAME, _TIME, int(index), tuple(cells[index]))
+                             for index in cell_ids)
+        maps.append(_extraction(dependencies, inverse, np.asarray(obs)+start, comp,
                                 np.full(len(dep),output,dtype=np.int64), coef))
         start = end
     return ObservationBlock(name=name, components=components, scene_ids=tuple(pair), partition='native',

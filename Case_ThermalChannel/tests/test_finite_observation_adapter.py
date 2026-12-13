@@ -1,5 +1,6 @@
 """Thermal source-row selection and native linear extraction contracts."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,8 +13,11 @@ from channelthermal.flow_curl import build_native_curl_read_stencil, physical_uv
 from channelthermal.native_observations import (
     build_native_solid_mask, interpolate_native, native_cell_center_stencil,
 )
-from channelthermal.training.observation_response import ThermalObservationBinding
+from channelthermal.training.observation_response import ThermalObservationBinding, _deps, _individual_blocks, _stencil
 from honf_runtime.finite_observations import extract_family_predictions
+from honf_runtime.observation_blocks import (
+    extract_observations, prepare_observation_sampling, sample_observation_blocks, union_observation_dependencies,
+)
 
 
 @pytest.fixture
@@ -63,6 +67,51 @@ def binding(tmp_path):
 
 def _family_map(scene):
     return {family.name: family for family in scene.families}
+
+
+def test_member_extractions_keep_native_cells_and_exact_sampled_gradients(binding):
+    """Compact material and port maps must preserve the original union and linear extraction."""
+    provider = binding.provider
+    pair = provider.training_case_ids
+    xy = np.stack(np.meshgrid(np.arange(8) + .5, np.arange(6) + .5), axis=-1)
+    with h5py.File(provider.data_path, 'r') as data:
+        groups = [data['cases'][key] for key in pair]
+        configs = [json.loads(group['case_config_json'][()]) for group in groups]
+        compact = _individual_blocks(groups, configs, pair, xy, provider.model,
+                                     provider.native_weights, provider.outside_temperature_weight)
+
+    dense = []
+    for block in compact:
+        maps = []
+        for scene_id, extraction in zip(pair, block.extractions):
+            ids = np.array([d.native_id for d in extraction.dependencies])
+            assert 0 < len(ids) < 48
+            assert np.array_equal(ids, np.unique(ids))
+            np.testing.assert_array_equal([d.coordinates for d in extraction.dependencies], xy.reshape(-1, 2)[ids])
+            term_ids = ids[extraction.dependency_indices]
+            if block.name in ('material_temperatures', 'outside_temperatures'):
+                # Independent physical stencil check, including repeated cell terms.
+                points = block.coordinates[[tag[0] == scene_id for tag in block.member_ids]]
+                expected_ids, weights, _ = _stencil(points, [8., 6.], 8, 6)
+                np.testing.assert_array_equal(term_ids, expected_ids.ravel())
+                np.testing.assert_array_equal(extraction.coefficients, weights.ravel())
+            maps.append(replace(extraction, dependencies=_deps(scene_id, xy), dependency_indices=term_ids))
+        dense.append(replace(block, extractions=tuple(maps)))
+
+    def evaluate(blocks):
+        sampled = sample_observation_blocks(prepare_observation_sampling(blocks), 24, np.random.default_rng(31))
+        union = union_observation_dependencies(blocks, sampled)
+        fields = torch.arange(8 * len(union.dependencies), dtype=torch.float64).reshape(2, -1, 4).requires_grad_()
+        values = [extract_observations(block, side, fields, union.mappings[i][side])
+                  for i, block in enumerate(blocks) for side in (0, 1)]
+        grad, = torch.autograd.grad(sum(v.square().sum() for v in values), fields)
+        return sampled.identities(), union.dependencies, union.requested_terms, values, grad
+
+    actual, expected = evaluate(compact), evaluate(dense)
+    assert actual[:3] == expected[:3]
+    for left, right in zip(actual[3], expected[3]):
+        assert torch.equal(left, right)
+    assert torch.equal(actual[4], expected[4])
 
 
 def test_selected_rows_preserve_source_identity_values_measures_and_unmatched_members(binding):

@@ -523,15 +523,25 @@ class WindSupportedResponseBinding(_SupportedBinding):
             absolute_masses=np.concatenate([x[3] for x in selected], axis=1),
             common_mask=np.concatenate([x[4] for x in selected]), masses=np.concatenate([x[5] for x in selected]))
 
-    def predict(self, model, record, values):
-        from windfarm.training.field_response import _native_stencils
+    def predict(self, model, record, values, *, paired=False):
+        """Materialize only the requested native view on the full-only factual path.
+
+        A paired replay uses the original execution with the same physical
+        observations. Historical objectives always consume both views.
+        """
+        from windfarm.training.field_response import _native_stencil_map, _native_stencils
         from windfarm.training.observation_response import WindObservationBinding, _FRAME, _TIME
         from .observation_blocks import QueryDependency
         binding = WindObservationBinding(self.provider)
+        full_only = not paired and getattr(self, 'native_views', None) == (0,)
         rows, terms, queries = [], 0, 0
         for key in (record['left'], record['right']):
             run = self.provider.view.volume.run(int(key))
-            indices, coefficients, _ = _native_stencils(run, values['coordinates'])
+            if full_only:
+                # reference_example has already interpolated both targets.
+                indices, coefficients = _native_stencil_map(run, values['coordinates'])
+            else:
+                indices, coefficients, _ = _native_stencils(run, values['coordinates'])
             active = coefficients != 0.
             unique, inverse = np.unique(indices[active], return_inverse=True)
             nx, ny, _ = run.shape_nxyz
@@ -542,8 +552,10 @@ class WindSupportedResponseBinding(_SupportedBinding):
                                  for native, xyz in zip(unique, coordinates))
             scene, query, _, _ = binding.field_request(model, key, dependencies)
             organization = model.core.prepare(scene)
-            paired = model.core.decode_paired(organization, query)
-            outputs = paired[:2]
+            if full_only:
+                outputs = (model.core.decode(organization, query, intervention={'read_mode': 'full'}),)
+            else:
+                outputs = model.core.decode_paired(organization, query)[:2]
             views = []
             for output in outputs:
                 physical, _, _ = model.transforms.physical_velocity(output.joint_fields, query.coordinates)
