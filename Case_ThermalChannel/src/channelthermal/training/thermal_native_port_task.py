@@ -219,6 +219,17 @@ class ThermalNativePortTask(ThermalR138AnchoredMemberRoutingTask):
         index = {case_id: i for i, case_id in enumerate(requested)}
         return sorted(cases, key=lambda case: index[str(case['case_id'])])
 
+    def qualify_operating_component(self, fit, pairs):
+        """Keep native predictions when the coupled extraction cannot be preserved."""
+        from .operating_response import qualify_thermal_component
+
+        qualify_thermal_component(self.data_path, fit, pairs)
+
+    def predict_operating_fields(self, *args, **kwargs):
+        from .operating_response import predict_operating_fields
+
+        return predict_operating_fields(self, *args, **kwargs)
+
     def predict_native(self, model, scene, receivers, execution_mode, phase, epoch=0, temperature=None, **kwargs):
         del phase, epoch, temperature
         if kwargs or model is not self.model or execution_mode != model.architecture:

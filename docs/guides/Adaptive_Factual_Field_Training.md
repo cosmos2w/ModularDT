@@ -50,3 +50,32 @@ Let \(g_F\) be the accumulated native gradient and \(g_R\) the gradient of the s
 The maximum gradient ratio \(\rho\) defaults to 0.20 and the ramp \(r\) rises linearly over 40 active epochs. Zero response or native norm yields zero weight. The total gradient receives ordinary global clipping and a single AdamW update. This controls preclip magnitude. It cannot guarantee that a particular finite AdamW displacement will improve an independent scene.
 
 The saved provider state contains the trigger, norm history and private sampler. The native provider keeps its own state. A scheduled validation uses the native reconstruction objective. The recorded TRAIN total includes the actual weighted change term while the validation objective lists it as training-only. Use matched physical readouts for response comparisons. In the CSV, divide summed `factual_applied_ratio` by the number of native updates for the average contribution including inactive zeros. Divide `factual_clipped` by the same count for clipping frequency. A positive native gradient dot observed parameter displacement is a local first-order warning. Acceptance still requires measured field and response errors in the physical units.
+
+## Learn a common operating change when the observations support it
+
+Some datasets encode the same physical change across independent layouts. Test this after training with the same native TRAIN binding. This optional step leaves the checkpoint, optimizer and neural predictions available for direct comparison.
+
+```bash
+python tools/fit_operating_component.py --checkpoint "$CHECKPOINT" --output "$COMPONENT"
+```
+
+By default about one tenth of the independent TRAIN groups are reserved using a reproducible draw. Use `--check-groups` with a JSON list of TRAIN group IDs when a matched evaluation panel already exists. No new validation or test cases enter the fit. The saved record contains the reader, physical units, group membership for checking, estimated coefficients if supported, and the reason for keeping native prediction otherwise. Reuse it with the same run and data binding. Choose the neural weight view separately.
+
+For a scalar operating control, fit the measured field changes to differences of that control multiplied by an affine function of physical coordinates. Estimate one spatial coefficient vector per field. For each categorical action use differences of indicator vectors relative to the first category, so that reversing a pair reverses its predicted change and successive changes add consistently. Use the supplied common physical masses and weight each layout equally. Select the control with lowest total scale-normalized fitting error and check that choice once on disjoint TRAIN groups. A zero measured change is informative. Missing common observations, unresolved coefficient fits or a worst-pair error above the field's resolution on either subset leave the original predictor in service. The check can detect a relation at recording precision. It cannot distinguish causal effects of controls that move together.
+
+When supported, the neural field is evaluated once at the observed TRAIN control tuple nearest the standardized center. Add the learned field change from that setting to the requested one. Each request needs only its own layout, controls and physical query locations. For a new reader, expose a target-only `binding.reference_snapshot` with aligned coordinates, common masks, masses, field definitions and the two observed states. Provide `provider.qualify_operating_component` and `provider.predict_operating_fields` only if the reader can change a complete input tuple without invalidating geometry or coupled field extraction. Otherwise the ordinary native predictor remains active. The reusable `reference_and_delta` and `physical_increment` functions support arbitrary control and coordinate dimensions.
+
+```python
+import json
+from pathlib import Path
+from honf_runtime.operating_component import predict_with_component
+
+fit = json.loads(Path(component_path).read_text())
+model.eval()
+prediction, auxiliary = predict_with_component(
+    provider, model, batch.scene_inputs, batch.receivers,
+    model.architecture, "joint", epoch=epoch, fit=fit,
+)
+```
+
+The Thermal adapter checks the extra outside-temperature observations and keeps velocity and curl together, and temperatures and flux together. It applies the independent physical change only at valid fluid cells. It uses complete observed control tuples and falls back to ordinary prediction for unsupported settings. Split mixed-support batches into single requests. The Wind reader changes the represented turbine coordinates with direction. The category fit is diagnostic and does not replace the neural prediction. For new cases compare the original and assembled predictions at the same age and locations before adopting a component. This procedure makes no claim about structural interventions.
