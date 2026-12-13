@@ -78,4 +78,6 @@ prediction, auxiliary = predict_with_component(
 )
 ```
 
+Before any fitted correction, the single-scene entry point compares the saved binding with the active reader's physical field definitions, scales, units, coordinate frame and measurement rules, support, view order and sampling settings. Native checkpoint readers build the input-only binding on first use. A missing or mismatched binding fails before prediction, even for the same recipe name. A matching binding can be reused at different checkpoint ages. Keep the same source data and held physical conditions throughout.
+
 The Thermal adapter checks the extra outside-temperature observations and keeps velocity and curl together, and temperatures and flux together. It applies the independent physical change only at valid fluid cells. It uses complete observed control tuples and falls back to ordinary prediction for unsupported settings. Split mixed-support batches into single requests. The Wind reader changes the represented turbine coordinates with direction. The category fit is diagnostic and does not replace the neural prediction. For new cases compare the original and assembled predictions at the same age and locations before adopting a component. This procedure makes no claim about structural interventions.

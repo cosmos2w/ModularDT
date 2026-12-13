@@ -146,3 +146,32 @@ def test_observation_inference_applies_saved_deterministic_policy_before_build(m
 
     monkeypatch.setattr(module, '_build_thermal_member_routing_task', build)
     module.build_native_checkpoint_inference(saved, validation_case_ids=['0644'])
+
+
+def test_factual_checkpoint_exposes_lazy_active_reader_not_saved_binding(monkeypatch):
+    from channelthermal.training import thermal_field_response
+    from honf_runtime.operating_component import predict_with_component
+
+    saved = _saved()
+    saved['experiment_identity']['recipe'].update(
+        training_profile='field_response', name='same_run',
+        factual_response={'seed': 5, 'sample_count': 16})
+    provider = SimpleNamespace(validation_case_ids=('0644',), configure_native=lambda: None)
+    calls = []
+
+    def build(recipe, **kwargs):
+        provider.recipe = recipe
+        return torch.nn.Linear(2, 1), provider
+
+    def binding(self, *, sample_count, seed):
+        calls.append((sample_count, seed))
+        return SimpleNamespace(identity_payload=lambda: {'observation': {'frame': 'active'}})
+
+    monkeypatch.setattr(module, '_build_thermal_member_routing_task', build)
+    monkeypatch.setattr(thermal_field_response, 'factual_binding', binding)
+    model, reader = module.build_native_checkpoint_inference(saved, validation_case_ids=['0644'])
+    assert not calls
+    fit = dict(recipe='same_run', mode='affine_operating', binding={'observation': {'frame': 'other'}})
+    with pytest.raises(ValueError, match='observation binding'):
+        predict_with_component(reader, model, None, None, 'full', 'joint', epoch=500, fit=fit)
+    assert calls == [(16, 5)]

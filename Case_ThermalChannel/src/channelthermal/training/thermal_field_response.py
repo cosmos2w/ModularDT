@@ -427,6 +427,25 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
     return model, provider
 
 
+def factual_binding(self, *, sample_count, seed):
+    from honf_runtime.supported_response_bindings import build_train_deck, ThermalSupportedResponseBinding
+
+    binding = ThermalSupportedResponseBinding(self,
+        build_train_deck(self, sample_count=sample_count, seed=seed))
+    binding.native_views = (0, 1)
+    binding.native_view_names = ('full', 'restricted')
+    previous = binding.identity_payload
+
+    def binding_identity(current):
+        return {**previous(), 'prediction_view_order': ['full', 'restricted'],
+            'native_view_indices': list(current.native_views),
+            'native_prediction_views': list(current.native_view_names),
+            'native_view_reduction': 'equal full/restricted mean, matching the native Thermal loss'}
+
+    binding.identity_payload = MethodType(binding_identity, binding)
+    return binding
+
+
 def build_thermal_factual_task(recipe, *, device='cpu', resume_payload=None):
     """Build the native Thermal task and expose input-discovered factual pairs.
 
@@ -499,24 +518,6 @@ def build_thermal_factual_task(recipe, *, device='cpu', resume_payload=None):
                                        arm, 'joint', epoch=epoch)
         finally:
             current_model.train(mode)
-
-    def factual_binding(self, *, sample_count, seed):
-        from honf_runtime.supported_response_bindings import build_train_deck, ThermalSupportedResponseBinding
-
-        binding = ThermalSupportedResponseBinding(self,
-            build_train_deck(self, sample_count=sample_count, seed=seed))
-        binding.native_views = (0, 1)
-        binding.native_view_names = ('full', 'restricted')
-        previous = binding.identity_payload
-
-        def binding_identity(current):
-            return {**previous(), 'prediction_view_order': ['full', 'restricted'],
-                'native_view_indices': list(current.native_views),
-                'native_prediction_views': list(current.native_view_names),
-                'native_view_reduction': 'equal full/restricted mean, matching the native Thermal loss'}
-
-        binding.identity_payload = MethodType(binding_identity, binding)
-        return binding
 
     for method in (training_history_columns, training_column_definitions,
                    validation_objective_predictions, factual_binding):

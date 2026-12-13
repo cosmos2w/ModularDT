@@ -7,6 +7,7 @@ This module does not assume any field, unit, control name, or case.
 """
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from dataclasses import dataclass
 
@@ -215,6 +216,7 @@ def fit_operating_component(binding, *, check_groups=None, seed=19):
     distance = ((controls - controls.mean(axis=0)) / np.where(scale > 0, scale, 1.))**2
     reference = controls[np.argmin(distance.sum(axis=1))]
     return dict(info, mode='affine_operating', control_index=best,
+                binding=copy.deepcopy(binding.identity_payload()),
                 reference_controls=reference.tolist(), observed_controls=np.unique(controls, axis=0).tolist(),
                 coefficients={key: value.tolist() for key, value in coefficients.items()})
 
@@ -262,6 +264,33 @@ def physical_increment(coordinates, delta, coefficients):
     return delta[:, None] * value
 
 
+def _check_observation_binding(provider, fit):
+    saved = fit.get('binding')
+    if not isinstance(saved, dict) or not saved:
+        raise ValueError('A fitted correction requires its saved physical observation binding.')
+    active = getattr(provider, 'factual_observations', None)
+    if active is None:
+        # Inference-only readers have no sampler. Build their input-only
+        # binding once, independently of the supplied fit or checkpoint age.
+        factory = getattr(provider, 'factual_binding', None)
+        settings = getattr(provider, 'recipe', {}).get('factual_response')
+        if not callable(factory) or not isinstance(settings, dict):
+            raise ValueError('The active reader has no physical observation binding.')
+        from .factual_response import FactualResponsePolicy
+
+        policy = FactualResponsePolicy(**settings)
+        active = factory(sample_count=policy.sample_count, seed=policy.seed)
+        provider.factual_observations = active
+    identity = getattr(active, 'identity_payload', None)
+    current = identity() if callable(identity) else None
+    if not isinstance(current, dict) or not current:
+        raise ValueError('The active reader has no physical observation binding.')
+    if current != saved:
+        changed = sorted(k for k in set(current) | set(saved)
+                         if k not in current or k not in saved or current[k] != saved[k])
+        raise ValueError(f'Physical observation binding differs from the active reader: {changed}.')
+
+
 def predict_with_component(provider, model, scene, receivers, execution_mode, phase, *, epoch, fit):
     """Use the same single-scene call for ordinary and decomposed predictions."""
     if model.training:
@@ -272,5 +301,6 @@ def predict_with_component(provider, model, scene, receivers, execution_mode, ph
         raise ValueError('Unknown operating component.')
     if 'recipe' in fit and provider.recipe['name'] != fit['recipe']:
         raise ValueError('Use a component fitted to this prediction run.')
+    _check_observation_binding(provider, fit)
     return provider.predict_operating_fields(model, scene, receivers, execution_mode, phase,
                                              epoch=epoch, fit=fit)

@@ -96,6 +96,14 @@ def build_native_checkpoint_inference(saved, *, validation_case_ids, device='cpu
         saved_normalization_source=native['source_binding']['normalization_source'],
     )
     provider.configure_native()
+    if source_profile == 'field_response' and 'factual_response' in source_recipe:
+        # Native-only evaluation need not enumerate TRAIN pairs. A component
+        # request uses the same reader factory as fitting, with this provider's
+        # actual scales, fields, TRAIN membership and observation conventions.
+        from types import MethodType
+        from .thermal_field_response import factual_binding
+
+        provider.factual_binding = MethodType(factual_binding, provider)
     if set(provider.validation_case_ids) != set(panel):
         raise ValueError('The inference panel is outside the native validation population.')
     from honf_runtime.parameter_averaging import load_inference_weights

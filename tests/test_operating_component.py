@@ -1,4 +1,6 @@
 """A small synthetic sensor case independent of either production reader."""
+import copy
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -38,7 +40,12 @@ def make_binding(*, unit=1., perturb=False, categorical=False):
                                               coordinates=np.array([[0., 1.]]), common_mask=[True],
                                               references=np.ones((2, 1)), masses=[1.])])
 
-    return SimpleNamespace(inputs=inputs, seed=19, deck=dict(factual_examples=pairs),
+    def identity():
+        return dict(fields=[dict(name='tracer', scale=unit, unit='units')],
+                    observation=dict(frame='sensor axis', measure='physical mass'),
+                    native_view_indices=[0])
+
+    return SimpleNamespace(inputs=inputs, seed=19, deck=dict(factual_examples=pairs), identity_payload=identity,
                            reference_snapshot=snapshot)
 
 
@@ -125,7 +132,8 @@ def test_common_prediction_interface_and_transport_at_unrelated_coordinates():
     assert reference_and_delta(torch.tensor([[2., 3.]]), fit) == (None, None)
     with pytest.raises(ValueError, match='precision'):
         reference_and_delta(torch.tensor([[2., 4.]]), dict(fit, observed_controls=fit['observed_controls'] + [[2., 4.+1.e-12]]))
-    provider = SimpleNamespace(predict_native=lambda *args, **kwargs: 'native',
+    provider = SimpleNamespace(factual_observations=make_binding(),
+                               predict_native=lambda *args, **kwargs: 'native',
                                predict_operating_fields=lambda *args, **kwargs: kwargs['fit']['mode'])
     args = provider, SimpleNamespace(training=False), None, None, 'full', 'joint'
     assert predict_with_component(*args, epoch=50, fit=fit) == 'affine_operating'
@@ -133,3 +141,58 @@ def test_common_prediction_interface_and_transport_at_unrelated_coordinates():
     with pytest.raises(ValueError, match='prediction run'):
         predict_with_component(*args, epoch=50, fit=dict(fit, recipe='original_run'))
     assert predict_with_component(*args, epoch=50, fit={'mode': 'native'}) == 'native'
+
+
+@pytest.mark.parametrize('change', ['unit', 'scale', 'frame', 'measure', 'view', 'missing'])
+def test_same_recipe_rejects_mismatched_observations_before_any_prediction(change):
+    from honf_runtime.operating_component import predict_with_component
+
+    binding = make_binding()
+    fit = dict(fit_operating_component(binding, check_groups={5}), recipe='shared_name')
+    active = copy.deepcopy(fit['binding'])
+    if change in ('unit', 'scale'):
+        active['fields'][0][change] = 'milligrams' if change == 'unit' else 1000.
+    elif change in ('frame', 'measure'):
+        active['observation'][change] = 'different physical definition'
+    elif change == 'view':
+        active['native_view_indices'] = [1]
+    else:
+        fit.pop('binding')
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('The reader was called before checking the binding.')
+
+    provider = SimpleNamespace(recipe={'name': 'shared_name'}, predict_native=unexpected,
+                               predict_operating_fields=unexpected,
+                               factual_observations=SimpleNamespace(identity_payload=lambda: active))
+    with pytest.raises(ValueError, match='observation binding'):
+        predict_with_component(provider, SimpleNamespace(training=False), None, None,
+                               'full', 'joint', epoch=1000, fit=fit)
+
+
+def test_matching_physical_binding_is_reusable_across_checkpoint_ages():
+    from honf_runtime.operating_component import predict_with_component
+
+    fit = dict(fit_operating_component(make_binding(), check_groups={5}), recipe='same_run')
+    fit = json.loads(json.dumps(fit, sort_keys=True))
+    calls = []
+
+    def factory(*, sample_count, seed):
+        calls.append((sample_count, seed))
+        return make_binding()
+
+    provider = SimpleNamespace(recipe={'name': 'same_run', 'factual_response': {'sample_count': 12, 'seed': 19}},
+                               factual_binding=factory,
+                               predict_operating_fields=lambda *args, epoch, fit: epoch)
+    for epoch in (500, 1000, 1500, 2000):
+        assert predict_with_component(provider, SimpleNamespace(training=False), None, None, 'full',
+                                      'joint', epoch=epoch, fit=fit) == epoch
+    assert calls == [(12, 19)]
+    provider.factual_observations = make_binding(unit=1000.)
+    with pytest.raises(ValueError, match='fields'):
+        predict_with_component(provider, SimpleNamespace(training=False), None, None, 'full',
+                               'joint', epoch=2000, fit=fit)
+    del provider.factual_observations, provider.factual_binding
+    with pytest.raises(ValueError, match='active reader'):
+        predict_with_component(provider, SimpleNamespace(training=False), None, None, 'full',
+                               'joint', epoch=2000, fit=fit)

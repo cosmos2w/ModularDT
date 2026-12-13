@@ -1,4 +1,5 @@
 """Synthetic CPU checks of canonical operating inputs and physical extraction."""
+from functools import partial
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from honf_runtime.operating_component import predict_with_component
 from channelthermal.flow_curl import build_native_curl_read_stencil
 from channelthermal.native_observations import native_cell_center_stencil
 from channelthermal.training.content_hypergraph_task import (
@@ -111,8 +113,12 @@ def test_single_scene_keeps_unmatched_controls_on_native_path(re, nu, used):
         assert requested is receivers
         return original, {'work': 1}
 
-    result, aux = predict_operating_fields(SimpleNamespace(predict_native=predict), SimpleNamespace(training=False),
-        scene, receivers, 'full', 'joint', epoch=500, fit=fit())
+    binding = dict(observation={'frame': 'physical cell centres'}, fields=['flow/p'])
+    provider = SimpleNamespace(recipe={'name': 'sensor_check'}, predict_native=predict,
+                               factual_observations=SimpleNamespace(identity_payload=lambda: binding))
+    provider.predict_operating_fields = partial(predict_operating_fields, provider)
+    result, aux = predict_with_component(provider, SimpleNamespace(training=False), scene, receivers,
+        'full', 'joint', epoch=500, fit=dict(fit(), recipe='sensor_check', binding=binding))
     assert len(calls) == 1 and aux == {'work': 1, 'operating_component_used': used}
     if used:
         assert calls[0].structure['re'].item() == 20.
