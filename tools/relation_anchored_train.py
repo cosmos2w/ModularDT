@@ -188,6 +188,8 @@ def configure_observation_execution(recipe):
 def build(recipe, *, device, response_scales=None, saved_adapter_state=None, saved_normalization_source=None,
           resume_payload=None):
     """Dispatch supported adapters while preserving their saved recipe schemas."""
+    if recipe.get("factual_response") is not None and recipe.get("supported_response") is not None:
+        raise ValueError("Select one factual supervision policy.")
     if recipe.get('supported_response') is not None:
         from honf_runtime.supported_response_task import attach_supported_response
 
@@ -204,6 +206,8 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
     if any(recipe.get(name, {}).get("enabled", False) for name in unsupported):
         raise ValueError("This entry supports native fields and one-pass ports; use the research branch for this recipe.")
     profile = recipe.get("training_profile")
+    if recipe.get("factual_response") is not None and profile != "field_response":
+        raise ValueError("Factual supervision requires the field_response profile.")
     if profile == "observation_response":
         initialization = recipe.get("initialization", {})
         seed = int(initialization["seed"] if "seed" in initialization else recipe["seed"])
@@ -229,6 +233,18 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
         from channelthermal.training.thermal_local_response import build_thermal_local_response_task
         return build_thermal_local_response_task(recipe, device=device, resume_payload=resume_payload)
     if profile == "field_response":
+        if recipe.get("factual_response") is not None:
+            from honf_runtime.factual_response import attach_factual_response
+
+            if thermal:
+                from channelthermal.training.thermal_field_response import build_thermal_factual_task as factory
+            elif recipe.get("dataset") == "wind":
+                from windfarm.training.field_response import build_wind_factual_task as factory
+            else:
+                raise ValueError("Provide a native task with a factual observation binding.")
+            model, provider = factory(recipe, device=device, resume_payload=resume_payload)
+            configure_native_retention(provider, recipe.get("execution_config", {}).get("native_retention_fraction", 0.0))
+            return attach_factual_response(model, provider, recipe["factual_response"])
         if recipe.get("dataset") == "wind":
             from windfarm.training.field_response import build_wind_field_response_task
             model, provider = build_wind_field_response_task(recipe, device=device, resume_payload=resume_payload)

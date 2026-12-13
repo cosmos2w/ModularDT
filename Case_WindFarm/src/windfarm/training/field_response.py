@@ -394,3 +394,46 @@ def build_wind_field_response_task(recipe, *, device='cpu', resume_payload=None)
         provider.validation_auxiliary_terms = MethodType(validation_auxiliary_terms, provider)
         provider.validation_auxiliary_diagnostic_values = MethodType(validation_auxiliary_diagnostic_values, provider)
     return model, provider
+
+
+def build_wind_factual_task(recipe, *, device='cpu', resume_payload=None):
+    """Build the native Wind task without the historical response wrappers."""
+    del resume_payload  # The training engine restores native provider state.
+    if recipe.get('training_profile') != 'field_response' or not isinstance(recipe.get('factual_response'), dict):
+        raise ValueError('The factual Wind task requires field_response and factual_response settings.')
+    legacy = [name for name in ('supported_response', 'thermal_field_response', 'wind_field_response')
+              if name in recipe]
+    if legacy:
+        raise ValueError(f'Remove historical response settings from the factual recipe: {legacy}')
+    model, provider = build_wind_relation_anchored_task(copy.deepcopy(recipe), device)
+    if not hasattr(provider, 'evaluation_validation_rows'):
+        raise ValueError('The factual Wind task requires explicit TRAIN and validation evaluation panels.')
+
+    def factual_binding(self, *, sample_count, seed):
+        from honf_runtime.supported_response_bindings import (
+            build_train_deck, WindSupportedResponseBinding, _fields,
+        )
+
+        binding = WindSupportedResponseBinding(self,
+            build_train_deck(self, sample_count=sample_count, seed=seed))
+        # A native volume role contributes .2 times its equal-channel mean.
+        # Normalizer statistics define model coordinates, not this loss scale.
+        binding.fields = _fields(('Ux', 'Uy', 'Uz'), ('m/s',) * 3,
+                                 self.role_component_scales['volume'], (.2 / 3,) * 3)
+        binding.native_views = (0,)
+        binding.native_view_names = ('full',)
+        previous = binding.identity_payload
+
+        def binding_identity(current):
+            return {**previous(), 'prediction_view_order': ['full', 'restricted'],
+                'native_view_indices': list(current.native_views),
+                'native_prediction_views': list(current.native_view_names),
+                'native_view_reduction': 'full only, matching the native Wind loss',
+                'field_scale_source': 'native role_component_scales.volume in m/s',
+                'field_weight_source': 'native volume role weight .2 divided equally over three velocity channels'}
+
+        binding.identity_payload = MethodType(binding_identity, binding)
+        return binding
+
+    provider.factual_binding = MethodType(factual_binding, provider)
+    return model, provider

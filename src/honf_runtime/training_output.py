@@ -184,6 +184,7 @@ def _curve_provider_identity(provider_identity: Mapping[str, Any]) -> Mapping[st
             or provider_identity.get('recipe', {}).get('r16_10_family')
             or provider_identity.get('local_response')
             or provider_identity.get('observation_response')
+            or provider_identity.get('factual_response')
             or provider_identity.get('field_response')
             or provider_identity.get('validation_case_ids')):
         return provider_identity
@@ -366,7 +367,8 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         and observation_spec.get('reader_policy',
             'sampled_equal_probability' if observation_spec.get('variant') == 'sampled_reader_response'
             else 'dual') == 'sampled_equal_probability')
-    auxiliary_validation_missing = local_response_run or (
+    factual_response_run = bool(provider_identity and provider_identity.get("factual_response", {}).get("pairs"))
+    auxiliary_validation_missing = factual_response_run or local_response_run or (
         observation_response_run and not provider_identity['observation_response'].get('validation_objective_complete', False))
     priority_run = bool((local_response_run and provider_identity['local_response'].get('state_priority'))
                         or (observation_response_run and
@@ -765,7 +767,8 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         validation_total_axis.text(0.02, 0.10, "Validation: first review pending" if pending else
                         "Validation objective losses were not recorded.", transform=validation_total_axis.transAxes, fontsize=8)
     if auxiliary_validation_missing:
-        validation_total_axis.text(0.02, 0.03, 'Response validation unavailable' if observation_response_run and
+        validation_total_axis.text(0.02, 0.03, 'Signed changes assessed separately' if factual_response_run else
+                                   'Response validation unavailable' if observation_response_run and
                                    provider_identity['observation_response'].get('mode') == 'coupled_native' else
                                    'Full validation objective unavailable',
                                    transform=validation_total_axis.transAxes, fontsize=8)
@@ -1423,6 +1426,12 @@ def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, fiel
         metadata["work_counter_definitions"].update(member_routing_work_definitions)
     response_terms = [name for name in all_names if name.startswith("response/") and
                       loss_metadata and name in loss_metadata]
+    if factual_response_run:
+        metadata["panel_definitions"]["weighted_loss_totals"] = (
+            "TRAIN sums the native losses and actual weighted factual changes. Scheduled validation "
+            "covers native reconstruction. Response assessment uses a separate physical reader.")
+        metadata["panel_definitions"]["physics"] = (
+            "Signed field change on common physical support, with the detached per-update coefficient.")
     if local_response_run:
         metadata['panel_definitions']['weighted_loss_totals'] = (
             'TRAIN sums the recorded native and local-response contributions. VALIDATION is a native-only '

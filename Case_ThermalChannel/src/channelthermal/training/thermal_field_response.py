@@ -425,3 +425,99 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
                 return {'field_response_difference_raw': float(difference.numerator.detach()) / difference.denominator}
             provider.validation_auxiliary_diagnostic_values = MethodType(validation_auxiliary_diagnostic_values, provider)
     return model, provider
+
+
+def build_thermal_factual_task(recipe, *, device='cpu', resume_payload=None):
+    """Build the native Thermal task and expose input-discovered factual pairs.
+
+    This opt-in path does not construct the historical pair graph, calibration
+    callbacks or response loss columns.  The shared factual trainer owns its
+    objective; the case retains its original native sampling and physical
+    observation extraction.
+    """
+    import copy
+    from .r13_6_member_routing_task import _build_thermal_member_routing_task
+    from .r13_8_anchored_task import (
+        _VARIANTS, ARM_DETAIL, DETAIL_CORE_SCHEMA, DETAIL_CONFIG_SCHEMA, DETAIL_SOURCE_KIND,
+    )
+    from .thermal_joint_response_task import ThermalPairedFormalNativeTask
+    from .thermal_native_pair_task import NATIVE_LOSS_ORDER
+
+    if recipe.get('training_profile') != 'field_response' or not isinstance(recipe.get('factual_response'), dict):
+        raise ValueError('The factual Thermal task requires field_response and factual_response settings.')
+    legacy = [name for name in ('supported_response', 'thermal_field_response', 'wind_field_response')
+              if name in recipe]
+    if legacy:
+        raise ValueError(f'Remove historical response settings from the factual recipe: {legacy}')
+    clean = copy.deepcopy(recipe)
+    # The maintained native constructor uses this profile only while binding
+    # its original TRAIN normalization, membership and native port targets.
+    clean['training_profile'] = 'state_response'
+    clean['state_response'] = {'enabled': False}
+    clean['thermal_joint_response'] = {'schema': 'thermal_joint_response_v1',
+        'native_ports': {'angle_count': 64, 'outside_temperature_weight': .05}}
+    arm = clean['member_routing'].get('arm', ARM_DETAIL)
+    identity = (resume_payload or {}).get('experiment_identity', {}).get('provider_identity', {})
+    model, provider = _build_thermal_member_routing_task(clean, arm=arm, device=device,
+        task_type=ThermalPairedFormalNativeTask,
+        variants={DETAIL_CORE_SCHEMA: {**_VARIANTS[DETAIL_CORE_SCHEMA], 'arm': arm}},
+        section_schema=DETAIL_CONFIG_SCHEMA, source_kind=DETAIL_SOURCE_KIND,
+        lineage='Thermal native factual response', required_address_mode=None,
+        saved_adapter_state=identity.get('adapter_state'),
+        saved_normalization_source=identity.get('source_binding', {}).get('normalization_source'))
+    provider.configure_native()
+    provider.recipe = copy.deepcopy(recipe)
+    provider.native_weights = {name: provider.native_weights[name] for name in NATIVE_LOSS_ORDER}
+    provider.training_output_policy = 'csv_v3'
+    provider.auxiliary_loss_names = ()
+    provider.sampling_audit = False
+    evaluation = recipe.get('evaluation', {})
+    # Preserve the canonical position used to seed each validation case's
+    # receiver draws even when only nine of the 89 cases are materialized.
+    if evaluation.get('validation_population') == 'canonical_VAL89':
+        population = tuple(case_id for case_id, split in provider.case_split_by_id.items()
+                           if split == 'test' and case_id != '0273')
+        provider.validation_sampling_indices = {case_id: index for index, case_id in enumerate(population)}
+    provider.validation_scope = ('complete_declared_validation_membership'
+        if evaluation.get('validation_coverage') == 'full' else 'explicit_input_selected_validation'
+        if evaluation.get('validation_case_ids') is not None else 'input_only_sample_of_declared_validation')
+
+    def training_history_columns(self):
+        names = (*NATIVE_LOSS_ORDER, 'port/outside_temperature')
+        return (*(f'train_losses.{name}' for name in names), 'work_counts.gradient_norm')
+
+    def training_column_definitions(self):
+        return {'work_counts.gradient_norm': {'dtype': 'float', 'unit': '1',
+            'meaning': 'Epoch sum of the native optimizer gradient norm before clipping'}}
+
+    def validation_objective_predictions(self, current_model, batch, *, arm, epoch):
+        mode = current_model.training
+        try:
+            current_model.train(True)
+            return self.predict_native(current_model, batch.scene_inputs, batch.receivers,
+                                       arm, 'joint', epoch=epoch)
+        finally:
+            current_model.train(mode)
+
+    def factual_binding(self, *, sample_count, seed):
+        from honf_runtime.supported_response_bindings import build_train_deck, ThermalSupportedResponseBinding
+
+        binding = ThermalSupportedResponseBinding(self,
+            build_train_deck(self, sample_count=sample_count, seed=seed))
+        binding.native_views = (0, 1)
+        binding.native_view_names = ('full', 'restricted')
+        previous = binding.identity_payload
+
+        def binding_identity(current):
+            return {**previous(), 'prediction_view_order': ['full', 'restricted'],
+                'native_view_indices': list(current.native_views),
+                'native_prediction_views': list(current.native_view_names),
+                'native_view_reduction': 'equal full/restricted mean, matching the native Thermal loss'}
+
+        binding.identity_payload = MethodType(binding_identity, binding)
+        return binding
+
+    for method in (training_history_columns, training_column_definitions,
+                   validation_objective_predictions, factual_binding):
+        setattr(provider, method.__name__, MethodType(method, provider))
+    return model, provider

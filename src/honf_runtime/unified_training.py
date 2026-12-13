@@ -3000,7 +3000,13 @@ class TrainingEngine:
                         work[key] = work.get(key, 0.0) + numeric
                 if objective is None or not bool(torch.isfinite(objective.detach())):
                     raise FloatingPointError("Empty or nonfinite auxiliary optimizer objective.")
-                if priority_names is None:
+                backward_single = getattr(provider, "backward_single_auxiliary", None)
+                if callable(backward_single):
+                    if len(terms) != 1 or priority_names is not None:
+                        raise ValueError("Adaptive weighting requires a single auxiliary objective.")
+                    coefficient = backward_single(optimizer, objective, epoch=epoch)
+                    losses[next(iter(terms))] = float(objective.detach()) * coefficient
+                elif priority_names is None:
                     objective.backward()
                 else:
                     if response_objective is None or state_objective is None:
@@ -5278,6 +5284,10 @@ class TrainingEngine:
                     field_score = float(metrics[self.selection.field_metric])
                     if not math.isfinite(field_score):
                         raise FloatingPointError("Nonfinite declared field selector.")
+                    on_review = getattr(provider, "scheduled_reconstruction_review", None)
+                    if callable(on_review) and (epoch % self.config.monitor_every == 0
+                                                 or epoch in self.config.monitor_epochs):
+                        on_review(epoch, field_score)
                     if identity_is_moment_hyperedge:
                         from .moment_hyperedge_protocol import moment_selection_eligible
 

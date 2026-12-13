@@ -12,6 +12,7 @@ The [project README](../../README.md) introduces the six model families, equatio
 | [Thermal training budgets](Thermal_Training_Budget_Conventions.md) | Historical training lengths, staged TRAIN150/600 decisions, operational handoff and cost forecasts. |
 | [Thermal relation-anchored training](Thermal_Relation_Anchored_Training.md) | Current public model selection, recipes and continuation. |
 | [Native case training](Case_Relation_Anchored_Training.md) | Wind and Thermal provider dispatch, native objectives and identity-preserving continuation. |
+| [Adaptive factual field training](Adaptive_Factual_Field_Training.md) | Native reconstruction, automatic TRAIN pairing and activation, physical scales, bounded signed-change gradients and the case interface. |
 | [Receiver-specific contextual message reuse](Receiver_Specific_Message_Reuse.md) | Fresh base-data training, live contextual contrast, physical proposal reads and controls. |
 | [Native reader schedule children](Native_Schedule_Child.md) | Supported native-only child initialization, saved history and fresh-process recovery. |
 | [Active field-response children](Field_Response_Child.md) | Independent continuations of supported Thermal response runs, saved objective intervals and fresh-process recovery. |
