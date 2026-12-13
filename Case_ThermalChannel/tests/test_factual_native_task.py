@@ -57,6 +57,12 @@ def test_factual_factory_keeps_native_views_and_canonical_validation_draws(monke
     assert seen['saved_normalization_source'] == 'saved TRAIN stats'
     assert provider.recipe == recipe
     assert provider.validation_sampling_indices == {'0274': 0, '0275': 1, '0276': 2}
+    from channelthermal.training.content_hypergraph_task import ThermalContentHypergraphTask
+    provider.validation_samples = 2
+    provider.validation_cases = provider.validation_case_ids
+    provider._validation_batches_cache = (object(),)
+    assert tuple(ThermalContentHypergraphTask.validation_batches(provider)) == provider._validation_batches_cache
+    assert provider.validation_samples == 4  # Same as rebuilding both draws on resume.
     assert tuple(provider.native_weights) == names
     assert provider.training_history_columns() == (*(f'train_losses.{name}' for name in names),
         'train_losses.port/outside_temperature', 'work_counts.gradient_norm')

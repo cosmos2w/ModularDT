@@ -472,6 +472,7 @@ def build_thermal_factual_task(recipe, *, device='cpu', resume_payload=None):
     provider.auxiliary_loss_names = ()
     provider.sampling_audit = False
     evaluation = recipe.get('evaluation', {})
+    provider.count_validation_visits = True
     # Preserve the canonical position used to seed each validation case's
     # receiver draws even when only nine of the 89 cases are materialized.
     if evaluation.get('validation_population') == 'canonical_VAL89':
