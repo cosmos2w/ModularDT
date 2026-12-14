@@ -430,14 +430,30 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
 def factual_binding(self, *, sample_count, seed):
     from honf_runtime.supported_response_bindings import build_train_deck, ThermalSupportedResponseBinding
 
-    binding = ThermalSupportedResponseBinding(self,
-        build_train_deck(self, sample_count=sample_count, seed=seed))
+    deck = build_train_deck(self, sample_count=sample_count, seed=seed)
+    support = self.recipe.get('factual_pair_support', 'operating')
+    extension = {}
+    if support == 'measured_joint_layout_and_heat':
+        from honf_runtime.supported_response_estimator import discover_joint_pairs
+        from honf_runtime.supported_response_task import semantic_json_digest
+
+        joint = discover_joint_pairs(deck['inputs'], position_columns=('member_x', 'member_y'),
+                                     load_columns=('member_heat_power',))
+        if not joint:
+            raise ValueError('No compatible measured TRAIN layout-and-heat changes.')
+        deck['factual_examples'].extend(joint)
+        extension = dict(pair_support=support, joint_pairs=len(joint),
+                         joint_support='common fluid only, fixed controls and member count',
+                         pair_digest=semantic_json_digest(deck['factual_examples']))
+    elif support != 'operating':
+        raise ValueError(f'Unknown Thermal factual pair support: {support}')
+    binding = ThermalSupportedResponseBinding(self, deck)
     binding.native_views = (0, 1)
     binding.native_view_names = ('full', 'restricted')
     previous = binding.identity_payload
 
     def binding_identity(current):
-        return {**previous(), 'prediction_view_order': ['full', 'restricted'],
+        return {**previous(), **extension, 'prediction_view_order': ['full', 'restricted'],
             'native_view_indices': list(current.native_views),
             'native_prediction_views': list(current.native_view_names),
             'native_view_reduction': 'equal full/restricted mean, matching the native Thermal loss'}

@@ -81,6 +81,51 @@ def discover_operating_pairs(inputs: Mapping[str, Mapping[str, Any]]):
     return pairs, repeats
 
 
+def discover_joint_pairs(inputs, *, position_columns, load_columns):
+    """Group observed joint changes by fixed controls, compatibility and record count.
+
+    Compare multisets only to detect a change. No matching of members between
+    scenes is implied. Only the binding's common physical fields can be used.
+    """
+    positions, loads = tuple(position_columns), tuple(load_columns)
+    declared = positions + loads
+    if not positions or not loads or len(set(declared)) != len(declared):
+        raise ValueError('Declare distinct nonempty position and load columns.')
+    strata = {}
+    for key in sorted(inputs):
+        row = inputs[key]
+        if row.get('source_partition') != 'train':
+            raise ValueError('Measured joint alternatives require explicit TRAIN membership.')
+        columns = tuple(row['record_columns'])
+        if len(columns) != len(set(columns)) or set(columns) != set(declared):
+            raise ValueError('Declare all record columns as positions or loads exactly once.')
+        records = np.asarray(row['records'], dtype=np.float64)
+        controls = tuple(row['numeric_controls'])
+        if (records.ndim != 2 or records.shape[1] != len(columns) or not np.isfinite(records).all()
+                or not np.isfinite(controls).all()):
+            raise ValueError('Expect finite member records and operating controls.')
+        def multiset(names):
+            return sorted(map(tuple, records[:, [columns.index(name) for name in names]]))
+        group = (row['compatibility'], tuple(row['numeric_control_names']), controls, len(records),
+                 tuple(row.get('numeric_control_units', ())), tuple(row.get('record_units', ())), columns)
+        strata.setdefault(group, []).append((key, multiset(positions), multiset(loads)))
+
+    pairs = []
+    for index, alternatives in enumerate(strata.values()):
+        for (first, xy, power), (second, other_xy, other_power) in combinations(alternatives, 2):
+            left, right = inputs[first], inputs[second]
+            if (left['group_id'] == right['group_id'] or left['assembly_id'] == right['assembly_id']
+                    or xy == other_xy or power == other_power):
+                continue
+            pairs.append(dict(id=f'measured_joint_{first}_to_{second}', left=first, right=second,
+                              source_kind='observed', group_id=f'measured_joint_stratum_{index}',
+                              endpoint_groups=[left['group_id'], right['group_id']],
+                              action_family='measured_joint_layout_and_load',
+                              changed_inputs=list(declared), held_inputs=[*left['numeric_control_names'],
+                              'record count', 'compatibility declaration'], reliability=1.0))
+    return pairs
+
+
 def fit_prescribed_scales(inputs: Mapping[str, Mapping[str, Any]]):
     """TRAIN-only scales for arbitrary numerical record/control definitions."""
     record_definitions = {tuple(row['record_columns']) for row in inputs.values()}

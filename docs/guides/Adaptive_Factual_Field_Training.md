@@ -51,6 +51,14 @@ The maximum gradient ratio \(\rho\) defaults to 0.20 and the ramp \(r\) rises li
 
 The saved provider state contains the trigger, norm history and private sampler. The native provider keeps its own state. A scheduled validation uses the native reconstruction objective. The recorded TRAIN total includes the actual weighted change term while the validation objective lists it as training-only. Use matched physical readouts for response comparisons. In the CSV, divide summed `factual_applied_ratio` by the number of native updates for the average contribution including inactive zeros. Divide `factual_clipped` by the same count for clipping frequency. A positive native gradient dot observed parameter displacement is a local first-order warning. Acceptance still requires measured field and response errors in the physical units.
 
+## Measured joint changes on common physical support
+
+Two scenes at the same operating setting may have both different member positions and different prescribed loads. Compare the change in fluid fields only where both scenes have valid physical observations. Do not align unrelated member labels. These data describe combined scene changes. They cannot isolate a single displacement or a load-only effect.
+
+For a new Thermal run the optional top-level recipe setting `"factual_pair_support": "measured_joint_layout_and_heat"` includes these comparisons alongside the existing operating alternatives. Omitting the setting retains operating support alone. The shared input-only `discover_joint_pairs` helper accepts the adapter's declared position and load columns. Within each compatibility, operating tuple and record count it checks that both multisets changed across distinct source groups. Reordering rows is immaterial. Each eligible stratum contributes one sampling group. These groups may share source scenes with the operating groups, so statistical comparisons should still use physical layout IDs. The saved binding records the mixed pair digest.
+
+An active optimizer update still draws one measured pair. All valid fields use the original scales, weights and gradient controller. Joint pairs have no material or interface comparisons. There is no extra allocation to replace missing observations. Inspect the realized pair counts and observation totals. Use the direct prediction for this mixed training experiment. The separate operating fit below requires compatible measurements within one assembly.
+
 ## Learn a common operating change when the observations support it
 
 Some datasets encode the same physical change across independent layouts. Test this after training with the same native TRAIN binding. This optional step leaves the checkpoint, optimizer and neural predictions available for direct comparison.
