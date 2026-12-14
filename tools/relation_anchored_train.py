@@ -519,6 +519,8 @@ def main(argv=None, *, factual_readers=None):
     parser.add_argument("command", choices=("inspect", "fit", "evaluate"))
     parser.add_argument("--recipe", type=Path, required=True)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--field-runtime", type=Path,
+                        help="Runtime JSON for protected field training, independent of the checkpoint recipe")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--stop-after", type=int)
     parser.add_argument("--resume", help="Same-run checkpoint selector, typically latest")
@@ -548,6 +550,18 @@ def main(argv=None, *, factual_readers=None):
             and (not 0 < args.cuda_memory_fraction <= 1 or torch.device(args.device).type != "cuda")):
         parser.error("--cuda-memory-fraction requires a CUDA device and a fraction in (0, 1]")
     recipe = json.loads(args.recipe.read_text())
+    protected = (recipe.get("training_profile") == "field_response"
+                 and "reconstruction_epochs" in (recipe.get("factual_response") or {}))
+    if args.field_runtime is not None and (args.command != "fit" or not protected):
+        parser.error("--field-runtime requires a protected field-response fit")
+    # Runtime hints in a launch template must never enter the scientific identity.
+    runtime_settings = recipe.pop("field_runtime", None) if protected else None
+    if args.resume:
+        runtime_settings = None  # Restore the last segment even when the original template was passed.
+    if args.field_runtime is not None:
+        runtime_settings = json.loads(args.field_runtime.read_text())
+        if not isinstance(runtime_settings, dict):
+            parser.error("--field-runtime requires a JSON object")
     if (args.command == 'fit' and recipe.get('training_profile') == 'local_multisecant_response'
             and not args.resume):
         parser.error('Local-response fitting requires a previously initialized native-prefix child and --resume.')
@@ -685,6 +699,14 @@ def main(argv=None, *, factual_readers=None):
             result['coupled_native_metadata_cache'] = copy.deepcopy(provider.coupled_native_cache_usage)
     elif args.command == "fit":
         fit_options = {}
+        if protected:
+            from honf_runtime.field_execution import FieldExecution
+
+            execution = FieldExecution.for_fit(runtime_settings, args.output, resume=bool(args.resume))
+            if (execution is not None and execution.retention
+                    and recipe.get("execution_config", {}).get("native_retention_fraction")):
+                parser.error("Select either field-runtime retention or native-only retention.")
+            fit_options["field_runtime"] = execution
         if (source_payload is None and recipe.get('training_profile') == 'observation_response'
                 and (recipe.get('observation_response', {}).get('mode') == 'coupled_native'
                      or 'finite_observations' in recipe)

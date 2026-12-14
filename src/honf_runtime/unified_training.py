@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -30,6 +31,7 @@ from torch import nn
 from tqdm.auto import tqdm
 
 from .paths import PROJECT_ROOT
+from .field_execution import FieldExecution
 from .parameter_averaging import ParameterAveraging, validate_parameter_averaging_config
 from .reproducibility import environment_snapshot, source_state_snapshot
 from .run_layout import RunLayout, resolve_checkpoint
@@ -3330,6 +3332,7 @@ class TrainingEngine:
         compact_history: bool | None = None,
         relation_guided_transfer: Mapping[str, Any] | None = None,
         joint_member_routing_transfer: Mapping[str, Any] | None = None,
+        field_runtime: FieldExecution | None = None,
     ) -> dict[str, Any]:
         """Fit one warmup or arm segment and save exact epoch-boundary state.
 
@@ -4675,7 +4678,12 @@ class TrainingEngine:
                     stream.flush()
                     os.fsync(stream.fileno())
             joint_step_recorder = record_joint_step
+        runtime_record = {}
+        if field_runtime is not None:
+            execute_update, runtime_record = field_runtime.bind(
+                model, self.device, identity["recipe"]["factual_response"]["reconstruction_epochs"])
         active = {
+            **runtime_record,
             "status": "running", "arm": arm, "identity": sealed_identity, "device": str(self.device),
             "pid": os.getpid(),
             "process_start_ticks": Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19],
@@ -4716,7 +4724,7 @@ class TrainingEngine:
         write_active_process()
         if csv_output:
             _record_training_event(layout, {"event": "resume" if resume_checkpoint is not None else "launch",
-                                           "start_epoch": start_epoch, "stop_after": int(stop_after)})
+                                           "start_epoch": start_epoch, "stop_after": int(stop_after), **runtime_record})
         if resume_checkpoint is not None:
             restored = {"event": "checkpoint_restored", "source_epoch": start_epoch - 1,
                 "next_epoch": start_epoch, "microbatch_cases": self.config.microbatch_cases,
@@ -4829,11 +4837,12 @@ class TrainingEngine:
                         if (capture_fresh_stream
                                 and bool(getattr(self, "supports_successful_mask_digest", False))):
                             update_kwargs["capture_successful_mask_digest"] = True
-                        losses, work, denominators, sampling_hash = self._run_update(
-                            model, provider, optimizer, microbatches,
-                            phase=phase, arm=arm, epoch=epoch, update_index=update_index,
-                            **update_kwargs,
-                        )
+                        with execute_update(epoch) if field_runtime is not None else nullcontext():
+                            losses, work, denominators, sampling_hash = self._run_update(
+                                model, provider, optimizer, microbatches,
+                                phase=phase, arm=arm, epoch=epoch, update_index=update_index,
+                                **update_kwargs,
+                            )
                         diagnostic_prefix = "__train_diagnostic__/"
                         diagnostics = {key[len(diagnostic_prefix):]: work.pop(key)
                                        for key in list(work) if key.startswith(diagnostic_prefix)}

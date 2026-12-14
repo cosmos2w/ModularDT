@@ -192,7 +192,8 @@ def test_new_reader_uses_public_entry_and_shared_template(tmp_path, capsys):
     path.write_text(json.dumps(recipe))
 
     def native_reader(config, *, device, resume_payload):
-        assert device == "cpu" and config == recipe and resume_payload is None
+        scientific = {key: value for key, value in recipe.items() if key != "field_runtime"}
+        assert device == "cpu" and config == scientific and resume_payload is None
         provider, _, _ = reader()
         provider.identity_payload = lambda: dict(dataset=config["dataset"], train_ids=list(range(6)))
         provider.epoch_cases = lambda epoch, seed: range(6)

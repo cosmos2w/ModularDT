@@ -72,24 +72,32 @@ The current and exponentially averaged branch gradient norms determine detached 
 
 Thermal compares unchanged geometry and heating under changed operating conditions. For structural response it admits combined layout and heat changes at fixed controls and member count, on common valid fluid locations only. The native flow, temperature and flux scales are fitted on TRAIN. Wind uses the native TRAIN volume velocity scales for all three components. Same-direction whole layouts can differ in turbine positions, turbine count and represented domain. Their shared observation region is the intersection of the saved wind-relative centre boxes. Neither case supplies an isolated member intervention. Single-scene inference uses one native forward call with the chosen weights. No separately fitted correction is required by this training policy.
 
-## Optional acceleration for the anchored reader
+## Anchored reader execution
 
 The learned organization determines how many members each physical query can read. Measure actual query–member counts and costs at comparable training ages. A later model can read a smaller set even with identical scenes, sampling and decoder code.
 
-For first-order training, scope the following runtime choices to the ordinary optimizer update, including the paired calculations and backward pass. The two context managers are independent. Indexing reuses the sorted query–member addresses across both views, and gathers scalar entries directly. CUDA FP32 readers with width 128 also use Triton to combine gathers with additions and to read already projected values without a second wide copy. The other widths and CPU readers use the native PyTorch arithmetic for the wide operations. The positive member set, normalization, gate and context for each view remain distinct.
+The public fit command accepts a separate JSON file for training execution. For example, this control uses 50% activation retention with a 24 GiB live allocation cutoff and standard indexing in both stages.
 
-```python
-from honf_forward_core.interaction_reused_member_routing.anchored import (
-    anchored_decoder_execution,
-    anchored_training_execution,
-)
-
-with anchored_training_execution(runtime["indexed_training"]), anchored_decoder_execution(
-    runtime["retention"], checkpoint_above_bytes=runtime["checkpoint_above_bytes"]
-):
-    result = run_update(*args, **kwargs)
+```json
+{
+  "indexed_native": false,
+  "indexed_response": false,
+  "retention": 0.5,
+  "checkpoint_above_bytes": 25769803776
+}
 ```
 
-Here `run_update` is the trainer's existing update callable. Leave inference outside the scope. The defaults preserve the existing execution. A retention of 1 makes each tile eligible to keep its activations. At or above the configured live allocation threshold the next eligible tile uses backward recomputation instead. Allow room for a complete tile and its backward workspace above this threshold. Peak reserved memory can be substantially higher. The [paired execution tests](../../tests/test_anchored_training_execution.py) compare both views, gradients, counts, repeated addresses and actual optimizer displacement.
+```bash
+python tools/relation_anchored_train.py fit --recipe field_training.json --output "$RUN" \
+  --device "$DEVICE" --field-runtime runtime.json --stop-after 100
+python tools/relation_anchored_train.py fit --recipe "$RUN/configs/resolved_config.json" \
+  --output "$RUN" --device "$DEVICE" --resume latest --stop-after 2000
+```
+
+A fresh launch can also take these hints from `field_runtime` at the top of the template. The entry removes them before building the scientific recipe. An explicit runtime file replaces the hints. An ordinary resume reads the previous segment from `logs/active_process.json` even when given the original launch template. Older runs without a recorded policy keep their prior execution unless explicitly configured. The launch and resume events in `logs/events.jsonl` preserve each segment's settings and reader eligibility. Specify the actual device separately. Avoid combining field retention with the older native-only retention option.
+
+The [runtime](../../src/honf_runtime/field_execution.py) covers one optimizer update, including the paired work and backward pass. Validation and inference use the ordinary reader. A true indexing flag enables reuse of the sorted query–member addresses across views, single-axis scalar gathers and fused additions and context reads. Automatic eligibility requires a CUDA FP32 anchored reader with width 128 and Triton. Each view retains its own member set, normalization, gate and context. The [paired execution tests](../../tests/test_anchored_training_execution.py) compare both views, gradients, counts, repeated addresses and actual optimizer displacement.
+
+The portable retention default is zero. A value of 1 makes all tiles eligible for retention. At or above the live allocation threshold the next eligible tile uses backward recomputation. Allow room for a complete tile and its backward workspace above this threshold. Peak reserved memory can be substantially higher.
 
 For a new workload, replay the same state with the same sampled observations on one device. Verify FP32 component losses and optimizer displacement, complete-epoch time, peak reservation, then save and resume in a new process. Compare early dense and mature sparse work separately. Record changes to execution in segment runtime files and preserve prior segment records.

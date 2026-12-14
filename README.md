@@ -129,6 +129,19 @@ For new models, start with `relation_anchored` (S) and its `inventory_unit_total
 
 ### State and finite-response training
 
+For a single predictor of fields and measured changes, start with the [protected factual training guide](docs/guides/Protected_Factual_Field_Training.md) and [shared recipe fragment](configs/examples/protected_factual_response.json). Merge it into a fresh native recipe with a 2,000-epoch horizon. The first 500 epochs fit absolute fields. During the next 1,500, reconstruction stays active and independent operating and structural samplers add measured signed field differences to the same AdamW update. Run the same predictor on both scenes to obtain a response. Compare corresponding physical observations in common units.
+
+| Reader | Operating change | Structural change |
+| --- | --- | --- |
+| Thermal | Reynolds number and viscosity at fixed layout and heat | Layout and heat together at fixed controls and count, on shared valid fluid locations |
+| Wind | Wind direction within a layout | Entire layouts at the same direction, comparing all three velocity components on the shared wind-relative domain |
+
+Neither declaration identifies the effect of moving one member in isolation. A missing branch leaves its quota unused. Measured zero changes are valid targets. These scopes describe the available supervision. Prediction quality needs its own assessment.
+
+To onboard a dataset, register its native model and reader, supply TRAIN scene IDs and the conditions held fixed or changed together, then return aligned differentiable observations, reference values, units, masks and physical masses from `provider.factual_binding`. Supply native field scales or the TRAIN observations needed to estimate them. The framework constructs eligible pairs, computes draw budgets, records field scales and restores both streams. Check `provider.factual_response` with `inspect` before fitting. The guide includes a third dataset example and the exact shapes.
+
+Use `fit --device "$DEVICE" --field-runtime runtime.json` to select execution independently of the physical recipe. The runtime controls `indexed_native`, `indexed_response`, `retention` and `checkpoint_above_bytes`. Retention controls the fraction of eligible decoder tiles. At the live allocation cutoff, another eligible tile switches to recomputation. Allow extra space for backward work and allocator reservations. An ordinary resume restores the last recorded runtime. See the [execution settings and examples](docs/guides/Protected_Factual_Field_Training.md#anchored-reader-execution).
+
 Native field training requires only the base dataset. For optional change supervision, prefer pairs of existing TRAIN scenes without new physical solves or copied fields. The [base-data response guide](docs/guides/Base_Dataset_Response_Pairs.md) defines the shared adapter target for R17-3 and its implementation status. The current edited-scene `state_response` constructor enables its auxiliary objective by default and requires its declared paired data; disabling it selects native-only fitting. That provider remains supported for historical reproduction and explicitly chosen studies, rather than becoming a requirement for every case. The [state-response guide](docs/guides/State_Response_Training.md) documents its actual settings and resume behavior.
 
 In a matched fresh Thermal TRAIN600 study at epoch 3000, adding endpoint and finite-response fitting reduced J and P mean absolute response errors by 65.1% and 90.8% on 56 edits from 14 of the 144 FIT families, compared with the native baseline. The arithmetic mean of nine equal-case validation field RMSE ratios (R over baseline) was 1.317, and performance on new families was uneven. These observations motivate the configurable training profile; they do not establish general response accuracy or inverse-design reliability. They do not select a replacement for the existing P64 port/local workflow.
