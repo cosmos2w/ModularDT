@@ -1,0 +1,15 @@
+{
+  "training_profile": "field_response",
+  "factual_pair_support": "auto",
+  "factual_response": {
+    "reconstruction_epochs": 500,
+    "seed": 19019,
+    "sample_count": 128,
+    "cycle_length": 15,
+    "extra_operating": 4,
+    "structural": 5,
+    "ramp_epochs": 40,
+    "maximum_gradient_ratio": 0.2,
+    "norm_decay": 0.95
+  }
+}

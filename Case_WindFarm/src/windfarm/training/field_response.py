@@ -411,6 +411,9 @@ def build_wind_factual_task(recipe, *, device='cpu', resume_payload=None):
               if name in recipe]
     if legacy:
         raise ValueError(f'Remove historical response settings from the factual recipe: {legacy}')
+    support = recipe.get('factual_pair_support', 'operating')
+    if support not in ('operating', 'measured_whole_layout', 'auto'):
+        raise ValueError('Unknown factual Wind pair support.')
     model, provider = build_wind_relation_anchored_task(copy.deepcopy(recipe), device)
     if not hasattr(provider, 'evaluation_validation_rows'):
         raise ValueError('The factual Wind task requires explicit TRAIN and validation evaluation panels.')
@@ -421,7 +424,7 @@ def build_wind_factual_task(recipe, *, device='cpu', resume_payload=None):
         )
 
         binding = WindSupportedResponseBinding(self,
-            build_train_deck(self, sample_count=sample_count, seed=seed))
+            build_train_deck(self, sample_count=sample_count, seed=seed, factual_pair_support=support))
         # A native volume role contributes .2 times its equal-channel mean.
         # Normalizer statistics define model coordinates, not this loss scale.
         binding.fields = _fields(('Ux', 'Uy', 'Uz'), ('m/s',) * 3,

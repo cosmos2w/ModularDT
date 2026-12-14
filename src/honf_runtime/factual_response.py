@@ -44,6 +44,12 @@ class FactualResponsePolicy:
 
 def signed_change(example, views):
     """Return a native-view mean on supplied physical mass, or None off support."""
+    total, weight, supported, resolved = signed_change_sum(example, views)
+    return (total / weight if weight else None), supported, resolved
+
+
+def signed_change_sum(example, views):
+    """Accumulate valid field weights across pairs without rescaling physical masses."""
     if example.get("source_kind", "observed") != "observed":
         raise ValueError("Only measured training pairs have signed-change targets.")
     fields = _fields(example)
@@ -78,7 +84,7 @@ def signed_change(example, views):
         weights.append(weight)
         supported += 1
         resolved += int((target.square() * mass[valid]).sum() > floor ** 2)
-    return (sum(pieces) / sum(weights) if pieces else None), supported, resolved
+    return sum(pieces), sum(weights), supported, resolved
 
 
 def review_reconstruction(state, policy, epoch, score):
@@ -154,8 +160,12 @@ _MEANINGS = {
 }
 
 
-def attach_factual_response(model, provider, settings):
+def attach_factual_response(model, provider, settings, *, engine_config=None):
     """Attach the shared method to a native provider exposing factual_binding."""
+    if "reconstruction_epochs" in settings:
+        from .protected_response import attach_protected_response
+
+        return attach_protected_response(model, provider, settings, engine_config=engine_config)
     policy = FactualResponsePolicy(**settings)
     if not policy.enabled:
         return model, provider

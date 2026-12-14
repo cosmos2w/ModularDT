@@ -278,7 +278,12 @@ def _check_observation_binding(provider, fit):
             raise ValueError('The active reader has no physical observation binding.')
         from .factual_response import FactualResponsePolicy
 
-        policy = FactualResponsePolicy(**settings)
+        if "reconstruction_epochs" in settings:
+            from .protected_response import ProtectedResponsePolicy
+
+            policy = ProtectedResponsePolicy(**settings)
+        else:
+            policy = FactualResponsePolicy(**settings)
         active = factory(sample_count=policy.sample_count, seed=policy.seed)
         provider.factual_observations = active
     identity = getattr(active, 'identity_payload', None)

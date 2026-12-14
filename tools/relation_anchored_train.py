@@ -186,7 +186,7 @@ def configure_observation_execution(recipe):
 
 
 def build(recipe, *, device, response_scales=None, saved_adapter_state=None, saved_normalization_source=None,
-          resume_payload=None):
+          resume_payload=None, factual_readers=None):
     """Dispatch supported adapters while preserving their saved recipe schemas."""
     if recipe.get("factual_response") is not None and recipe.get("supported_response") is not None:
         raise ValueError("Select one factual supervision policy.")
@@ -240,11 +240,16 @@ def build(recipe, *, device, response_scales=None, saved_adapter_state=None, sav
                 from channelthermal.training.thermal_field_response import build_thermal_factual_task as factory
             elif recipe.get("dataset") == "wind":
                 from windfarm.training.field_response import build_wind_factual_task as factory
+            elif isinstance(recipe.get("dataset"), str) and recipe["dataset"] in (factual_readers or {}):
+                factory = factual_readers[recipe["dataset"]]
             else:
                 raise ValueError("Provide a native task with a factual observation binding.")
             model, provider = factory(recipe, device=device, resume_payload=resume_payload)
             configure_native_retention(provider, recipe.get("execution_config", {}).get("native_retention_fraction", 0.0))
-            return attach_factual_response(model, provider, recipe["factual_response"])
+            settings = recipe["factual_response"]
+            if "reconstruction_epochs" in settings:
+                return attach_factual_response(model, provider, settings, engine_config=engine_for(recipe, device=device).config)
+            return attach_factual_response(model, provider, settings)
         if recipe.get("dataset") == "wind":
             from windfarm.training.field_response import build_wind_field_response_task
             model, provider = build_wind_field_response_task(recipe, device=device, resume_payload=resume_payload)
@@ -509,7 +514,7 @@ def engine_for(recipe, *, device, execution_horizon=None):
         field_metric=policy.get("field_metric", "field_score")))
 
 
-def main(argv=None):
+def main(argv=None, *, factual_readers=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("inspect", "fit", "evaluate"))
     parser.add_argument("--recipe", type=Path, required=True)
@@ -638,6 +643,8 @@ def main(argv=None):
             native_identity = source_payload["experiment_identity"]["provider_identity"]
             options["saved_adapter_state"] = native_identity["adapter_state"]
             options["saved_normalization_source"] = native_identity["source_binding"]["normalization_source"]
+    if factual_readers:
+        options["factual_readers"] = factual_readers
     model, provider = build(recipe, device=args.device, **options)
     if args.native_pair_calibration_input:
         provider.native_pair_calibration_input = str(args.native_pair_calibration_input.expanduser().resolve())

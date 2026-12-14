@@ -1,5 +1,7 @@
 # Adaptive factual field training
 
+For the shared fixed reconstruction prefix and independent operating and structural draws, use [One predictor for physical fields and measured changes](Protected_Factual_Field_Training.md). The single-pool policy described below remains available for existing adaptive runs.
+
 Two scenes can describe the same equipment operated at two settings. Predict the full physical fields in both scenes with the same model. Compare the signed change at locations where the recorded observations have the same physical meaning. Continue native reconstruction on each case throughout training. An unchanged measured field is useful evidence. An unmeasured change supplies no target.
 
 ## Use an existing case

@@ -433,13 +433,13 @@ def factual_binding(self, *, sample_count, seed):
     deck = build_train_deck(self, sample_count=sample_count, seed=seed)
     support = self.recipe.get('factual_pair_support', 'operating')
     extension = {}
-    if support == 'measured_joint_layout_and_heat':
+    if support in ('measured_joint_layout_and_heat', 'auto'):
         from honf_runtime.supported_response_estimator import discover_joint_pairs
         from honf_runtime.supported_response_task import semantic_json_digest
 
         joint = discover_joint_pairs(deck['inputs'], position_columns=('member_x', 'member_y'),
                                      load_columns=('member_heat_power',))
-        if not joint:
+        if not joint and support != 'auto':
             raise ValueError('No compatible measured TRAIN layout-and-heat changes.')
         deck['factual_examples'].extend(joint)
         extension = dict(pair_support=support, joint_pairs=len(joint),
@@ -448,6 +448,7 @@ def factual_binding(self, *, sample_count, seed):
     elif support != 'operating':
         raise ValueError(f'Unknown Thermal factual pair support: {support}')
     binding = ThermalSupportedResponseBinding(self, deck)
+    binding.structural_families = ('measured_joint_layout_and_load',)
     binding.native_views = (0, 1)
     binding.native_view_names = ('full', 'restricted')
     previous = binding.identity_payload

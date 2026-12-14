@@ -1,0 +1,497 @@
+"""Fixed native prefix, then separately sampled factual changes on one AdamW update."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from itertools import combinations
+from types import MethodType
+import copy
+import json
+import math
+
+import torch
+
+from .factual_response import _flat, signed_change_sum
+from .supported_response_objective import _fields
+from .supported_response_task import SupportedResponseSampler
+
+
+@dataclass(frozen=True)
+class ProtectedResponsePolicy:
+    reconstruction_epochs: int
+    enabled: bool = True
+    seed: int = 19019
+    sample_count: int = 128
+    cycle_length: int = 15
+    extra_operating: int = 4
+    structural: int = 5
+    ramp_epochs: int = 40
+    maximum_gradient_ratio: float = .2
+    norm_decay: float = .95
+
+    def __post_init__(self):
+        for name in ("reconstruction_epochs", "seed", "extra_operating", "structural",
+                     "sample_count", "cycle_length", "ramp_epochs"):
+            value = getattr(self, name)
+            if type(value) is not int or value < int(name in ("sample_count", "cycle_length", "ramp_epochs")):
+                raise ValueError(f"Invalid {name} for factual supervision.")
+        if self.structural + self.extra_operating > self.cycle_length:
+            raise ValueError("At most one extra pair is allowed per native update.")
+        if (type(self.enabled) is not bool or not 0 < self.maximum_gradient_ratio < 1
+                or not 0 <= self.norm_decay < 1):
+            raise ValueError("Invalid factual supervision settings.")
+
+    def cycle(self):
+        """Space structural slots first, then distribute extra operating draws in the gaps."""
+        slots = [None] * self.cycle_length
+        for i in range(self.structural):
+            slots[i * self.cycle_length // self.structural] = "structural"
+        gaps = [j for j, label in enumerate(slots) if label is None]
+        for i in range(self.extra_operating):
+            slots[gaps[i * len(gaps) // self.extra_operating]] = "operating"
+        return tuple(slots)
+
+
+BRANCHES = ("operating", "structural")
+LOSSES = {name: f"factual_response/{name}_change" for name in BRANCHES}
+
+
+def declared_train_pairs(inputs, changes):
+    """Discover pairs for readers exposing ordinary named input conditions.
+
+    A branch lists the conditions that must differ. Everything else is held
+    fixed. Supply canonical input values, including any comparison frame.
+    More specialized readers can supply their own measured pairs instead.
+    """
+    if not changes or set(changes) - set(BRANCHES):
+        raise ValueError("Declare operating or structural input changes.")
+    keys = sorted(inputs)
+    if not keys:
+        return []
+    columns = set(inputs[keys[0]]["conditions"])
+    values = {}
+    for key in keys:
+        row = inputs[key]
+        if row.get("source_partition") != "train" or set(row["conditions"]) != columns:
+            raise ValueError("Declare the same complete physical conditions for every TRAIN scene.")
+        values[key] = {k: json.dumps(v, sort_keys=True, allow_nan=False)
+                       for k, v in row["conditions"].items()}
+    pairs = []
+    for branch in BRANCHES:
+        if branch not in changes:
+            continue
+        changed = changes[branch]
+        if (not isinstance(changed, (list, tuple)) or not changed or len(set(changed)) != len(changed)
+                or not set(changed) <= columns):
+            raise ValueError(f"Invalid changed conditions for {branch}.")
+        fixed = sorted(columns - set(changed))
+        strata = {}
+        for key in keys:
+            strata.setdefault(tuple(values[key][k] for k in fixed), []).append(key)
+        for index, members in enumerate(strata.values()):
+            for first, second in combinations(members, 2):
+                if all(values[first][k] != values[second][k] for k in changed):
+                    pairs.append(dict(id=json.dumps([branch, first, second]), left=first, right=second,
+                                      group_id=f"{branch}_{index}", source_kind="observed",
+                                      action_family=branch, changed_inputs=list(changed), held_inputs=fixed))
+    return pairs
+
+
+def train_field_scales(observations):
+    """Streaming population standard deviations on original valid physical mass.
+
+    For readers without fitted native scales. Each block is a single named field
+    of one native TRAIN scene. Weights specify its intended population measure.
+    """
+    moments = {}
+    for block in observations:
+        if block["source_partition"] != "train":
+            raise ValueError("Only native TRAIN observations can determine field scales.")
+        name, unit = block["name"], block["unit"]
+        values = torch.as_tensor(block["values"], dtype=torch.float64).detach()
+        masses = torch.as_tensor(block["masses"], dtype=torch.float64, device=values.device).detach()
+        if (values.shape != masses.shape or not torch.isfinite(masses).all() or (masses < 0).any()):
+            raise ValueError(f"Invalid native physical masses for {name}.")
+        valid = masses > 0
+        if not valid.any():
+            continue
+        x, w = values[valid], masses[valid]
+        if not torch.isfinite(x).all():
+            raise ValueError(f"Nonfinite TRAIN observations for {name}.")
+        mass = float(w.sum())
+        mean = float((x * w).sum()) / mass
+        centered = float(((x - mean).square() * w).sum())
+        prior_unit, size, center, total = moments.get(name, (unit, 0., 0., 0.))
+        if prior_unit != unit:
+            raise ValueError(f"Inconsistent TRAIN units for {name}.")
+        delta = mean - center
+        moments[name] = (unit, size + mass, center + delta * mass / (size + mass),
+                         total + centered + delta ** 2 * size * mass / (size + mass))
+    return {key: (unit, math.sqrt(total / size)) for key, (unit, size, _, total) in moments.items()}
+
+
+def _field_plan(binding):
+    """Resolve the native TRAIN scales once for any combination of physical fields."""
+    definitions = {}
+    fields = (*binding.fields, *getattr(binding, "additional_factual_fields", ()))
+    inferred = {}
+    if any("scale" not in f and "train_std" not in f for f in fields):
+        inferred = train_field_scales(binding.train_observations())
+    for item in fields:
+        name = item["name"]
+        if not name or name in definitions or not item.get("unit"):
+            raise ValueError("Each physical field requires a unique name and a unit.")
+        if "scale" in item or "train_std" in item:
+            source = "scale" if "scale" in item else "train_std"
+            scale = float(item[source])
+        else:
+            if name not in inferred or inferred[name][0] != item["unit"]:
+                raise ValueError(f"No matching TRAIN observations for {name}.")
+            source, scale = "native_train_observations", inferred[name][1]
+        weight = float(item.get("weight", 1.))
+        floor = float(item.get("resolution_floor", scale * torch.finfo(torch.float32).eps))
+        if not (0 < scale < math.inf and 0 <= weight < math.inf and 0 <= floor < math.inf):
+            raise ValueError(f"Invalid TRAIN scale, weight or resolution for {name}.")
+        definitions[name] = dict(unit=item["unit"], scale=scale, weight=weight,
+                                 resolution_floor=floor, source=source)
+    return definitions
+
+
+def _normalized_observations(example, fields):
+    observations = []
+    for observation in _fields(example):
+        spec = fields[observation["name"]]
+        row = dict(observation)
+        for key in ("unit", "scale", "weight", "resolution_floor"):
+            if key in row and row[key] != spec[key]:
+                raise ValueError(f"Observation changed {key} for {row['name']}.")
+            row[key] = spec[key]
+        observations.append(row)
+    return dict(observations=observations, source_kind=example.get("source_kind", "observed"))
+
+
+def _prepare_pools(binding, policy, config):
+    inputs = binding.deck["inputs"]
+    if not inputs or any(row.get("source_partition") != "train" for row in inputs.values()):
+        raise ValueError("Factual supervision requires the native TRAIN inputs only.")
+    records = {}
+    pools = {name: [] for name in BRANCHES}
+    pairs = binding.deck.get("factual_examples")
+    if pairs is None:
+        pairs = declared_train_pairs(inputs, binding.deck["changes"])
+    for pair in pairs:
+        key = str(pair["id"])
+        left, right = pair["left"], pair["right"]
+        if (key in records or pair.get("source_kind") != "observed" or left == right or
+                left not in inputs or right not in inputs):
+            raise ValueError("Use distinct measured TRAIN pairs with unique identities.")
+        family = pair["action_family"]
+        if family in BRANCHES:
+            branch = family
+        elif family in getattr(binding, "structural_families", ()):
+            branch = "structural"
+        elif family == inputs[left]["action_name"] == inputs[right]["action_name"]:
+            branch = "operating"
+        else:
+            raise ValueError(f"Undeclared physical change family {family!r}.")
+        records[key] = pair
+        pools[branch].append(pair)
+    cycle = policy.cycle()
+    updates = math.ceil(len(inputs) / config.effective_cases)
+    active_updates = (config.total_epochs - policy.reconstruction_epochs) * updates
+    if active_updates <= 0:
+        raise ValueError("The native prefix must leave time for factual training.")
+    periods, tail = divmod(active_updates, len(cycle))
+    budget = {}
+    for name, pool in pools.items():
+        scenes = {pair[k] for pair in pool for k in ("left", "right")}
+        draws = periods * cycle.count(name) + cycle[:tail].count(name)
+        if name == "operating":
+            draws += active_updates
+        budget[name] = dict(pairs=len(pool), groups=len({str(pair["group_id"]) for pair in pool}),
+                            scenes=len(scenes), draws=draws if pool else 0,
+                            families=sorted({pair["action_family"] for pair in pool}))
+    return records, pools, dict(train_scenes=len(inputs), updates_per_epoch=updates,
+        response_epochs=config.total_epochs - policy.reconstruction_epochs,
+        second_pair_cycle=list(cycle), branches=budget)
+
+
+def _branch_gradient(model, binding, records, parameters, fields, epoch, stats):
+    # Release each graph before evaluating another scene pair. The common denominator
+    # is known only after observing the masks for all pairs of this branch.
+    gradient = None
+    numerator = denominator = 0.
+    for record in records:
+        example = binding.example(model, record, epoch=epoch)
+        value, weight, supported, resolved = signed_change_sum(
+            _normalized_observations(example, fields), binding.native_views)
+        stats["pairs"] += 1
+        stats["supported"] += supported
+        stats["resolved"] += resolved
+        for key in ("neural_queries", "scene_preparations", "common_positions"):
+            stats[key] += example.get("work_counts", {}).get(key, 0)
+        del example
+        if not weight:
+            continue
+        if not torch.isfinite(value.detach()):
+            raise FloatingPointError("Nonfinite factual loss on common support.")
+        part = torch.autograd.grad(value, parameters, allow_unused=True)
+        flat = _flat(part, parameters)
+        if gradient is None:
+            gradient = flat
+        else:
+            gradient.add_(flat)
+        numerator += float(value.detach())
+        denominator += weight
+        del value, part, flat
+    stats["valid_weight"] += denominator
+    if gradient is None:
+        return None, 0.
+    return gradient.div_(denominator), numerator / denominator
+
+
+def _cosine(first, second, norm_product):
+    return max(-1., min(1., float(first @ second) / norm_product)) if norm_product else 0.
+
+
+def bounded_gradients(native, gradients, recent, policy, epoch):
+    """Limit the combined vector, including when branch gradients reinforce each other."""
+    nf = float(native.norm())
+    ramp = min(1., (epoch - policy.reconstruction_epochs) / policy.ramp_epochs)
+    limit = nf * policy.maximum_gradient_ratio * ramp
+    norms = {k: float(g.norm()) for k, g in gradients.items()}
+    if not all(map(math.isfinite, (nf, *norms.values()))):
+        raise FloatingPointError("Nonfinite factual or reconstruction gradient.")
+    ratios, cosines = {}, {}
+    for name, g in gradients.items():
+        norm = norms[name]
+        previous = recent[name]
+        recent[name] = (norm if previous is None else
+                        policy.norm_decay * previous + (1 - policy.norm_decay) * norm)
+        cosines[name] = _cosine(native, g, nf * norm)
+        ratios[name] = (limit * (1 + min(0., cosines[name])) /
+                        max(norm, recent[name])) if norm else 0.
+    alignment = None
+    if "operating" in gradients and "structural" in gradients:
+        alignment = _cosine(gradients["operating"], gradients["structural"],
+                            norms["operating"] * norms["structural"])
+        if norms["structural"]:
+            cap = ratios["operating"] * norms["operating"] / norms["structural"]
+            ratios["structural"] = min(cap, ratios["structural"]) * (1 + min(0., alignment))
+    addition = torch.zeros_like(native)
+    for name, gradient in gradients.items():
+        addition.add_(gradient, alpha=ratios[name])
+    total = float(addition.norm())
+    if total > limit:
+        factor = limit / total
+        addition.mul_(factor)
+        ratios = {k: v * factor for k, v in ratios.items()}
+    return addition, ratios, norms, cosines, alignment
+
+
+_BRANCH_STATS = {
+    "pairs": "Measured draws, including those without positive common mass",
+    "supported": "Positive-weight pair-field comparisons with valid physical observations",
+    "resolved": "Supported field changes above the physical resolution floor",
+    "valid_weight": "Sum of supported native field weights before branch averaging",
+    "neural_queries": "Total auxiliary neural queries",
+    "scene_preparations": "Total auxiliary scene preparations",
+    "common_positions": "Total auxiliary common physical locations",
+    "observed": "Native updates with a supported branch mean",
+    "raw_loss": "Sum of branch means before coefficient weighting",
+    "raw_norm": "Sum of gradient norms before response weighting",
+    "cosine": "Sum of native and raw branch cosines, zero for zero norms",
+    "conflicts": "Negative native and branch gradient alignments",
+    "coefficient": "Sum of detached branch coefficients",
+    "bounded_norm": "Sum of applied branch norms before joint clipping",
+    "clipped_norm": "Sum of applied branch norms after joint clipping",
+    "displacement_dot": "Sum of raw branch gradient dot actual AdamW displacement",
+    "ascent": "Updates with positive raw branch gradient dot actual displacement",
+}
+_JOINT_STATS = {
+    "native_norm": "Sum of native gradient norms during active supervision",
+    "native_displacement_dot": "Sum of native gradient dot actual AdamW displacement during supervision",
+    "native_ascent": "Active updates with positive native gradient dot actual displacement",
+    "clipped": "Active updates with global clipping",
+    "applied_ratio": "Sum of combined response to native norm ratios before clipping",
+    "joint": "Updates observing both branches",
+    "joint_cosine": "Sum of operating and structural cosines on joint updates",
+    "joint_conflicts": "Joint updates with negative operating and structural cosine",
+    "joint_operating_ascent": "Joint updates with positive operating gradient dot actual AdamW displacement",
+    "joint_structural_dominates": "Joint updates with larger structural than operating absolute weighted displacement projection",
+}
+
+
+def attach_protected_response(model, provider, settings, *, engine_config):
+    policy = ProtectedResponsePolicy(**settings)
+    if not policy.enabled:
+        return model, provider
+    if (getattr(provider, "auxiliary_loss_names", ()) or
+            callable(getattr(provider, "auxiliary_update_terms", None))):
+        raise ValueError("Use a native provider without other auxiliary losses.")
+    binding = provider.factual_binding(sample_count=policy.sample_count, seed=policy.seed)
+    records, pools, plan = _prepare_pools(binding, policy, engine_config)
+    fields = _field_plan(binding) if records else {}
+    cycle = plan["second_pair_cycle"]
+    native_identity = provider.identity_payload
+    identity = dict(policy=asdict(policy), binding=binding.identity_payload(), fields=fields,
+                    pairs=len(records), **plan)
+
+    def identity_payload(self):
+        return {**native_identity(), "factual_response": copy.deepcopy(identity)}
+
+    provider.identity_payload = MethodType(identity_payload, provider)
+    if not records:
+        return model, provider
+    native_state = getattr(provider, "training_state_dict", dict)
+    load_native = getattr(provider, "load_training_state_dict", None)
+    native_columns = tuple(provider.training_history_columns())
+    native_definitions = getattr(provider, "training_column_definitions", dict)
+    native_metadata = provider.loss_metadata
+    native_before = getattr(provider, "before_optimizer_step", None)
+    native_after = getattr(provider, "after_optimizer_step", None)
+    native_complete = getattr(provider, "completed_training_epoch", None)
+
+    def make_samplers(saved=None):
+        return {name: SupportedResponseSampler(pools[name], seed=policy.seed + index,
+                    state=saved[name] if saved is not None else None)
+                for index, name in enumerate(BRANCHES) if pools[name]}
+
+    samplers = make_samplers()
+    active_updates = 0
+    recent = dict.fromkeys(samplers)
+    stats = {name: dict.fromkeys(_BRANCH_STATS, 0.) for name in samplers}
+    joint = dict.fromkeys(_JOINT_STATS, 0.)
+    probe = None
+    provider.auxiliary_loss_names = tuple(LOSSES[k] for k in samplers)
+    provider.factual_observations = binding
+
+    def training_state_dict(self):
+        return dict(native=native_state(), factual_response=dict(active_updates=active_updates,
+            recent_norm=dict(recent), samplers={k: v.state_dict() for k, v in samplers.items()}))
+
+    def load_training_state_dict(self, saved):
+        nonlocal active_updates, samplers
+        restored = saved["factual_response"]
+        count = restored["active_updates"]
+        if (type(count) is not int or count < 0 or set(restored["samplers"]) != set(samplers)
+                or set(restored["recent_norm"]) != set(samplers)):
+            raise ValueError("Invalid response stream state.")
+        samplers = make_samplers(restored["samplers"])
+        periods, tail = divmod(count, len(cycle))
+        for k, stream in samplers.items():
+            expected = periods * cycle.count(k) + cycle[:tail].count(k) + (count if k == "operating" else 0)
+            if stream.draws != expected:
+                raise ValueError(f"Saved {k} draws do not match the continuous cycle.")
+        if load_native:
+            load_native(saved["native"])
+        active_updates = count
+        recent.update(restored["recent_norm"])
+
+    def before_optimizer_step(self, current_model, optimizer, losses, work, *, epoch, update_index):
+        nonlocal active_updates, probe
+        if native_before:
+            native_before(current_model, optimizer, losses, work, epoch=epoch, update_index=update_index)
+        losses.update(dict.fromkeys(self.auxiliary_loss_names, 0.))
+        if epoch <= policy.reconstruction_epochs:
+            return
+        parameters = tuple(p for group in optimizer.param_groups for p in group["params"] if p.requires_grad)
+        native = _flat((p.grad for p in parameters), parameters)
+        extra = cycle[active_updates % len(cycle)]
+        gradients, means = {}, {}
+        for name, sampler in samplers.items():
+            count = int(name == "operating") + int(name == extra)
+            if not count:
+                continue
+            selected = [records[key] for key in sampler.draw(count)]
+            gradient, mean = _branch_gradient(current_model, binding, selected, parameters, fields, epoch, stats[name])
+            if gradient is not None:
+                gradients[name], means[name] = gradient, mean
+        addition, coefficients, norms, cosines, alignment = bounded_gradients(
+            native, gradients, recent, policy, epoch)
+        nf = float(native.norm())
+        joint["native_norm"] += nf
+        joint["applied_ratio"] += float(addition.norm()) / nf if nf else 0.
+        if alignment is not None:
+            joint["joint"] += 1
+            joint["joint_cosine"] += alignment
+            joint["joint_conflicts"] += int(alignment < 0)
+        for name, coefficient in coefficients.items():
+            losses[LOSSES[name]] = means[name] * coefficient
+            row = stats[name]
+            row["observed"] += 1
+            row["raw_loss"] += means[name]
+            row["raw_norm"] += norms[name]
+            row["cosine"] += cosines[name]
+            row["conflicts"] += int(cosines[name] < 0)
+            row["coefficient"] += coefficient
+            row["bounded_norm"] += norms[name] * coefficient
+        for p, chunk in zip(parameters, addition.split([p.numel() for p in parameters])):
+            if p.grad is not None:
+                p.grad.add_(chunk.view_as(p))
+            elif torch.count_nonzero(chunk):
+                p.grad = chunk.view_as(p).clone()
+        probe = (parameters, _flat(parameters, parameters), native, gradients, coefficients, norms)
+        active_updates += 1
+
+    def after_optimizer_step(self, current_model, optimizer, norm, *, epoch, update_index):
+        nonlocal probe
+        if probe is not None:
+            parameters, before, native, gradients, coefficients, norms = probe
+            movement = _flat(parameters, parameters) - before
+            factor = min(1., engine_config.gradient_clip / (float(norm) + 1.e-6))
+            joint["clipped"] += int(factor < 1.)
+            dot = float(native @ movement)
+            joint["native_displacement_dot"] += dot
+            joint["native_ascent"] += int(dot > 0)
+            impacts = {}
+            for name, gradient in gradients.items():
+                dot = float(gradient @ movement)
+                stats[name]["clipped_norm"] += norms[name] * coefficients[name] * factor
+                stats[name]["displacement_dot"] += dot
+                stats[name]["ascent"] += int(dot > 0)
+                impacts[name] = abs(coefficients[name] * dot)
+                if name == "operating" and len(gradients) == 2:
+                    joint["joint_operating_ascent"] += int(dot > 0)
+            if len(gradients) == 2:
+                joint["joint_structural_dominates"] += int(impacts["structural"] > impacts["operating"])
+            probe = None
+        if native_after:
+            native_after(current_model, optimizer, norm, epoch=epoch, update_index=update_index)
+
+    def measurements():
+        for name, row in stats.items():
+            for key, description in _BRANCH_STATS.items():
+                yield f"factual_{name}_{key}", f"{name.capitalize()} — {description}", row[key]
+        for key, description in _JOINT_STATS.items():
+            yield f"factual_{key}", description, joint[key]
+
+    def completed_training_epoch(self, current_model, engine, epoch, output, row):
+        if native_complete:
+            native_complete(current_model, engine, epoch, output, row)
+        row["work_counts"].update({key: value for key, _, value in measurements()})
+        for values in (*stats.values(), joint):
+            values.update(dict.fromkeys(values, 0.))
+
+    def training_history_columns(self):
+        return (*native_columns, *("train_losses." + name for name in self.auxiliary_loss_names),
+                *("work_counts." + key for key, _, _ in measurements()))
+
+    def training_column_definitions(self):
+        definitions = dict(native_definitions())
+        definitions["work_counts.gradient_norm"] = dict(dtype="float", unit="1",
+            meaning="Sum of actual optimizer gradient norms before joint clipping")
+        for key, meaning, _ in measurements():
+            definitions["work_counts." + key] = dict(dtype="float", unit="1", meaning=meaning)
+        return definitions
+
+    def loss_metadata(self):
+        return {**native_metadata(), **{LOSSES[k]: dict(panel="physics", label=f"{k} signed change",
+            unit="scaled squared error", formula="Squared signed-change residual on common physical support",
+            weight="Detached bounded coefficient times the valid field-weighted branch mean",
+            reduction="Mean over native updates including inactive zeros") for k in samplers}}
+
+    for method in (training_state_dict, load_training_state_dict, before_optimizer_step,
+                   after_optimizer_step, completed_training_epoch, training_history_columns,
+                   training_column_definitions, loss_metadata):
+        setattr(provider, method.__name__, MethodType(method, provider))
+    return model, provider

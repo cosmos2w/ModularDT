@@ -68,7 +68,7 @@ def thermal_input_records(data_path, case_ids):
     return records
 
 
-def wind_input_records(view, row_indices):
+def wind_input_records(view, row_indices, *, source_partition=None):
     """Expose native original members and direction categories in their saved frame."""
     records = {}
     for native_key in map(int, row_indices):
@@ -106,7 +106,100 @@ def wind_input_records(view, row_indices):
             input_provenance=dict(case=str(metadata['case'][native_key]), layout_index=layout,
                 wind_direction_deg=direction, original_turbine_xy_D=xy.tolist(),
                 interpretation='direction control and its recorded input representation; no Earth-fixed transform'))
+        if source_partition is not None:
+            records[key]['source_partition'] = str(source_partition)
     return records
+
+
+_WIND_WHOLE_LAYOUT_FAMILY = 'measured_whole_layout'
+_WIND_SUPPORT_CONTROLS = tuple(f'support_{edge}_{axis}_D' for edge in ('lower', 'upper') for axis in 'xyz')
+
+
+def _wind_whole_layout_support(left, right):
+    """Check prescribed inputs and return their common saved centre box in m.
+
+    A shared direction category gives the two saved position and vector frames
+    the same declared meaning. Independent layouts may have different turbine
+    counts and represented domains; neither turbine slots nor full domains are
+    equated. No physical output values enter this check.
+    """
+    if (left['assembly_id'] == right['assembly_id'] or left['group_id'] == right['group_id']
+            or left['action_value'] != right['action_value']
+            or left['compatibility'] != right['compatibility']
+            or left['record_columns'] != right['record_columns']
+            or left['record_units'] != right['record_units']
+            or left['numeric_control_names'] != right['numeric_control_names']
+            or left['numeric_control_units'] != right['numeric_control_units']):
+        return None
+    members = [np.asarray(row['records'], dtype=np.float64) for row in (left, right)]
+    columns = ('member_x_D', 'member_y_D', 'member_z_D', 'rotor_radius_D', 'hub_height_D')
+    if (tuple(left['record_columns']) != columns or tuple(left['record_units']) != ('D',) * 5
+            or any(values.ndim != 2 or values.shape[1] != 5 or not len(values)
+                   or not np.isfinite(values).all() for values in members)
+            or sorted(map(tuple, members[0])) == sorted(map(tuple, members[1]))):
+        return None
+    if any(not np.all(values[:, 2:] == members[0][0, 2:]) for values in members):
+        return None
+    controls = [dict(zip(row['numeric_control_names'], row['numeric_controls'])) for row in (left, right)]
+    if (any(not set(_WIND_SUPPORT_CONTROLS) <= set(row) for row in controls)
+            or any(not np.isfinite(list(row.values())).all() for row in controls)):
+        return None
+    fixed = set(controls[0]) - set(_WIND_SUPPORT_CONTROLS)
+    if any(controls[0][name] != controls[1][name] for name in fixed):
+        return None
+    diameter = float(controls[0]['diameter_m'])
+    if diameter <= 0:
+        return None
+    bounds = [np.asarray([[row[f'support_{edge}_{axis}_D'] for axis in 'xyz']
+                         for edge in ('lower', 'upper')], dtype=np.float64) * diameter for row in controls]
+    lower, upper = np.maximum(bounds[0][0], bounds[1][0]), np.minimum(bounds[0][1], bounds[1][1])
+    if any(np.any(value[1] <= value[0]) for value in bounds) or np.any(upper <= lower):
+        return None
+    return dict(lower=lower.tolist(), upper=upper.tolist())
+
+
+def wind_whole_layout_pairs(inputs, *, source_partition='train'):
+    """Select measured different-layout pairs from prescribed inputs only.
+
+    Numeric source-row ordering and disjoint adjacency within each exact wind
+    direction preserve the historical 210 TRAIN420 candidates. The same rule
+    can freeze a smaller TRAIN or validation panel without reading fields.
+    Each pair is a separate sampling group, not an independent physical unit.
+    """
+    by_direction = {}
+    for key in sorted(inputs, key=lambda key: int(inputs[key]['native_key'])):
+        row = inputs[key]
+        if row.get('source_partition', source_partition) != source_partition:
+            raise ValueError('Whole-layout alternatives must stay within their declared source partition.')
+        direction = float(row['action_value'])
+        if not np.isfinite(direction):
+            raise ValueError('Whole-layout alternatives need finite saved direction categories.')
+        by_direction.setdefault(direction, []).append(key)
+    pairs = []
+    for direction, keys in sorted(by_direction.items()):
+        for first, second in zip(keys[::2], keys[1::2]):
+            left, right = inputs[first], inputs[second]
+            support = _wind_whole_layout_support(left, right)
+            if support is None:
+                continue
+            changed = ['original turbine coordinates in saved relative frame']
+            if len(left['records']) != len(right['records']):
+                changed.append('turbine count')
+            if any(left['numeric_controls'][left['numeric_control_names'].index(name)] !=
+                   right['numeric_controls'][right['numeric_control_names'].index(name)]
+                   for name in _WIND_SUPPORT_CONTROLS):
+                changed.append('native support bounds in saved relative frame')
+            pairs.append(dict(id=f'measured_whole_layout_{first}_to_{second}', left=first, right=second,
+                source_kind='observed', source_partition=source_partition,
+                group_id=f'wind_whole_layout_pair_{first}_to_{second}',
+                endpoint_groups=[left['group_id'], right['group_id']], action_family=_WIND_WHOLE_LAYOUT_FAMILY,
+                direction_category_deg=direction, turbine_counts=[len(left['records']), len(right['records'])],
+                changed_inputs=changed, held_inputs=['wind direction category', 'rotor/hub parameters',
+                    'reference wind speed', 'saved downstream/crosswind/vertical coordinate and velocity-component frame',
+                    'native velocity units and interpolation definition'],
+                common_centre_bounds_m=support, reliability=1.,
+                interpretation='measured independently generated whole layouts; no individual turbine correspondence or isolated edit'))
+    return pairs
 
 
 def _fields(names, units, scales, weights):
@@ -462,15 +555,22 @@ class WindSupportedResponseBinding(_SupportedBinding):
         normalizer = provider.adapter.normalizer
         scales = np.asarray(normalizer.safe_std, dtype=np.float64) * float(normalizer.u_ref_mps)
         self.fields = _fields(('Ux', 'Uy', 'Uz'), ('m/s',) * 3, scales, (1 / 3,) * 3)
+        if self.deck.get('factual_pair_support') == _WIND_WHOLE_LAYOUT_FAMILY:
+            self.structural_families = (_WIND_WHOLE_LAYOUT_FAMILY,)
 
     def observation_identity(self):
-        return dict(frame='saved wind-relative downstream/crosswind/vertical', units='m',
+        identity = dict(frame='saved wind-relative downstream/crosswind/vertical', units='m',
             query='symmetric native-centre populations inside both represented centre boxes',
             absolute_support='own finite fields on this declared common centre-box observation domain',
             change_support='same supplied relative-frame positions, separately interpolated in each source',
             measure='physical cell-centre quadrature divided by fixed valid population total, separately per channel',
             sample_per_source_list=self.sample_count,
             interpretation='direction-category response; no Earth-fixed transformation or isolated turbine displacement')
+        if self.deck.get('factual_pair_support') == _WIND_WHOLE_LAYOUT_FAMILY:
+            identity.update(whole_layout_support='same direction category, different original layouts, common centre-box positions',
+                whole_layout_changed_inputs='original turbine positions, turbine count when different, saved support bounds when different',
+                interpretation='measured operating-category and whole-layout changes; no Earth-fixed transformation or isolated turbine displacement')
+        return identity
 
     def observe_at(self, case_ids, coordinates):
         from windfarm.training.field_response import _native_stencils
@@ -493,10 +593,12 @@ class WindSupportedResponseBinding(_SupportedBinding):
         from windfarm.training.observation_response import _common_positions
         ids = (str(record['left']), str(record['right']))
         runs = [self.provider.view.volume.run(int(key)) for key in ids]
-        # Pair discovery uses real same-layout direction categories. The old
-        # same-direction-only training admission is intentionally not reused.
         left, right = [self.inputs[key] for key in ids]
-        if left['assembly_id'] != right['assembly_id'] or left['action_value'] == right['action_value']:
+        if record.get('action_family') == _WIND_WHOLE_LAYOUT_FAMILY:
+            if (self.deck.get('factual_pair_support') != _WIND_WHOLE_LAYOUT_FAMILY
+                    or _wind_whole_layout_support(left, right) is None):
+                raise ValueError('Measured Wind whole-layout examples require opt-in, compatible different layouts and one direction category.')
+        elif left['assembly_id'] != right['assembly_id'] or left['action_value'] == right['action_value']:
             raise ValueError('New Wind operating examples require one real layout and two original direction categories.')
         selected = []
         population_size = int(self.deck.get('population_size', 1024))
@@ -593,19 +695,32 @@ def build_supported_response_binding(provider, deck):
     return binding
 
 
-def build_train_deck(provider, *, sample_count=128, seed=19):
+def build_train_deck(provider, *, sample_count=128, seed=19, factual_pair_support='operating'):
     """Discover real alternatives using inputs only, before reading labels."""
     if hasattr(provider, 'training_case_ids'):
         inputs = thermal_input_records(provider.data_path, provider.training_case_ids)
         kind = 'thermal_native_physical_fields'
     elif hasattr(provider, 'train_rows'):
-        inputs = wind_input_records(provider.view, provider.train_rows)
+        if factual_pair_support in ('measured_whole_layout', 'auto'):
+            inputs = wind_input_records(provider.view, provider.train_rows, source_partition='train')
+        else:
+            inputs = wind_input_records(provider.view, provider.train_rows)
         kind = 'wind_native_saved_relative_velocity'
     else:
         raise ValueError('Provider has no existing native TRAIN input binding.')
+    if factual_pair_support not in ('operating', 'measured_whole_layout', 'auto'):
+        raise ValueError('Unknown factual pair support for the native TRAIN deck.')
+    if kind != 'wind_native_saved_relative_velocity' and factual_pair_support != 'operating':
+        raise ValueError('Whole-layout support requires its declared native Wind input binding.')
     pairs, repeats = discover_operating_pairs(inputs)
-    return dict(schema='supported_response_deck_v1', binding=kind, seed=int(seed), sample_count=int(sample_count),
+    deck = dict(schema='supported_response_deck_v1', binding=kind, seed=int(seed), sample_count=int(sample_count),
                 population_size=1024, inputs=inputs, factual_examples=pairs, repeated_input_examples=repeats,
                 estimated_examples=[], source_partitions=['train'],
                 limitations=['No member-attached comparison across independent layouts.',
                              'Finite operating changes do not supply a local Jacobian or a structural intervention.'])
+    if factual_pair_support in ('measured_whole_layout', 'auto'):
+        deck['factual_examples'].extend(wind_whole_layout_pairs(inputs))
+        deck['factual_pair_support'] = _WIND_WHOLE_LAYOUT_FAMILY
+        deck['requested_factual_pair_support'] = factual_pair_support
+        deck['limitations'].append('Whole-layout differences can also change turbine count and saved support; they do not isolate individual turbine edits.')
+    return deck
