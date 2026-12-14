@@ -1,6 +1,12 @@
 {
   "training_profile": "field_response",
   "factual_pair_support": "auto",
+  "field_runtime": {
+    "indexed_native": true,
+    "indexed_response": true,
+    "retention": 0.0,
+    "checkpoint_above_bytes": null
+  },
   "factual_response": {
     "reconstruction_epochs": 500,
     "seed": 19019,

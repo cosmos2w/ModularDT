@@ -1,6 +1,7 @@
 """The runtime controls optimizer work only and remains separate from scientific state."""
 from dataclasses import asdict
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,19 @@ from honf_runtime.field_execution import FieldExecution
 from honf_runtime.unified_training import TrainingEngine
 from tests.anchored_fixtures import _base_config
 from tests.test_unified_csv_recording import CsvToyProvider, _config_for_test
+
+
+def test_template_and_public_fresh_default_agree(tmp_path):
+    path = Path(__file__).parents[1] / "configs/examples/protected_factual_response.json"
+    template = json.loads(path.read_text())
+    fresh = FieldExecution.for_fit(None, tmp_path, resume=False)
+    assert asdict(fresh) == template["field_runtime"]
+    assert fresh.indexed_native and fresh.indexed_response
+    for case in ("thermal", "wind"):
+        runtime = FieldExecution(**json.loads(path.with_name(f"{case}_field_runtime.json").read_text()))
+        assert runtime.indexed_native and runtime.indexed_response
+        assert runtime.retention > 0 and runtime.checkpoint_above_bytes > 0
+    assert "field_runtime" not in template["factual_response"]
 
 
 @pytest.mark.parametrize("native,response", [(True, False), (False, True), (True, True), (False, False)])

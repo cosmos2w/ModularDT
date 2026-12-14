@@ -13,8 +13,8 @@ from .run_layout import RunLayout
 
 @dataclass(frozen=True)
 class FieldExecution:
-    indexed_native: bool = False
-    indexed_response: bool = False
+    indexed_native: bool = True
+    indexed_response: bool = True
     retention: float = 0.0
     checkpoint_above_bytes: int | None = None
 

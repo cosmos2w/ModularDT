@@ -76,7 +76,7 @@ Thermal compares unchanged geometry and heating under changed operating conditio
 
 The learned organization determines how many members each physical query can read. Measure actual query–member counts and costs at comparable training ages. A later model can read a smaller set even with identical scenes, sampling and decoder code.
 
-The public fit command accepts a separate JSON file for training execution. For example, this control uses 50% activation retention with a 24 GiB live allocation cutoff and standard indexing in both stages.
+Fresh protected fits use shared indexing and fused kernels by default on eligible readers, for both the native prefix and response-active epochs. The public fit command accepts a separate JSON file for training execution. Use the [Wind configuration](../../configs/examples/wind_field_runtime.json) or [Thermal configuration](../../configs/examples/thermal_field_runtime.json) for the measured memory profiles. For example, the following control disables the optimized reader in both stages while keeping Wind's 50% activation retention and 24 GiB live allocation cutoff.
 
 ```json
 {
