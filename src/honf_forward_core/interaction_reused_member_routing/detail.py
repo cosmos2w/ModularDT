@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .anchored import AnchoredMemberRoutingCore
+from .anchored import AnchoredMemberRoutingCore, _fused_reader
 from .primitives import build_joint_member_measure
 
 
@@ -128,7 +128,7 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
         return output, output, {}
 
     def _selected_member_values(self, prepared, query, qstates, role, batch, query_index, slot):
-        values, _ = super()._selected_member_values(prepared, query, qstates, role, batch, query_index, slot)
+        values = prepared.member_values_M if role == "M" else prepared.member_values_E
         rows = torch.stack((batch, query_index, slot), dim=-1)
         geometry = self._pair_geometry(prepared.scene, query, role, rows)
         relative = geometry[:, :self.coordinate_dim]
@@ -138,9 +138,15 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             gamma.extend((phase.sin(), phase.cos()))
         local = geometry[:, -self.coordinate_dim:]
         query_value = self.query_value[role](qstates)
-        message = F.silu(values + query_value[batch, query_index]
-                         + self.relative_value[role](torch.cat(gamma, dim=-1))
-                         + self.local_value[role](local))
+        if _fused_reader(values):
+            from .training_kernels import gather_add
+            message = F.silu(gather_add(values, query_value, batch, slot, query_index,
+                                        self.relative_value[role](torch.cat(gamma, dim=-1)),
+                                        self.local_value[role](local)))
+        else:
+            message = F.silu(values[batch, slot] + query_value[batch, query_index]
+                             + self.relative_value[role](torch.cat(gamma, dim=-1))
+                             + self.local_value[role](local))
         return message, {f"query_relative_value_pairs_{role}": slot.numel(),
                          f"query_value_projection_rows_{role}": query.batch_size * query.num_queries}
 

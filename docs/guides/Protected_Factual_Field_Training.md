@@ -71,3 +71,25 @@ The current and exponentially averaged branch gradient norms determine detached 
 ## Physical limits of the built-in declarations
 
 Thermal compares unchanged geometry and heating under changed operating conditions. For structural response it admits combined layout and heat changes at fixed controls and member count, on common valid fluid locations only. The native flow, temperature and flux scales are fitted on TRAIN. Wind uses the native TRAIN volume velocity scales for all three components. Same-direction whole layouts can differ in turbine positions, turbine count and represented domain. Their shared observation region is the intersection of the saved wind-relative centre boxes. Neither case supplies an isolated member intervention. Single-scene inference uses one native forward call with the chosen weights. No separately fitted correction is required by this training policy.
+
+## Optional acceleration for the anchored reader
+
+The learned organization determines how many members each physical query can read. Measure actual query–member counts and costs at comparable training ages. A later model can read a smaller set even with identical scenes, sampling and decoder code.
+
+For first-order training, scope the following runtime choices to the ordinary optimizer update, including the paired calculations and backward pass. The two context managers are independent. Indexing reuses the sorted query–member addresses across both views, and gathers scalar entries directly. CUDA FP32 readers with width 128 also use Triton to combine gathers with additions and to read already projected values without a second wide copy. The other widths and CPU readers use the native PyTorch arithmetic for the wide operations. The positive member set, normalization, gate and context for each view remain distinct.
+
+```python
+from honf_forward_core.interaction_reused_member_routing.anchored import (
+    anchored_decoder_execution,
+    anchored_training_execution,
+)
+
+with anchored_training_execution(runtime["indexed_training"]), anchored_decoder_execution(
+    runtime["retention"], checkpoint_above_bytes=runtime["checkpoint_above_bytes"]
+):
+    result = run_update(*args, **kwargs)
+```
+
+Here `run_update` is the trainer's existing update callable. Leave inference outside the scope. The defaults preserve the existing execution. A retention of 1 makes each tile eligible to keep its activations. At or above the configured live allocation threshold the next eligible tile uses backward recomputation instead. Allow room for a complete tile and its backward workspace above this threshold. Peak reserved memory can be substantially higher. The [paired execution tests](../../tests/test_anchored_training_execution.py) compare both views, gradients, counts, repeated addresses and actual optimizer displacement.
+
+For a new workload, replay the same state with the same sampled observations on one device. Verify FP32 component losses and optimizer displacement, complete-epoch time, peak reservation, then save and resume in a new process. Compare early dense and mature sparse work separately. Record changes to execution in segment runtime files and preserve prior segment records.

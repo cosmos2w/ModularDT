@@ -24,6 +24,7 @@ from .primitives import build_joint_member_measure, prior_weighted_scores, read_
 
 
 _decoder_execution = ContextVar("anchored_decoder_execution", default="checkpoint")
+_training_execution = ContextVar("anchored_training_execution", default=False)
 _retention_cutoff = ContextVar("anchored_retention_cutoff", default=None)
 _checkpoint_integer_plans = ContextVar("anchored_checkpoint_integer_plans", default=False)
 _MESSAGE_REUSE_MODES = ("coefficient_only", "receiver_specific")
@@ -33,6 +34,40 @@ _MESSAGE_COUNT_KEYS = (
     "query_receiver_message_value_pairs",
     "query_receiver_message_projection_rows",
 )
+
+
+@contextmanager
+def anchored_training_execution(enabled: bool = False):
+    """Opt into indexed reader operations and fused first-order CUDA FP32 training."""
+    if type(enabled) is not bool:
+        raise ValueError("Indexed training execution requires a boolean.")
+    token = _training_execution.set(enabled)
+    try:
+        yield
+    finally:
+        _training_execution.reset(token)
+
+
+def _sorted_union_inverse(ids: Tensor, size: int) -> tuple[Tensor, Tensor]:
+    """Rank only the occupied integer addresses, in the original sorted order."""
+    if size > 8 * ids.numel():
+        return torch.unique(ids, sorted=True, return_inverse=True)
+    present = torch.zeros(size, dtype=torch.bool, device=ids.device)
+    present.index_fill_(0, ids, True)
+    keys = present.nonzero(as_tuple=False).flatten()
+    ranks = ids.new_empty(size)
+    ranks.index_copy_(0, keys, torch.arange(keys.numel(), device=ids.device))
+    return keys, ranks[ids]
+
+
+def _gather_scalar(values: Tensor, indices: Tensor) -> Tensor:
+    # A single index dimension avoids general advanced-index sorting in backward.
+    return values.index_select(0, indices) if _training_execution.get() else values[indices]
+
+
+def _fused_reader(values: Tensor) -> bool:
+    return (_training_execution.get() and values.is_cuda and values.dtype == torch.float32
+            and values.shape[-1] == 128 and not torch.is_autocast_enabled())
 
 
 @contextmanager
@@ -1109,7 +1144,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         local = torch.arange(read_id.numel(), device=anchors.device) - previous[read_id]
         entries = starts[read_id] + local
         members = table.member_index[entries]
-        prior = table.access_weight[entries]
+        prior = _gather_scalar(table.access_weight, entries)
         original = table.original_id[entries]
         is_module = table.is_module[entries]
         structural = table.structural_self[entries]
@@ -1194,8 +1229,13 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             key_term = prepared._anchored_affine_key_terms[f"member_{role}_{role}"]
             rows = torch.stack((rb, rq, rm), dim=-1)
             geometry = self._pair_geometry(prepared.scene, query, role, rows)
-            hidden = query_term[rb, rq] + key_term[rb, rm]
-            hidden = hidden + F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
+            if _fused_reader(query_term):
+                from .training_kernels import gather_add
+                projected = F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
+                hidden = gather_add(query_term, key_term, rb, rq, rm, projected)
+            else:
+                hidden = query_term[rb, rq] + key_term[rb, rm]
+                hidden = hidden + F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
             scores = scorer[2](scorer[1](hidden)).squeeze(-1)
             raw = raw.index_copy(0, positions, scores)
             counts[f"query_unique_union_raw_score_pairs_{role}"] = positions.numel()
@@ -1215,6 +1255,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             return beta.new_zeros((batch, queries, self.context_dim)), {}
 
         module_rows = packed["is_module"]
+        if _training_execution.get():
+            module_rows = module_rows.nonzero(as_tuple=False).flatten()
         row_index = packed["read_id"][module_rows]
         receiver = packed["anchors"][row_index]
         edge_batch = packed["reads"][row_index, 0]
@@ -1228,7 +1270,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
 
         # Reduce scalar head moments first. The captured width-sized donor value
         # is gathered once for each selected query/member pair, never per address.
-        module_union, moment_index = torch.unique(union_index[module_rows], sorted=True, return_inverse=True)
+        module_ids = union_index[module_rows]
+        if _training_execution.get():
+            module_union, moment_index = _sorted_union_inverse(module_ids, uq.numel())
+        else:
+            module_union, moment_index = torch.unique(module_ids, sorted=True, return_inverse=True)
         values = state.donor_values[ub[module_union], um[module_union]]
         query_rows = uq[module_union]
 
@@ -1268,22 +1314,22 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         group = rid * 2 + (~packed["is_module"]).to(torch.long)
         union_index = (packed["union_index"] if "union_index" in packed else
                        torch.searchsorted(union_keys, packed["pair_key"]))
-        scores, prior = raw[union_index], packed["prior"]
+        scores, prior = _gather_scalar(raw, union_index), packed["prior"]
         tiny = torch.finfo(scores.dtype).tiny
         mass = self._segment_sum(prior, group, groups)
         if self.score_calibration == "bounded_tanh":
             ell = 4. * torch.tanh(scores / 4.)
         else:
-            denominator = mass[group]
+            denominator = _gather_scalar(mass, group)
             if "source_ell" in packed:
                 denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
             else:
                 denominator = denominator.clamp_min(tiny)
             conditional = prior / denominator
             means = self._segment_sum(conditional * scores, group, groups)
-            centered = scores - means[group]
+            centered = scores - _gather_scalar(means, group)
             variance = self._segment_sum(conditional * centered.square(), group, groups)
-            ell = 4. * torch.tanh(centered / (4. * torch.sqrt(variance[group] + 1.)))
+            ell = 4. * torch.tanh(centered / (4. * torch.sqrt(_gather_scalar(variance, group) + 1.)))
         if "source_ell" in packed:
             ell = torch.where(packed["is_module"], packed["source_ell"], ell)
         if "source_ell" in packed:
@@ -1295,9 +1341,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             0, group, log_weight, reduce="amax", include_self=True)
         smallest = (torch.nextafter(scores.new_zeros(()), scores.new_ones(()))
                     if "source_ell" in packed else tiny)
-        numerator = torch.exp(log_weight - maximum[group]).clamp_min(smallest)
+        numerator = torch.exp(log_weight - _gather_scalar(maximum, group)).clamp_min(smallest)
         normalizer = self._segment_sum(numerator, group, groups)
-        probabilities = numerator / normalizer[group].clamp_min(tiny)
+        probabilities = numerator / _gather_scalar(normalizer, group).clamp_min(tiny)
         expectation = self._segment_sum(probabilities * ell, group, groups).reshape(read_count, 2)
         entropy = self._segment_sum(-probabilities * probabilities.clamp_min(tiny).log(), group, groups)
         entropy = entropy.reshape(read_count, 2)
@@ -1319,10 +1365,10 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             if self.score_calibration == "inherited":
                 evidence_mean, evidence_variance = means, variance
             else:
-                conditional_evidence = prior / mass[group].clamp_min(tiny)
+                conditional_evidence = prior / _gather_scalar(mass, group).clamp_min(tiny)
                 evidence_mean = self._segment_sum(conditional_evidence * scores, group, groups)
                 evidence_variance = self._segment_sum(
-                    conditional_evidence * (scores - evidence_mean[group]).square(), group, groups)
+                    conditional_evidence * (scores - _gather_scalar(evidence_mean, group)).square(), group, groups)
             evidence = torch.stack((mass.log1p(), evidence_mean.asinh(), evidence_variance.log1p()), -1)
             evidence = evidence.reshape(read_count, 2, 3)
         strength_parts, gate_parts = [], []
@@ -1341,7 +1387,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         strength = torch.stack(strength_parts, -1)
         if packed.get("suppress_module_values", False):
             strength = torch.stack((torch.zeros_like(strength[:, 0]), strength[:, 1]), dim=-1)
-        beta = packed["weights"][rid] * strength.reshape(-1)[group] * probabilities
+        beta = _gather_scalar(packed["weights"], rid) * _gather_scalar(strength.reshape(-1), group) * probabilities
         total = prepared.scene.num_modules + prepared.scene.num_environment_tokens
         uq = torch.div(union_keys, total, rounding_mode="floor")
         um = union_keys.remainder(total)
@@ -1365,6 +1411,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             # only for their own actual positive member coefficients.
             selected = role_selected & (coalesced > 0)
             positions = selected.nonzero(as_tuple=False).flatten()
+            subset = None
             value_positions = positions
             if row_contexts is not None:
                 # A row context precedes lambda. Even when a tiny coverage
@@ -1390,12 +1437,19 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                     if old_positions.numel():
                         safe = lookup.clamp_max(old_positions.numel() - 1)
                         found = (lookup < old_positions.numel()) & (old_positions[safe] == value_positions)
-                        selected_values = old_values[safe]
+                        selected_values = old_values
                     else:
                         found = torch.zeros_like(value_positions, dtype=torch.bool)
                         selected_values = qstates.new_zeros((value_positions.numel(), self.context_dim))
                     missing = (~found).nonzero(as_tuple=False).flatten()
                     value_counts = {}
+                    if old_positions.numel():
+                        # Positions are unique. A complete subset can read cached
+                        # values directly, including in the gradient scatter.
+                        if not missing.numel() and row_contexts is None and _fused_reader(old_values):
+                            subset = safe
+                        else:
+                            selected_values = old_values[safe]
                     if missing.numel():
                         missing_values, value_counts = self._selected_member_values(
                             prepared, query, qstates, role, ub[value_positions[missing]],
@@ -1406,8 +1460,14 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 value_counts = {}
             blended_values = (selected_values if row_contexts is None else
                               selected_values[torch.searchsorted(value_positions, positions)])
-            contributions = blended_values * coalesced[positions, None]
-            context = self._segment_sum(contributions, uq[positions], query.batch_size * query.num_queries)
+            if _fused_reader(blended_values) and row_contexts is None:
+                from .training_kernels import blended_context
+                weights = coalesced.index_select(0, positions).unsqueeze(1)
+                context = blended_context(blended_values, weights, subset, uq[positions],
+                                          query.batch_size * query.num_queries)
+            else:
+                contributions = blended_values * coalesced[positions, None]
+                context = self._segment_sum(contributions, uq[positions], query.batch_size * query.num_queries)
             contexts[role] = context.reshape(query.batch_size, query.num_queries, self.context_dim)
             if row_contexts is not None:
                 row_contexts[role], row_counts = self._hyperedge_role_rows(
@@ -1506,7 +1566,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 row = dict(integer_plan["memberships"][mode])
                 b, q, k = row["reads"].unbind(-1)
                 # Both floating inputs stay live during checkpoint recomputation.
-                row["prior"] = getattr(directory, mode).access_weight[row["entries"]]
+                row["prior"] = _gather_scalar(getattr(directory, mode).access_weight, row["entries"])
                 row["weights"] = query.anchor_weights[b, q, k]
                 packed[mode] = row
             union_keys = integer_plan["union_keys"]
@@ -1518,7 +1578,15 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                     keep = row["is_module"]
                     for name in ("read_id", "entries", "members", "prior", "original", "is_module", "pair_key"):
                         row[name] = row[name][keep]
-            union_keys = torch.unique(torch.cat([row["pair_key"] for row in packed.values()]), sorted=True)
+            keys = [row["pair_key"] for row in packed.values()]
+            if _training_execution.get():
+                members = prepared.scene.num_modules + prepared.scene.num_environment_tokens
+                size = query.batch_size * query.num_queries * members
+                union_keys, inverse = _sorted_union_inverse(torch.cat(keys), size)
+                for row, ranks in zip(packed.values(), inverse.split([key.numel() for key in keys])):
+                    row["union_index"] = ranks
+            else:
+                union_keys = torch.unique(torch.cat(keys), sorted=True)
             if integer_plan is not None:
                 integer_plan["memberships"] = {}
                 for mode, row in packed.items():
@@ -1527,7 +1595,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                     indexes = {name: row[name].detach() for name in
                                ("reads", "anchors", "read_id", "entries", "members", "original",
                                 "is_module", "pair_key")}
-                    indexes["union_index"] = torch.searchsorted(union_keys, row["pair_key"])
+                    indexes["union_index"] = (row["union_index"] if "union_index" in row else
+                                              torch.searchsorted(union_keys, row["pair_key"]))
                     row["union_index"] = indexes["union_index"]
                     integer_plan["memberships"][mode] = indexes
                 integer_plan["union_keys"] = union_keys.detach()
@@ -1605,7 +1674,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                                        + (() if tile.query_mask is None else (tile.query_mask,))),
                                  self._directory_versions(directory)) if integer_plan is not None else None
                 def execute(coordinates, anchor_weights, tile=tile, integer_plan=integer_plan,
-                            plan_versions=plan_versions):
+                            plan_versions=plan_versions, indexed=_training_execution.get()):
                     if integer_plan:
                         current_versions = (tuple(_tensor_version(value) for value in
                                                   (tile.anchor_indices, tile.anchor_weights)
@@ -1614,9 +1683,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                         if current_versions != plan_versions:
                             raise ValueError("Checkpoint membership changed before replay; rebuild the prediction.")
                     local = replace(tile, coordinates=coordinates, anchor_weights=anchor_weights)
-                    result, shared = self._decode_tile(prepared, local, modes, intervention=controls,
-                                                       directory=directory, integer_plan=integer_plan,
-                                                       message_output=message_output)
+                    # Backward can replay this closure after the caller leaves its execution scope.
+                    with anchored_training_execution(indexed):
+                        result, shared = self._decode_tile(prepared, local, modes, intervention=controls,
+                                                           directory=directory, integer_plan=integer_plan,
+                                                           message_output=message_output)
                     tensors = tuple(result[mode][0] for mode in modes)
                     packed_counts = tuple(_pack_work_counts(result[mode][2], count_keys, coordinates) for mode in modes)
                     return tensors + packed_counts + (_pack_work_counts(shared, count_keys, coordinates),)
@@ -1712,6 +1783,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
 __all__ = [
     "AnchoredMemberRoutingCore",
     "anchored_decoder_execution",
+    "anchored_training_execution",
     "anchored_checkpoint_integer_plans",
     "retained_decoder_tile_indices",
     "AnchoredRoleRead",
