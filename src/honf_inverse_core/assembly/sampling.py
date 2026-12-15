@@ -66,7 +66,9 @@ def sample(model, public: Public, norm: Normalization, *, seed: int, intervene: 
         raise ValueError("Inventory cannot hold the supplied records")
     permutation = reverse_free(active, clamped) if intervene else None
     queries = torch.randn(b, q, spec.query_dim, generator=rng).to(device)
-    members = torch.randn(b, width, spec.member_dim, generator=rng).to(device)
+    # CPU normal kernels can change stream layout with tensor size. A slot at a
+    # time gives paired requests shared noise even if their sampled counts differ.
+    members = torch.stack([torch.randn(b, spec.member_dim, generator=rng) for _ in range(width)], dim=1).to(device)
     members[~active] = 0
     members[clamped] = public.fixed[public.fixed_mask]
     frames = []

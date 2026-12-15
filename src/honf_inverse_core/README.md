@@ -1,4 +1,8 @@
-# HONF hierarchical inverse core
+# HONF inverse core
+
+The [query-guided assembly guide](../../docs/guides/Query_Guided_Assembly.md) covers the joint flow and explicit query proposals in `assembly/`. Each generates one uncorrected inventory from a public request.
+
+## Historical hierarchical generator
 
 The inverse core is case-neutral. It models the one-to-many hierarchy
 

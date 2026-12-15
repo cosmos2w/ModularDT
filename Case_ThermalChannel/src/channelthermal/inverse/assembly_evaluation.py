@@ -17,6 +17,7 @@ from honf_runtime.relation_anchored_inference import restore_relation_anchored_p
 
 from ..native_design import build_native_design, score_native_design
 from .assembly_bank import (
+    DOMAIN,
     MEMBER_HIGH,
     MEMBER_LOW,
     MIN_CENTER_DISTANCE,
@@ -25,7 +26,7 @@ from .assembly_bank import (
     read_train_designs,
 )
 
-_MEMBER_SCALES = (12.0, 6.0, 1.5)
+_MEMBER_SCALES = (DOMAIN["lx"], DOMAIN["ly"], MEMBER_HIGH[2] - MEMBER_LOW[2])
 _PUBLIC_FIELDS = {
     "u": "flow/u",
     "v": "flow/v",
@@ -84,7 +85,8 @@ def _geometry(
             margins[name] = float(margin)
     if len(members) > 1:
         left, right = np.triu_indices(len(members), k=1)
-        distance = np.linalg.norm(members[left, :2] - members[right, :2], axis=-1)
+        delta = members[left, :2] - members[right, :2]
+        distance = np.hypot(delta[:, 0], delta[:, 1])
         margins["pair_clearance"] = float(distance.min() - MIN_CENTER_DISTANCE)
     failures.extend(name for name, value in margins.items() if value is not None and value < 0.0)
     return margins, failures
@@ -254,7 +256,7 @@ class Evaluator:
             model = self._model
             times["restore"] = perf_counter() - phase
             phase = perf_counter()
-            with torch.inference_mode():
+            with torch.no_grad():
                 design = build_native_design(self._native_config(proposed, control), "assembly_draw", device="cpu")
                 times["native_build"] = perf_counter() - phase
                 phase = perf_counter()

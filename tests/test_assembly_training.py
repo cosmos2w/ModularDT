@@ -128,3 +128,43 @@ def test_saved_order_and_recipe():
     changed["training_columns"][-1] = "new_metric"
     with pytest.raises(ValueError, match="added=.*new_metric.*missing=.*environment_mass"):
         validate_definitions(saved, changed)
+
+
+def test_noise_prefix_survives_different_sampled_inventories():
+    bank = example()
+    model = AssemblyNetwork(replace(bank.spec, counts=(2, 12)), "Joint_Context_Flow").eval()
+    free = bank.public.select(slice(0, 1))
+    initial = []
+    model.register_forward_pre_hook(lambda module, args: initial.append(args[3].clone()))
+    small, large = [
+        sample(model, replace(free, allowed=torch.tensor([choice])), bank.norm, seed=14)
+        for choice in ([True, False], [False, True])
+    ]
+    assert small.count.item() == 2 and large.count.item() == 12
+    assert torch.equal(small.frames[0].fields, large.frames[0].fields)
+    assert torch.equal(initial[0], initial[8][:, :2])
+    # The vectorized sigmoid may round decoded coordinates differently by shape.
+    torch.testing.assert_close(small.frames[0].members, large.frames[0].members[:, :2], rtol=0, atol=1e-7)
+
+
+def test_curriculum_switches_masks_without_resampling_pairs():
+    bank = example()
+    size = 600
+    bank = replace(
+        bank,
+        requests=[[0, 1]] * size,
+        count=torch.ones(size, dtype=torch.long),
+        members=bank.members[1:].expand(size, -1, -1),
+        ids=bank.ids[1:].expand(size, -1),
+        weights=torch.ones(size),
+    )
+    early, middle, late = [Provider(bank, 20261215).plan(epoch) for epoch in (200, 201, 501)]
+    for later in (middle, late):
+        assert torch.equal(early.rows, later.rows)
+        assert torch.equal(early.requests, later.requests)
+    assert not (early.free_count | early.free_control).any()
+    assert (middle.free_count | middle.free_control).all()
+    assert (middle.free_count & middle.free_control).any()
+    assert (late.free_count | ~late.free_control).all()
+    assert (late.fixed_slot >= 0).any()
+    assert (late.free_count & late.free_control)[late.fixed_slot >= 0].all()
