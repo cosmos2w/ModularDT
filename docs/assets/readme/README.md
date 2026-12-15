@@ -1,39 +1,54 @@
-# README figure collection
+# Physical fields and learned organization
 
-Four curated figures accompany the project homepage. Each has a PNG preview and a single-page PDF master. All use the relation-anchored shared detail-preserving mechanism with inventory-normalized access, from TRAIN600 run `thermal_r14_detail_train600_v1` at epoch 500. The two input-selected layouts belong to the exposed validation population. Coordinates and fields retain the packed ThermalChannel dataset's native units.
+Each row follows one validation scene from its input objects through the learned relationships to a predicted field. The same predictor also evaluates a second scene to estimate how the field changes. Each case uses its own averaged weights at epoch 2,000, full access to the prepared member sets and the physical units restored by its reader. The measurements describe two validation pairs selected by their physical inputs.
 
-| Figure | Preview and master | Source and content |
-| --- | --- | --- |
-| Conceptual opening | [PNG](honf_showcase.png) · [PDF](honf_showcase.pdf) | Scene 0684/M10: original physical objects, selected native-set imagery, actual directed module gates, and velocity/temperature prediction textures. |
-| Prepared access regions | [PNG](relation_anchored_regions.png) · [PDF](relation_anchored_regions.pdf) | Scene 0684/M10: nonself directory winners and original-module participation ring sectors. |
-| Native overlapping hyperedges | [PNG](relation_anchored_hyperedges.png) · [PDF](relation_anchored_hyperedges.pdf) | Scene 0277/M3: exact original-member intersections, measured MM arrows and a physical-layout locator. |
-| Physical reconstruction | [PNG](relation_anchored_fields.png) · [PDF](relation_anchored_fields.pdf) | Scene 0684/M10: speed and fluid-temperature reference, prediction and signed error. |
+![Heaters and turbines, selected member sets and corresponding temperature and velocity fields](honf_showcase.png)
 
-## Opening illustration
+Five heaters shape the temperature field in the top row. The 28 turbines below leave wakes in the streamwise velocity field. The horizontal arrows show the calculation order. The small arrows inside the sets show learned interactions. [PDF master](honf_showcase.pdf)
 
-The opening image presents object-to-relation-to-field information flow. Its field textures use the saved prediction; the branch arrows are schematic workflow arrows. The central sets use four actual rows h(E126), h(E67), h(E188) and h(E5), selected with the common native-profile rule. Their abstract geometry preserves displayed membership; its area and distance have no physical scale. This is a conceptual introduction, so it carries no residuals, reconstruction metrics, quantitative colorbars or dense mathematical annotations.
+## Reconstructing the first scene
 
-## Organization figures
+![Reference and predicted fluid temperature and streamwise velocity with signed errors and RMSE](relation_anchored_fields.png)
 
-Spatial cell colors identify the strongest positive nonself directory member. Each original M member's ring sectors show its normalized service over those same display regions. Own-E entries are omitted only for the region-label calculation; the saved directory remains unchanged.
+The thermal channel shows fluid temperature for scene `0283` at valid fluid positions with positive target weight. The wind farm shows streamwise velocity for `gen_0001_wd270` at the saved cell centers nearest hub height, 70.87 m above ground. Wind coordinates use the rotor diameter D = 80 m. [PDF master](relation_anchored_fields.pdf)
 
-The detailed native-set figure selects h(E66), h(E166) and h(E11) automatically from all 192 address rows, using shared-profile resolution 0.5 and coverage quantile 0.9. These rows cover 99.0% of row profiles within that distance. With the visual E threshold 0.02, every actual positive M and own-E membership is retained; displayed row masses are 76.4%, 65.8% and 70.2%, respectively. Each set contains 3M+1E original members after the declared display simplification. Native rows remain overlapping memberships rather than three learned physical groups.
+## Predicting the signed change
 
-Dark arrows use recorded cycle-1 MM gates with donor→receiver direction. The figure nominates the strongest positive incoming donor per M receiver and displays at most eight connections; positive nonself coefficients use fixed stroke bins below 1/3, from 1/3 to below 2/3, and from 2/3 through 1. The locator uses original coordinates and module footprints. Selection, original IDs, weights, omitted members and exact ellipse intersections follow the [global organization specification](../../guides/Global_Hypergraph_Organization_Visualization.md).
+![Signed temperature response to layout and heat changes, and velocity response to a complete change of wind farm layout](relation_anchored_responses.png)
 
-## Reconstruction figure
+Each map subtracts the first field from the second at shared physical positions. Red indicates an increase and blue a decrease in the change maps. HONF prepares each scene independently. The error map subtracts the reference change from the predicted change. [PDF master](relation_anchored_responses.pdf)
 
-Speed is $\sqrt{u^2+v^2}$; fluid temperature is the stored physical temperature channel. Metrics use the 7,474 receivers satisfying `fluid_valid AND fluid_target_weight > 0`. Reference and prediction share a scale within each field. Speed uses `viridis`, temperature `inferno`, and signed error uses the dark diverging `berlin` palette. Error limits are symmetric and include the full displayed residual range.
+- **Thermal channel.** From `0283` to `0287`, heater positions and supplied heat change together at fixed operating conditions (Re = 50). Only fluid positions valid in both scenes contribute. White holes exclude solid regions in either scene. Temperature and lengths use the source dataset’s units.
+- **Wind farm.** From `gen_0001_wd270` to `gen_0011_wd270`, the entire layout changes from 28 turbines to 12 at a fixed 270° wind direction. On the same horizontal plane, the comparison uses first-scene cell centers covered by both volumes in their wind-relative coordinates. Identical trilinear interpolation weights map the second prediction and the second reference to these points. The comparison measures the combined effect of changing turbine positions and count.
 
-| Observable | Native-unit RMSE | Relative L2 |
-| --- | ---: | ---: |
-| Speed | 0.02203846 | 3.2419% |
-| Fluid temperature | 0.55410568 | 4.3053% |
+| Quantity | Positions | RMSE | Relative L2 |
+| --- | ---: | ---: | ---: |
+| Fluid temperature | 7,831 | 0.785132 native units | 12.18% |
+| Temperature change | 7,603 | 0.808218 native units | 25.44% |
+| Streamwise velocity | 72,576 | 0.054482 m/s | 0.64% |
+| Streamwise velocity change | 65,968 | 0.066484 m/s | 7.55% |
 
-Both errors are recomputed from the saved plotted prediction/reference and the stated mask; the corresponding values appear inside each error panel. Geometry holes remain white. The opening conceptual image is a separate presentation of prediction textures.
+Each displayed position counts once. RMSE is the square root of the mean squared difference. Relative L2 divides the error norm by the corresponding reference norm. Predictions and references share a color scale per row. Signed errors cover the full range. The wind error maps use an inverse hyperbolic sine scale with a linear width of 0.06 m/s to show small errors near the wakes.
 
-## Source and updates
+## How the model shares information
 
-The literal source checkpoint is `thermal_r14_detail_train600_v1/checkpoints/epoch_0500_model.pt`. Physical arrays and restricted-directory/contextual arrays were exported together for the source layouts, with the checkpoint's saved train-fitted normalization. The local R14 evidence retains those arrays, exact selection/connection mappings and `readme_asset_provenance.json`; numerical data, checkpoints and one-time renderers remain outside this curated directory.
+An object (M) represents a heater or turbine. An environment record (E) provides an address that queries can use to read original members. The thermal maps show all 192 addresses. The wind maps show all turbine positions in plan view alongside the 32 addresses of the environment layer nearest hub height at z/D = 0.790. This layer differs from the velocity observation plane. Omitting environment members at other heights leaves 60.6% of the original access weight across the displayed rows. These weights keep their original scale.
 
-Retain only these selected PNG/PDF pairs here. Use relative links, meaningful alternative text, explicit display widths and preserved aspect ratios. Inspect PNGs, rasterized PDF masters and the rendered README after replacement. Detailed reconstruction figures carry their measured physical error; conceptual overview artwork follows its explicitly stated introductory purpose.
+![Leading members by region, object participation and access weights for one source per case](relation_anchored_regions.png)
+
+Each cell takes the color of its strongest positive member after excluding its own environment record. Each ring shows how that object's total access weight is distributed across the colored regions. Wind ring numbers are the original M indices. The star marks the object with the largest total access weight in the view, M0 above and M24 below. Cell intensity shows access to that object, with gray for zero. Dashed arrows show every positive outgoing object-to-object gate from the same source in the final exchange cycle. [PDF master](relation_anchored_regions.pdf)
+
+![Overlapping sets of original members at selected addresses with arrows for learned object interactions](relation_anchored_hyperedges.png)
+
+Each ellipse represents the members accessible from one environment address. Its color links to the same address on the physical layout. The center of each label determines its membership in the displayed sets. Ellipse area and the distance between labels have no physical scale. [PDF master](relation_anchored_hyperedges.pdf)
+
+The [organization plotter](../../../tools/plot_honf_organization.py) selects up to three addresses from each scene by comparing normalized access patterns after removing self access. With distance at most 0.5 from a selected pattern, the examples cover 140 of 192 thermal addresses and 9 of 32 wind addresses. These drawings show selected intersections only. All positive object memberships and positive access to each address’s own record remain visible. Other environment records need weight at least 0.02 for display.
+
+| View | Selected addresses and fraction of each row’s weight shown |
+| --- | --- |
+| Thermal channel | E48 (96.1%), E21 (97.8%), E177 (94.6%) |
+| Wind farm, within the displayed layer | E112 (94.8%), E124 (93.4%), E20 (90.7%) |
+
+The solid arrows show up to eight of the strongest incoming object-to-object gates, at most one per receiver, from the final exchange cycle. Arrows run from donor to receiver. Stroke widths increase at one third and two thirds. Gate strengths, prepared access weights and the final contribution at a particular query are distinct quantities. The [visualization guide](../../guides/Global_Hypergraph_Organization_Visualization.md) explains each view.
+
+The source checkpoint SHA-256 prefixes are `efada876b5ae0204` for the thermal channel and `93af01b5599cf376` for the wind farm.
