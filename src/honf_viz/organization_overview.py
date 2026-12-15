@@ -41,7 +41,7 @@ def render_overview(scenes, output):
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch, Wedge
-    from .organization_data import apply_style, decorate_domain, member_colors, plot_cells, save_figure
+    from .organization_data import apply_figure_scope, apply_style, decorate_domain, member_colors, plot_cells, save_figure
 
     apply_style()
     reference = scenes[0]
@@ -91,7 +91,8 @@ def render_overview(scenes, output):
                     angle = end
             ax.text(*xy, scene.m_ids[i], ha="center", va="center", fontsize=11, fontweight="bold", zorder=6)
         ax.set_title("Dominant member" if single else f"{scene.name} · service regions", loc="left", fontsize=18)
-        ax.set(xlabel="x", ylabel="y")
+        if scene.metadata.get("full_3d_capture_required") is not True:
+            ax.set(xlabel="x", ylabel="y")
         ax.xaxis.label.set_size(15); ax.yaxis.label.set_size(15)
         ax.tick_params(labelsize=13)
         tax = axes[row, 1]
@@ -105,7 +106,8 @@ def render_overview(scenes, output):
             tax.xaxis.label.set_size(15); tax.yaxis.label.set_size(15)
             if scene.n_m <= 18 and len(labels) <= 14:
                 for i, j in np.argwhere(fractions >= .08):
-                    tax.text(j, i, f"{fractions[i,j]:.0%}", ha="center", va="center", fontsize=13,
+                    tax.text(j, i, f"{fractions[i,j]:.0%}", ha="center", va="center",
+                             fontsize=11 if len(labels) > 8 else 13,
                              color="white" if fractions[i,j] >= .55 else "#23343F")
         else:
             tax.text(.5, .5, "No shared M participation", ha="center", va="center", transform=tax.transAxes)
@@ -125,7 +127,7 @@ def render_overview(scenes, output):
     fig.subplots_adjust(left=.05, right=.90, top=.84, bottom=legend_height + .08)
     if single:
         axes[0, 0].set_position([.055, .28, .53, .48])
-        axes[0, 1].set_position([.66, .28, .235, .48])
+        axes[0, 1].set_position([.63, .28, .28, .48] if len(labels) > 8 else [.66, .28, .235, .48])
     if table_image is not None:
         cax = fig.add_axes([.925, .28, .014, .48] if single else [.93, .25, .014, .40])
         cb = fig.colorbar(table_image, cax=cax)
@@ -134,7 +136,9 @@ def render_overview(scenes, output):
     title = "Whole-layout access regions"
     fig.suptitle(title, fontsize=24, fontweight="bold", y=.955)
     caption = "Each physical E cell is colored by its strongest nonself member in the prepared directory. These are display regions, not newly learned or merged hyperedges. M ring sectors and the table show where each original M's directory weight is distributed across those same regions; fractions sum to one for an M with positive shared service. Neutral cells have no positive nonself directory entry. All original members and soft directory weights remain unchanged; no query weights enter this figure."
-    return save_figure(fig, output, "01_global_joint_ME_regions", title, caption, evidence)
+    stem = "01_global_joint_ME_regions"
+    title, caption = apply_figure_scope(fig, stem, title, caption, evidence, scenes)
+    return save_figure(fig, output, stem, title, caption, evidence)
 
 
 def _normalise_mass(values: np.ndarray) -> np.ndarray:
@@ -146,7 +150,7 @@ def render_incidence(scenes, output):
     """Compare physical and shared similarity order without changing incidence."""
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
-    from .organization_data import apply_style, save_figure
+    from .organization_data import apply_figure_scope, apply_style, save_figure
 
     apply_style()
     reference = scenes[0]
@@ -222,4 +226,6 @@ def render_incidence(scenes, output):
     title = "Native incidence"
     fig.suptitle(title, fontsize=24, fontweight="bold", y=.955)
     caption = "Columns are all original E addresses; rows are all active M members followed by the union of E donors with positive nonself service in the compared models. The own-E diagonal is hidden only in this display. Left panels use physical y/x order; right panels use a single shared data-driven row/column permutation, with separate M/E row bands. Sorting preserves every matrix value and nonzero, imposes no group count, and cannot turn shared hubs into disjoint groups. All panels share an absolute logarithmic color scale; zeros are white. Original IDs and the complete permutation are retained in the numerical evidence."
-    return save_figure(fig, output, "02_directory_physical_vs_sorted", title, caption, evidence)
+    stem = "02_directory_physical_vs_sorted"
+    title, caption = apply_figure_scope(fig, stem, title, caption, evidence, scenes)
+    return save_figure(fig, output, stem, title, caption, evidence)

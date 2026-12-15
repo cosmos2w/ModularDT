@@ -4,7 +4,7 @@ HONF predicts continuous physical fields from interacting object records. Learne
 
 <p align="center"><img src="docs/assets/readme/honf_showcase.png" alt="Physical objects and environment records organized through overlapping native hyperedges into velocity and temperature fields" width="1100"></p>
 
-Objects, overlapping relationships and joint physical fields. The field textures use a saved Thermal prediction; this opening illustration depicts the information flow. [PDF master](docs/assets/readme/honf_showcase.pdf).
+Thermal channel and wind farm. Each row follows the input objects through overlapping member sets to a predicted field. [PDF master](./docs/assets/readme/honf_showcase.pdf).
 
 ## Supported capabilities
 
@@ -12,16 +12,16 @@ Objects, overlapping relationships and joint physical fields. The field textures
 | --- | --- |
 | Joint physical-field prediction | `relation_anchored` and `relation_anchored_active` retain contextualized original members and reuse applied relations for query access. |
 | Native three-dimensional Wind fields | `WindRelationAnchoredAdapter` provides joint velocity prediction, configurable environment lattices, trilinear coverage, original turbine IDs and masked ragged batches. |
-| Thermal ports and local operators | Direct native-port supervision trains the joint predictor; the historical P64 composition can additionally use a compatible frozen local operator. |
-| State and finite-response training | Native field fitting with adjustable endpoint and finite-response supervision; cases provide the physical labels and observables. |
+| Thermal ports and local operators | Direct native-port supervision trains the joint predictor. A compatible frozen local operator can use its predicted boundary conditions. |
+| State and finite-response training | Native field fitting from the base dataset; optional change supervision with case-owned physical observations. |
 | Physical-response evaluation | Fresh baseline/edited preparations, actual relation traces, native-unit field comparisons, common-support finite changes and equal-family decision metrics. |
 | Execution and visualization | Query tiling, native-decode reuse, verified native catalogues, complete histories and original-member organization figures. |
 
-The shared core produces all configured physical channels through one joint field head. Input roles describe ownership of geometry and controls, rather than separate output physics. Physical accuracy, response accuracy and runtime are measured separately; learned relations alone do not establish a physical causal graph or a design-guidance advantage.
+The shared core produces all configured physical channels through one joint field head. Input roles describe ownership of geometry and controls, independently of the requested output channels. Physical accuracy, response accuracy and runtime are measured separately; learned relations alone do not establish a physical causal graph or a design-guidance advantage.
 
 ## Relation-anchored fields
 
-Let $`\mathcal{V}=\mathcal{M}\sqcup\mathcal{E}`$ contain the original module and environment records. Member $`i`$ retains its ID, coordinate $`x_i`$, prescribed features, positive physical measure and contextual state $`z_i`$. Prescribed global conditions $`\mathbf{c}`$ enter the owning records before exchange. The [model definition](Model_Explain.md) gives the full notation, contextual equations and implementation map.
+Let $`\mathcal{V}=\mathcal{M}\sqcup\mathcal{E}`$ contain the original module and environment records. Member $`i`$ retains its ID, coordinate $`x_i`$, prescribed features, positive physical measure and contextual state $`z_i`$. Prescribed global conditions $`\mathbf{c}`$ enter the owning records before exchange. The [model definition](./Model_Explain.md) gives the full notation, contextual equations and implementation map.
 
 1. Encode original members and their geometry, support and controls.
 2. Exchange information through directed $`M\leftarrow M`$, $`E\leftarrow M`$, $`E\leftarrow E`$ and $`M\leftarrow E`$ routes, retaining the actual applied relations.
@@ -59,11 +59,11 @@ A zero-total row stays zero. The retention rule selects $`\mathcal{S}_a`$ by joi
 
 <p align="center"><img src="docs/assets/readme/relation_anchored_regions.png" alt="Physical access regions with original module participation shown by ring sectors" width="1050"></p>
 
-Thermal scene 0684, TRAIN600 checkpoint at epoch 500. Colors identify each address's leading nonself directory member; ring sectors show original module service across those regions. [PDF master](docs/assets/readme/relation_anchored_regions.pdf).
+Colors show the strongest member other than the address itself. Rings show how each heater or turbine participates across regions. The wind view shows the environment layer nearest hub height. [PDF master](./docs/assets/readme/relation_anchored_regions.pdf).
 
 <p align="center"><img src="docs/assets/readme/relation_anchored_hyperedges.png" alt="Native overlapping hyperedges retaining original IDs, actual directed module gates and a physical-layout locator" width="1050"></p>
 
-Scene 0277, the same checkpoint. Selected native rows retain their exact displayed intersections and original identities. The [figure provenance](docs/assets/readme/README.md) records row selection, display thresholds and retained mass. [PDF master](docs/assets/readme/relation_anchored_hyperedges.pdf).
+Overlapping sets retain original member IDs. Arrows show learned object interactions. The [figure guide](./docs/assets/readme/README.md) explains the projection, row selection and weight shown. [PDF master](./docs/assets/readme/relation_anchored_hyperedges.pdf).
 
 ### Continuous coverage and original-member messages
 
@@ -95,10 +95,10 @@ Division by length vectors is elementwise. The positional feature map $`\gamma(t
 $$
 h_r(q)=\sum_{i\in\mathcal{V}_r}\beta_{ri}(q)m_{ri}(q),\qquad
 \widehat{\mathbf{y}}(q)=\mathcal{D}_{\mathrm{case}}\left(
-F_\theta\left([z_q,h_M(q),h_E(q)]\right)\right).
+F_\theta\left([z_q,h_M(q)+\delta h_M(q),h_E(q)]\right)\right).
 $$
 
-The case conversion $`\mathcal{D}_{\mathrm{case}}`$ restores native units using saved TRAIN-fitted transforms. Physical quantities derived from the joint field use the case's native observation operators and validity masks.
+With `receiver_specific` reuse, $`\delta h_M`$ adds the query-weighted difference between each object's message to a region and its mean message across physical receivers. This reuses the final exchange weights. In `coefficient_only` mode the term is zero. The case conversion $`\mathcal{D}_{\mathrm{case}}`$ restores native units using saved TRAIN-fitted transforms. Physical quantities derived from the joint field use the case's native observation operators and validity masks.
 
 ## Installation and core interface
 
@@ -118,62 +118,90 @@ from honf_forward_core.models import build_model, relation_anchored_config
 
 config = relation_anchored_config(
     "relation_anchored", base_core_config,
-    input_dataset="my_case", query_tile_size=1024,
+    input_dataset="my_case", query_tile_size=1024, message_reuse="receiver_specific",
 )
 core = build_model("relation_anchored", config)
 prepared = core.prepare(scene)
 fields = core.decode(prepared, queries).joint_fields
 ```
 
-For new models, start with `relation_anchored` (S) and its `inventory_unit_total` access measure. Choose `relation_anchored_active` for active-domain access. Save `core.get_config()` with weights and adapter transforms. Historical checkpoints reconstruct their saved schema, tensor names and normalization; a public model name does not replace those semantics. Native case loaders preserve that reconstruction.
+For new models, start with `relation_anchored` and its `inventory_unit_total` access measure. Choose `relation_anchored_active` for active-domain access. Save `core.get_config()` with weights and adapter transforms. Historical checkpoints reconstruct their saved schema, tensor names and normalization; a public model name does not replace those semantics. Native case loaders preserve that reconstruction.
 
-### State and finite-response training
+### Train a model for fields and physical responses
 
-For the new state-response training profile, endpoint and finite-response supervision are enabled by default and adjustable. The case supplies paired TRAIN labels, physical scales and observations; the shared runtime provides the objective and balancing interface. Disable response supervision explicitly for a native-only baseline. Missing paired labels are an error when response training is enabled. The [state-response guide](docs/guides/State_Response_Training.md) explains the configuration, case contract and resume behavior.
+Start with the [dataset and training guide](./SUPPORT.md). The following CPU example creates its own observations. It runs one reconstruction epoch and one joint epoch so you can check the whole path before connecting a dataset.
 
-In a matched fresh Thermal TRAIN600 study at epoch 3000, adding endpoint and finite-response fitting reduced J and P mean absolute response errors by 65.1% and 90.8% on 56 edits from 14 of the 144 FIT families, compared with the native baseline. The arithmetic mean of nine equal-case validation field RMSE ratios (R over baseline) was 1.317, and performance on new families was uneven. These observations motivate the configurable training profile; they do not establish general response accuracy or inverse-design reliability. They do not select a replacement for the existing P64 port/local workflow.
+```bash
+python tools/example_field_response.py inspect --recipe configs/examples/analytic_field_response.json --device cpu
+python tools/example_field_response.py fit --recipe configs/examples/analytic_field_response.json \
+  --device cpu --output runs/field_response_example --stop-after 2
+```
+
+For a new flat recipe, `field_response_schedule()` supplies the default 2,000 epochs. The first 500 fit absolute fields. During the next 1,500, reconstruction stays active and independent operating and structural samplers add measured signed differences to the same AdamW update. Both durations are configurable. At inference, predict each scene independently and subtract the aligned fields in physical units.
+
+| Reader | Operating change | Structural change |
+| --- | --- | --- |
+| Thermal | Reynolds number and viscosity at fixed layout and heat | Layout and heat together at fixed controls and count, on shared valid fluid locations |
+| Wind | Wind direction within a layout | Entire layouts at the same direction, comparing all three velocity components on the shared wind-relative domain |
+
+Neither declaration identifies the effect of moving one member in isolation. A missing branch leaves its quota unused. Measured zero changes are valid targets. These scopes describe the available supervision. Prediction quality needs its own assessment.
+
+Connect the native reader, declare which inputs change together and return aligned observations with units, masks and physical weights. The framework uses training data to identify pairs, set scales and plan exposure. Inspect these choices before fitting. See [reader and recipe details](./docs/guides/Protected_Factual_Field_Training.md) and the [recipe fragment](./configs/examples/protected_factual_response.json).
+
+**Training execution.** On supported width-128 CUDA FP32 readers with Triton, both stages share query–member indices and use fused kernels. The [memory-aware setting](./configs/examples/memory_aware_field_runtime.json) lets decoder tiles keep activations for backward while live allocations stay below a fraction of available memory. Use `--field-runtime` to select it on either case. Allow room for the next tile, backward and validation. These are measured examples with fixed settings.
+
+| Runtime file | Effective batch / microbatch | Native queries / tile | Retention / live cutoff | Native time saved | Joint time saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Wind](./configs/examples/wind_field_runtime.json) | 24 / 24 | 8,192 / 512 | 50% / 24 GiB | 17.87% | 14.23% |
+| [Thermal](./configs/examples/thermal_field_runtime.json) | 48 / 24 | 1,024 / 512 | 100% / 20 GiB | 35.73% | 16.84% |
+
+Each percentage compares complete epochs in both execution orders on the same RTX 6000 Ada per case. Wind kept retention fixed for both implementations and replayed both workloads from epoch 500. Thermal also raised retention from 50% to 100%, starting at age 50 for reconstruction and 500 for joint training. These figures describe the tested settings and ages. They do not forecast a full run or a new dataset.
+
+See [execution settings](./docs/guides/Protected_Factual_Field_Training.md#anchored-reader-execution) for controls and timing checks. The [base-data response guide](./docs/guides/Base_Dataset_Response_Pairs.md) covers alignment. The optional [edited-scene workflow](./docs/guides/State_Response_Training.md) uses separately supplied reference data.
 
 ### Wind: native 3-D coverage
 
 `WindRelationAnchoredAdapter` constructs original turbine records, a configurable 3-D environment lattice and native query features. It preserves the declared support, volume measures, hub geometry, conditions, turbine IDs and train-fitted velocity/background transforms. Masked ragged batches can contain different turbine counts. The native five-role workload retains volume, hub, downstream, near-turbine and background observations; training and validation query counts and physical packing are declared independently.
 
-The [Wind interface guide](Case_WindFarm/docs/relation_anchored.md) provides the recipe template, state-payload reload interface and native catalogue requirements. Prepare and verify the geometry-only shared catalogue with [the cache tool](docs/guides/Wind_Native_Catalogue_Cache.md) before fitting. Historical callers retain their original cache policy; the native relation-anchored training path requires compatible prebuilt entries and does not silently build them during fitting.
+The [Wind interface guide](./Case_WindFarm/docs/relation_anchored.md) provides the recipe template, state-payload reload interface and native catalogue requirements. Prepare and verify the geometry-only shared catalogue with [the cache tool](./docs/guides/Wind_Native_Catalogue_Cache.md) before fitting. Historical callers retain their original cache policy; the native relation-anchored training path requires compatible prebuilt entries and does not silently build them during fitting.
 
 ### Thermal: angular ports and a frozen local operator
 
 The port/local composition prepares one native query union per design. Its joint field decode supplies outside-temperature observations at 64 angles per original module. A compatible frozen local operator consumes those conditions with prescribed module inputs to predict interface and material observations. Native 16-angle training views select aligned angles from the same union, preserving decode reuse. Direct/global and local readouts remain available separately.
 
-Port and compatibility supervision sends gradients through the frozen operator into the global predictor while using reference-conditioned local outputs as detached training targets. A compatible external local checkpoint is required and remains a separate artifact. The [port/local guide](docs/guides/Thermal_Port_Local_Integration.md) documents strict P64 loading, relocated local assets and the source-age clock. Historical asset exposure and dataset masks remain part of any evaluation's interpretation.
+Port and compatibility supervision sends gradients through the frozen operator into the global predictor while using reference-conditioned local outputs as detached training targets. A compatible external local checkpoint is required and remains a separate artifact. The [port/local guide](./docs/guides/Thermal_Port_Local_Integration.md) documents strict P64 loading, relocated local assets and the source-age clock. Historical asset exposure and dataset masks remain part of any evaluation's interpretation.
 
 ### Training, evaluation and continuation
 
-The [native case entry](docs/guides/Case_Relation_Anchored_Training.md) shares training, history and checkpoint machinery across supported Wind and Thermal providers. Configure a recipe with local input, transform, source-asset and output paths before execution:
+The [native case entry](./docs/guides/Case_Relation_Anchored_Training.md) shares training, history and checkpoint machinery. Configure the recipe's data and output paths, then set `RUN` to its output directory and `DEVICE` to the intended device.
 
 ```bash
-python tools/relation_anchored_train.py inspect --recipe /path/to/recipe.json --device cpu
-python tools/relation_anchored_train.py fit --recipe /path/to/recipe.json \
-  --output /data2/your-project/native_run --stop-after 100 --device cuda:0
-python tools/relation_anchored_train.py fit --recipe /path/to/recipe.json \
-  --output /data2/your-project/native_run --resume latest --stop-after 200 --device cuda:0
-python tools/relation_anchored_train.py evaluate --recipe /path/to/recipe.json \
-  --output /data2/your-project/native_run --checkpoint latest --device cpu
+python tools/relation_anchored_train.py inspect --recipe field_training.json --device cpu
+python tools/relation_anchored_train.py fit --recipe field_training.json \
+  --output "$RUN" --stop-after 100 --device "$DEVICE"
+python tools/relation_anchored_train.py fit --recipe "$RUN/configs/resolved_config.json" \
+  --output "$RUN" --resume latest --stop-after 2000 --device "$DEVICE"
+python tools/relation_anchored_train.py evaluate --recipe "$RUN/configs/resolved_config.json" \
+  --output "$RUN" --checkpoint latest --weights averaged --device cpu
 ```
 
-An epoch visits the declared training membership once. Execution stops, checkpoint cadence and optimizer horizon are explicit. Supported constant-schedule horizon extensions are opt-in and preserve the saved recipe, data, sampling and optimizer identity. Existing Thermal training commands and historical loaders remain supported through their [maintained workflow](docs/guides/Thermal_Relation_Anchored_Training.md).
+Each epoch visits the training membership once. The example assumes parameter averaging is enabled. Ordinary resume restores the previous execution settings. To continue a staged fit past its configured endpoint, add `--extend-horizon` and specify a later stop. The original activation, optimizer schedule, sampling and recorded history carry forward.
 
 ## Physical responses and organization figures
 
-A design response is a difference between complete predictions at two feasible input designs. Rebuild the scene, organization and query coverage after changing geometry or controls. The [response interface](docs/guides/Case_Response_Evaluation.md) retains native fields, original IDs, actual relation traces and executed-work counts. Its case-owned comparator measures endpoint errors on each endpoint's valid support and finite-change errors on common support, with explicit reference alignment and units. Resolved signs, ordering and equal-family reductions are separate from reconstruction error and model derivative checks.
+A design response is a difference between complete predictions at two feasible input designs. Rebuild the scene, organization and query coverage after changing geometry or controls. The [response interface](./docs/guides/Case_Response_Evaluation.md) retains native fields, original IDs, actual relation traces and executed-work counts. Its case-owned comparator measures endpoint errors on each endpoint's valid support and finite-change errors on common support, with explicit reference alignment and units. Resolved signs, ordering and equal-family reductions are separate from reconstruction error and model derivative checks.
 
-The [organization plotting tool](tools/plot_honf_organization.py) reads saved evidence. Its primary views show whole-layout joint M/E access, original-member services and native overlapping hyperedges. Captions preserve scene/checkpoint/partition, applied-stage provenance, display thresholds and retained mass; query views supplement this organization. See the [visualization specification](docs/guides/Global_Hypergraph_Organization_Visualization.md).
+The [organization plotting tool](./tools/plot_honf_organization.py) reads saved evidence. Its primary views show whole-layout joint M/E access, original-member services and native overlapping hyperedges. Captions preserve scene/checkpoint/partition, applied-stage provenance, display thresholds and retained mass; query views supplement this organization. See the [visualization specification](./docs/guides/Global_Hypergraph_Organization_Visualization.md).
 
-## Runtime and physical-field example
+## Fields and physical responses
 
-`query_tile_size` limits how many query positions per scene the decoder processes together; every requested query is evaluated. Larger tiles can reduce launch/bookkeeping cost while increasing peak working memory. Native port extraction reuses already decoded field values, and ragged Wind batching preserves native draws. These changes retain the physical objective, with ordinary floating-point reduction differences possible. Compare actual fields/gradients, complete forward/backward cost, sampling, preparation, local calls, memory and artifact overhead on your workload. Smaller directories or fewer nonzero coefficients alone do not establish a speedup. The [query-tiling guide](docs/guides/Query_Tiling.md) gives a bounded measurement procedure.
+<p align="center"><img src="docs/assets/readme/relation_anchored_fields.png" alt="Reference, predicted field and signed error for fluid temperature and streamwise velocity with RMSE on each valid mask" width="1100"></p>
 
-<p align="center"><img src="docs/assets/readme/relation_anchored_fields.png" alt="Physical speed and temperature references, predictions and signed errors with plotted-mask RMSE and relative L2" width="1100"></p>
+One validation scene per case, using averaged weights at epoch 2,000. Thermal shows valid fluid positions. Wind shows a horizontal slice at 70.87 m. Each row shares a color scale for prediction and reference. [PDF master](./docs/assets/readme/relation_anchored_fields.pdf)
 
-Thermal scene 0684, exposed validation partition, TRAIN600 checkpoint at epoch 500. References and predictions share field scales; errors show signed differences. RMSE and relative L2 use the 7,474 displayed valid positive-weight fluid receivers in native units. [PDF master](docs/assets/readme/relation_anchored_fields.pdf) · [Figure provenance](docs/assets/readme/README.md).
+<p align="center"><img src="docs/assets/readme/relation_anchored_responses.png" alt="Measured and predicted temperature and velocity changes and signed errors on the common physical domains" width="1100"></p>
+
+Heater layout and heat change together at fixed flow conditions. The wind farm changes from 28 to 12 turbines at the same wind direction. Each comparison uses positions valid in both scenes. [PDF master](./docs/assets/readme/relation_anchored_responses.pdf) · [Scenes, masks and measurements](./docs/assets/readme/README.md)
 
 ## Models and repository map
 
@@ -186,7 +214,7 @@ Thermal scene 0684, exposed validation partition, TRAIN600 checkpoint at epoch 5
 | `dense_pairwise` | Dense contextual pairwise reads. |
 | `content_attention` | Contextual exchange followed by direct content attention. |
 
-Use each model with its matching configuration and adapter. [The registry](src/honf_forward_core/models.py) retains historical model names without rewriting checkpoint semantics.
+Use each model with its matching configuration and adapter. [The registry](./src/honf_forward_core/models.py) retains historical model names without rewriting checkpoint semantics.
 
 | Location | Purpose |
 | --- | --- |
@@ -197,4 +225,4 @@ Use each model with its matching configuration and adapter. [The registry](src/h
 | `tools/` | Maintained command-line workflows. |
 | `docs/guides/` | Integration, execution, compatibility and visualization guides. |
 
-For a new case, preserve original IDs, physical measures, padding and data boundaries; fit transforms on training data and retain them with the checkpoint. Supply valid scene/query records and address coverage, then check native values, coordinate gradients and strict loading before fitting. Start with [case integration](docs/case_plugin.md), [checkpoint compatibility](docs/Root_Layout_and_Compatibility.md), and the [guide index](docs/guides/README.md). Data, model checkpoints, reports and generated evidence remain external to the source distribution.
+For a new case, preserve original IDs, physical measures, padding and data boundaries; fit transforms on training data and retain them with the checkpoint. Supply valid scene/query records and address coverage, then check native values, coordinate gradients and strict loading before fitting. Start with [dataset setup and testing](./SUPPORT.md), [case integration](./docs/case_plugin.md), [checkpoint compatibility](./docs/Root_Layout_and_Compatibility.md), and the [guide index](./docs/guides/README.md). Data, model checkpoints, reports and generated evidence remain external to the source distribution.

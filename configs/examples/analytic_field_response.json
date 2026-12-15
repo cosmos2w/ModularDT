@@ -1,0 +1,28 @@
+{
+  "name": "Analytic_Field_Response",
+  "dataset": "analytic_fixture",
+  "architecture": "relation_anchored",
+  "fixture": {"output_dim": 2},
+  "seed": 7,
+  "microbatch_size": 3,
+  "effective_batch_size": 3,
+  "total_epochs": 2,
+  "training_profile": "field_response",
+  "factual_pair_support": "auto",
+  "factual_response": {"reconstruction_epochs": 1, "ramp_epochs": 1},
+  "training": {"parameter_averaging": {"start_epoch": 1, "half_life_epochs": 1}},
+  "execution": {
+    "monitor_every": 1,
+    "checkpoint_epochs": [1, 2],
+    "latest_every": 1,
+    "curve_every": 10,
+    "progress_enabled": false
+  },
+  "storage": {
+    "mode": "portable",
+    "output_root": "runs/field_response_example",
+    "max_output_bytes": 1073741824,
+    "max_peak_temporary_bytes": 268435456,
+    "minimum_free_headroom_bytes": 536870912
+  }
+}

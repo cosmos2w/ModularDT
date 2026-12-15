@@ -10,7 +10,8 @@ import torch
 
 from honf_forward_core.content_hypergraph import ContentHypergraphCoreV2
 from honf_forward_core.models import relation_anchored_config
-from honf_runtime.unified_training import OptimizerGroupSpec, ScheduleSpec
+from honf_runtime.paths import PROJECT_ROOT
+from honf_runtime.unified_training import OptimizerGroupSpec, SamplingKey, ScheduleSpec
 
 from ..relation_anchored import WindRelationAnchoredAdapter
 from .content_hypergraph_task import (
@@ -24,13 +25,21 @@ from .joint_task import (
 from .unified_task import _fit_train_role_scales, _role_counts_for_query_count
 
 
+def _saved_wind_path(value):
+    """Resolve historical paths anchored at the directory containing HONF_Proj."""
+    path = Path(value).expanduser()
+    if path.parts[:1] == ('HONF_Proj',):
+        return PROJECT_ROOT.joinpath(*path.parts[1:])
+    return path
+
+
 def _load_replayed_full_train_transforms(*, existing_cache, **kwargs):
     """Reuse a moved TRAIN420 cache after replaying every TRAIN fit draw."""
     try:
         return _fit_or_load_formal_transforms(**kwargs)
     except FileNotFoundError:
         pass
-    path = Path(existing_cache).expanduser().resolve(strict=True)
+    path = _saved_wind_path(existing_cache).absolute()
     payload = json.loads(path.read_text(encoding="utf-8"))
     key = payload["cache_key"]
     saved = _read_transform_cache(path, key)
@@ -73,7 +82,7 @@ def _load_panel_verified_role_scales(*, existing_cache, **kwargs):
         return _fit_or_load_role_scales(**kwargs)
     except FileNotFoundError:
         pass
-    path = Path(existing_cache).expanduser().resolve(strict=True)
+    path = _saved_wind_path(existing_cache).absolute()
     payload = json.loads(path.read_text(encoding="utf-8"))
     old_key = payload["cache_key"]
     saved = _read_role_scale_cache(path, old_key)
@@ -120,6 +129,12 @@ class WindRelationAnchoredTask(WindContentHypergraphTaskV2):
             microbatch_size=self.max_microbatch_cases, optimizer_schedule=vars(self._schedule()),
             primary_queries_per_case=self.primary_queries,
             sampling_dataset_id=self.sampling_dataset_id, scene_execution="batched with masked module padding")
+        if "initialization_seed" in self.recipe:
+            result["training"].update(initialization_seed=int(self.recipe["initialization_seed"]),
+                                      sampling_seed=int(self.seed))
+        if hasattr(self, "evaluation_validation_rows"):
+            result["evaluation_panels"] = {"train_rows": list(self.evaluation_train_rows),
+                                           "validation_rows": list(self.evaluation_validation_rows)}
         if self.recipe["schema"] in ("wind_relation_anchored_r15_2_v2", "wind_relation_anchored_v1"):
             result["training"].update(physical_batch_size=self.max_microbatch_cases,
                                       gradient_accumulation=self.recipe.get("gradient_accumulation", False))
@@ -129,6 +144,10 @@ class WindRelationAnchoredTask(WindContentHypergraphTaskV2):
                 "role_query_counts": _role_counts_for_query_count(self.validation_query_count),
                 "sampling_epoch": 0, "partition": ("original fixed VALID90" if self.recipe["protocol"] == "full_train1000" else "fixed DEV24"),
             }
+            if hasattr(self, "evaluation_validation_rows"):
+                result["validation"]["partition"] = (
+                    "complete declared validation membership" if self.recipe.get("validation_membership") == "full"
+                    else "explicit input-selected validation panel")
         result["uncovered_train_module_count_strata"] = list(
             self.manifest.get("train_layout_selection", {}).get("uncovered_turbine_count_strata_by_limited_selection", ()))
         return result
@@ -204,6 +223,70 @@ class WindRelationAnchoredTask(WindContentHypergraphTaskV2):
         self.training_samples = int(state.get("training_samples", 0))
         self.validation_samples = int(state.get("validation_samples", 0))
 
+    def training_history_columns(self):
+        """Record the actual joint Wind losses in their executed order."""
+        from .unified_task import ROLE_NAMES
+        losses = tuple(f"train_losses.native_role/{role}" for role in ROLE_NAMES)
+        auxiliary = tuple(f"train_losses.{name}" for name in getattr(self, "auxiliary_loss_names", ()))
+        work = ("native_receivers", "active_physical_sources", "module_padding_slots",
+                "environment_records", "complete_native_prediction", "gradient_norm")
+        return (*losses, *auxiliary, *(f"work_counts.{name}" for name in work))
+
+    def training_column_definitions(self):
+        names = ("native_receivers", "active_physical_sources", "module_padding_slots",
+                 "environment_records", "complete_native_prediction")
+        return {f"work_counts.{name}": {"dtype": "float", "unit": "count",
+                    "meaning": "Epoch sum of " + name.replace("_", " ")} for name in names}
+
+    def validation_batches(self):
+        if not hasattr(self, "evaluation_validation_rows"):
+            return super().validation_batches()
+        def batches():
+            for batch in self.native_evaluation_batches("validation", self.evaluation_validation_rows,
+                                                         microbatch_size=self.validation_microbatch_cases):
+                self.validation_samples += len(batch.case_keys)
+                yield batch
+        return batches()
+
+    def reduce_native_metrics(self, records, *, expected_rows=None):
+        if expected_rows is None and hasattr(self, "evaluation_validation_rows"):
+            expected_rows = self.evaluation_validation_rows
+        return super().reduce_native_metrics(records, expected_rows=expected_rows)
+
+    def native_evaluation_rows(self, split, case_keys=None):
+        if hasattr(self, "evaluation_validation_rows"):
+            admitted = self.evaluation_validation_rows if split == "validation" else (
+                self.evaluation_train_rows if split == "train" else None)
+            if admitted is None:
+                raise ValueError("Wind evaluation split must be validation or train.")
+            rows = tuple(admitted if case_keys is None else map(int, case_keys))
+            if not rows or len(set(rows)) != len(rows) or not set(rows) <= set(admitted):
+                raise ValueError("Wind evaluation rows must belong to the explicit admitted panel.")
+            return rows
+        return super().native_evaluation_rows(split, case_keys)
+
+    def native_evaluation_batches(self, split="validation", case_keys=None, *, microbatch_size=None):
+        if not hasattr(self, "evaluation_validation_rows"):
+            return super().native_evaluation_batches(split, case_keys, microbatch_size=microbatch_size)
+        rows = self.native_evaluation_rows(split, case_keys)
+        chunk = self.validation_microbatch_cases if microbatch_size is None else int(microbatch_size)
+        if not 1 <= chunk <= self.validation_microbatch_cases:
+            raise ValueError("Wind panel microbatch must fit the declared evaluation batch size.")
+        def batches():
+            for batch_index, start in enumerate(range(0, len(rows), chunk)):
+                key = SamplingKey(self.seed, 0, 0, batch_index, "native_endpoint", "shared",
+                                  sampling_version=self.sampling_version, dataset_id=self.sampling_dataset_id)
+                yield self._make_batch(rows[start:start + chunk], key, validation=split == "validation",
+                    query_count=self.validation_query_count, stream_validation=True, track_samples=False)
+        return batches()
+
+    def reduce_native_evaluation_metrics(self, records, *, split, case_keys=None):
+        result = dict(super().reduce_native_evaluation_metrics(records, split=split, case_keys=case_keys))
+        if hasattr(self, "evaluation_validation_rows"):
+            result["query_count_per_row"] = self.validation_query_count
+            result["endpoint_selection"] = "explicit input-selected evaluation panel"
+        return result
+
 
 def build_wind_relation_anchored_task(recipe, device):
     """Load the existing subset or original full split and build a fresh model."""
@@ -261,6 +344,34 @@ def _validate_generic_recipe(value):
         raise ValueError("Wind generic recipe requires the native membership cache bound.")
     if not value.get("existing_role_scale_cache") or (value["protocol"] == "full_train1000" and not value.get("existing_transform_cache")):
         raise ValueError("Wind generic recipe requires existing train-fitted calibration bindings.")
+    if "initialization_seed" in value and (type(value["initialization_seed"]) is not int or value["initialization_seed"] < 0):
+        raise ValueError("Wind initialization_seed must be a nonnegative integer.")
+    if value.get("message_reuse", "coefficient_only") not in ("coefficient_only", "receiver_specific"):
+        raise ValueError("Wind message_reuse must be coefficient_only or receiver_specific.")
+
+def _configure_evaluation_panels(provider, value):
+    """Bind explicit TRAIN diagnostics and either sampled or full validation."""
+    membership = value.get("validation_membership")
+    if membership not in (None, "full"):
+        raise ValueError("validation_membership must be 'full' when specified.")
+    if membership == "full" and "evaluation_validation_rows" in value:
+        raise ValueError("Full validation derives its rows from the declared split; omit evaluation_validation_rows.")
+    if membership == "full" or "evaluation_validation_rows" in value or "evaluation_train_rows" in value:
+        for field, available in (("evaluation_train_rows", provider.train_rows),
+                                 ("evaluation_validation_rows", provider.validation_rows)):
+            raw = list(map(int, available)) if field == "evaluation_validation_rows" and membership == "full" else value.get(field)
+            limit = 9 if field == "evaluation_train_rows" and len(available) == 72 else int(np.ceil(.1 * len(available)))
+            if field == "evaluation_validation_rows" and membership == "full":
+                limit = len(available)
+            if (not isinstance(raw, list) or not raw or any(type(row) is not int for row in raw)
+                    or len(raw) != len(set(raw)) or not set(raw) <= set(map(int, available))
+                    or len(raw) > limit):
+                raise ValueError(f"{field} must declare unique input-selected rows within its allowed split coverage.")
+            setattr(provider, field, tuple(raw))
+        provider.training_output_policy = "csv_v3"
+        if membership == "full":
+            provider.wind_validation_csv_components = True
+
 
 def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
     """Build from a case-specific validated workload without changing legacy validation."""
@@ -272,6 +383,12 @@ def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
                       "thermal_response_rank": 0, "local_hidden_dim": 128, "dropout": 0.0})
     if full:
         old["approved_stop_after"] = 1000
+    # Only the native loader receives resolved locations. Keep the recorded
+    # scientific recipe intact for state restoration and identity comparisons.
+    for key in ("pilot_root", "role_scale_cache_dir", "manifest_path",
+                "normalization_path", "normalization_binding_path"):
+        if key in old:
+            old[key] = str(_saved_wind_path(old[key]))
     existing_cache = value["existing_role_scale_cache"]
     _, provider = _build_wind_content_task(old, "cpu", schema_version=2,
         require_prebuilt_catalogue=True,
@@ -286,16 +403,19 @@ def _build_wind_relation_anchored_from_validated(value, device, *, full, tuned):
         provider.validation_query_count = int(value["validation_queries"])
         provider.validation_microbatch_cases = int(value["validation_microbatch_size"])
     native_identity = provider.identity_payload()
+    initialization_seed = int(value.get("initialization_seed", 42))
     base = ContentHypergraphCoreV2(module_input_dim=2, environment_input_dim=7, coordinate_dim=3,
         query_input_dim=7, operating_input_dim=11, output_dim=3, architecture="A2-D", context_dim=128,
-        num_heads=4, context_depth=2, local_hidden_dim=128, dropout=0.0, init_seed=42).get_config()
+        num_heads=4, context_depth=2, local_hidden_dim=128, dropout=0.0, init_seed=initialization_seed).get_config()
     config = relation_anchored_config("relation_anchored", base, input_dataset="wind",
-                                      query_tile_size=int(value["query_tile_size"]))
+                                      query_tile_size=int(value["query_tile_size"]),
+                                      message_reuse=value.get("message_reuse", "coefficient_only"))
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(42)
+        torch.manual_seed(initialization_seed)
         model = WindRelationAnchoredAdapter(provider.adapter.normalizer, provider.adapter.background_profile,
                                             core_config=config, environment_shape=shape).to(device)
     provider.__class__ = WindRelationAnchoredTask
     provider._native_identity = native_identity
     provider.model, provider.recipe, provider.total_epochs, provider.device = model, value, int(value["total_epochs"]), torch.device(device)
+    _configure_evaluation_panels(provider, value)
     return model, provider

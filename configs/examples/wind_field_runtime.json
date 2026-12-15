@@ -1,0 +1,6 @@
+{
+  "indexed_native": true,
+  "indexed_response": true,
+  "retention": 0.5,
+  "checkpoint_above_bytes": 25769803776
+}

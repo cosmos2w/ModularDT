@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .anchored import AnchoredMemberRoutingCore
+from .anchored import AnchoredMemberRoutingCore, _fused_reader
 from .primitives import build_joint_member_measure
 
 
@@ -33,6 +33,10 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             raise ValueError("R14 detail requires local_e_cover.")
         if reader_capability not in ("anchored", "evidence_strength", "all_native"):
             raise ValueError("Unsupported detail reader capability.")
+        if reader_capability == "all_native" and kwargs.get("within_role_access_prior", "learned") != "learned":
+            raise ValueError("All-native reads have no selected access rows for a within-role prior.")
+        if reader_capability == "all_native" and kwargs.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Receiver-specific message reuse requires receiver-addressed member reads.")
         self.reader_capability = reader_capability
         super().__init__(base_model_config, locator_mode=locator_mode, **kwargs)
         # Do not change any inherited initialization or the caller's RNG state.
@@ -57,6 +61,10 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
         capability = config.pop("reader_capability", "anchored")
         if capability not in ("anchored", "evidence_strength", "all_native"):
             raise ValueError("Unsupported detail reader capability.")
+        if capability == "all_native" and config.get("within_role_access_prior", "learned") != "learned":
+            raise ValueError("All-native reads have no selected access rows for a within-role prior.")
+        if capability == "all_native" and config.get("message_reuse", "coefficient_only") != "coefficient_only":
+            raise ValueError("Receiver-specific message reuse requires receiver-addressed member reads.")
         super().validate_config(config)
         if config["locator_mode"] != "local_e_cover":
             raise ValueError("R14 detail requires local_e_cover.")
@@ -74,10 +82,13 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
                    input_dataset=config["input_dataset"], query_tile_size=config["query_tile_size"],
                    retained_mass=config["retained_mass"], score_calibration=config["score_calibration"],
                    access_measure=config.get("access_measure", "inventory_unit_total"),
+                   within_role_access_prior=config.get("within_role_access_prior", "learned"),
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
                    ee_initial_tau=config.get("ee_initial_tau"),
-                   reader_capability=config.get("reader_capability", "anchored"))
+                   environment_read_statistic=config.get("environment_read_statistic", "count_normalized_entropy"),
+                   reader_capability=config.get("reader_capability", "anchored"),
+                   message_reuse=config.get("message_reuse", "coefficient_only"))
 
     def _packed_memberships(self, prepared, query, table, intervention):
         if self.reader_capability != "all_native":
@@ -101,6 +112,13 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
                 "original": ids[b[rid], member], "is_module": is_module,
                 "pair_key": ((b[rid] * query.num_queries + q[rid]) * total + member)}
 
+    def _supports_checkpoint_integer_plan(self, intervention):
+        # The all-native reader builds a different prior from the scene measure.
+        return (self.reader_capability != "all_native"
+                and self._packed_memberships.__func__ is DetailAnchoredMemberRoutingCore._packed_memberships
+                and intervention.get("access_intervention") is None
+                and intervention.get("directory_intervention") is None)
+
     def decode_paired(self, organization, query, *, intervention=None, return_trace=False, trace_request=None):
         if self.reader_capability != "all_native":
             return super().decode_paired(organization, query, intervention=intervention,
@@ -110,7 +128,7 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
         return output, output, {}
 
     def _selected_member_values(self, prepared, query, qstates, role, batch, query_index, slot):
-        values, _ = super()._selected_member_values(prepared, query, qstates, role, batch, query_index, slot)
+        values = prepared.member_values_M if role == "M" else prepared.member_values_E
         rows = torch.stack((batch, query_index, slot), dim=-1)
         geometry = self._pair_geometry(prepared.scene, query, role, rows)
         relative = geometry[:, :self.coordinate_dim]
@@ -120,9 +138,15 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             gamma.extend((phase.sin(), phase.cos()))
         local = geometry[:, -self.coordinate_dim:]
         query_value = self.query_value[role](qstates)
-        message = F.silu(values + query_value[batch, query_index]
-                         + self.relative_value[role](torch.cat(gamma, dim=-1))
-                         + self.local_value[role](local))
+        if _fused_reader(values):
+            from .training_kernels import gather_add
+            message = F.silu(gather_add(values, query_value, batch, slot, query_index,
+                                        self.relative_value[role](torch.cat(gamma, dim=-1)),
+                                        self.local_value[role](local)))
+        else:
+            message = F.silu(values[batch, slot] + query_value[batch, query_index]
+                             + self.relative_value[role](torch.cat(gamma, dim=-1))
+                             + self.local_value[role](local))
         return message, {f"query_relative_value_pairs_{role}": slot.numel(),
                          f"query_value_projection_rows_{role}": query.batch_size * query.num_queries}
 

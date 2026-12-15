@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -30,8 +31,20 @@ from torch import nn
 from tqdm.auto import tqdm
 
 from .paths import PROJECT_ROOT
+from .field_execution import FieldExecution, is_staged_field_response
+from .parameter_averaging import ParameterAveraging, validate_parameter_averaging_config
 from .reproducibility import environment_snapshot, source_state_snapshot
 from .run_layout import RunLayout, resolve_checkpoint
+# Keep these imports for existing callers and saved-history tools.
+from .training_output import (
+    _atomic_json,
+    _compact_training_history as _compact_training_history,
+    _curve_provider_identity,
+    _expand_training_history as _expand_training_history,
+    _render_loss_curves,
+    _write_training_history,
+    read_training_history as read_training_history,
+)
 
 
 def _exclusive_training_run(function):
@@ -258,6 +271,7 @@ class EngineConfig:
     sampling_version: str = SamplingKey.LEGACY_VERSION
     training_mode: str = "refinement"
     write_initial_artifacts: bool = False
+    parameter_averaging: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("refinement", "joint"):
@@ -266,6 +280,8 @@ class EngineConfig:
             raise ValueError("Initial artifact control must be boolean.")
         if type(self.progress_enabled) is not bool:
             raise ValueError("Progress display control must be boolean.")
+        if self.parameter_averaging is not None:
+            validate_parameter_averaging_config(self.parameter_averaging)
         if self.sampling_version not in SamplingKey.SUPPORTED_VERSIONS:
             raise ValueError(f"Unsupported query sampling version {self.sampling_version!r}.")
         if min(self.microbatch_cases, self.effective_cases, self.total_epochs, self.monitor_every) < 1:
@@ -320,7 +336,8 @@ def _engine_config_payload(config: EngineConfig) -> dict[str, Any]:
                           ("latest_every", None), ("curve_every", 10),
                           ("progress_enabled", True),
                           ("sampling_version", SamplingKey.LEGACY_VERSION),
-                          ("training_mode", "refinement"), ("write_initial_artifacts", False)):
+                          ("training_mode", "refinement"), ("write_initial_artifacts", False),
+                          ("parameter_averaging", None)):
         if payload[name] == default:
             payload.pop(name)
     # Older identities omitted both the default (None) and explicit disabled
@@ -329,6 +346,16 @@ def _engine_config_payload(config: EngineConfig) -> dict[str, Any]:
     if payload.get("curve_every", object()) is None:
         payload.pop("curve_every")
     return payload
+
+
+def _extend_observation_checkpoints(previous: Sequence[int], before: int, after: int) -> list[int]:
+    """Preserve declared milestones and add future 100-epoch milestones."""
+    if (type(before) is not int or type(after) is not int or before < 1 or after <= before
+            or not isinstance(previous, (tuple, list))
+            or any(type(epoch) is not int or not 1 <= epoch <= before for epoch in previous)
+            or list(previous) != sorted(set(previous))):
+        raise ValueError("Invalid observation-response horizon or checkpoint milestones.")
+    return list(previous) + list(range((before // 100 + 1) * 100, after + 1, 100))
 
 
 def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, Any],
@@ -378,9 +405,92 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
             before = old.get("engine_config", {}).get("total_epochs")
             after = new.get("engine_config", {}).get("total_epochs")
             schedules = old.get("optimizer_schedule_contract", [])
+            native_training = recipe.get("training", {})
+            # The original recipe owns activation and both samplers. Extension
+            # changes only the stop epoch and future checkpoint milestones.
+            staged = is_staged_field_response(recipe)
+            if staged or recipe.get("training_profile") == "observation_response":
+                try:
+                    checkpoints = _extend_observation_checkpoints(
+                        old.get("engine_config", {}).get("checkpoint_epochs"), before, after)
+                except (TypeError, ValueError):
+                    raise ValueError(message) from None
+                if (allow_microbatch_change or allow_query_tile_change
+                        or new.get("engine_config", {}).get("checkpoint_epochs") != checkpoints):
+                    raise ValueError(message)
+                amended = copy.deepcopy(old)
+                amended["engine_config"]["total_epochs"] = after
+                amended["engine_config"]["checkpoint_epochs"] = checkpoints
+                if amended != new:
+                    raise ValueError(message)
+                return {"kind": ("explicit_field_response_formal_horizon_extension" if staged else
+                                 "explicit_observation_response_horizon_extension"),
+                        "previous_horizon": before, "execution_horizon": after,
+                        "optimizer_schedule_unchanged": True,
+                        "trajectory_note": "Only the execution horizon and future checkpoint milestones change; the saved recipe, optimizer schedule, data, sampling and objective remain unchanged."}
+            if (recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")
+                    and isinstance(recipe.get("dataset"), dict)
+                    and recipe["dataset"].get("name") == "thermal"):
+                profile = recipe["training_profile"]
+                variant_key = {"native_pair": "thermal_native_pair", "field_response": "thermal_field_response",
+                               "local_multisecant_response": "thermal_local_response"}[profile]
+                variant = recipe.get(variant_key, {}).get("variant")
+                allowed_variants = {"native_pair": ("field_only", "state_anchors", "functional_contrast"),
+                                    "field_response": ("field_anchors", "field_response"),
+                                    "local_multisecant_response": ("state_anchors", "uniform_response", "multisecant_response", "soft_inverse_response",
+                                                                   "trace_matched_uniform_response")}[profile]
+                expected_schedule = {"peak_lr": 3e-4, "warmup_start_lr": 3e-4,
+                    "warmup_epochs": 0, "hold_through_epoch": 1000,
+                    "total_epochs": 2000, "final_lr": 3e-5}
+                original_horizon = native_training.get("local_horizon")
+                if profile == "field_response" and original_horizon == 2000:
+                    # The original fresh run can include earlier milestones
+                    # (for example its shared epoch-10 prefix). Keep all of
+                    # them and add only future 100-epoch milestones.
+                    try:
+                        expected_after = _extend_observation_checkpoints(
+                            native_training.get("checkpoint_epochs", list(range(100, 2001, 100))),
+                            2000, after)
+                        expected_before = [epoch for epoch in expected_after if epoch <= before]
+                    except (TypeError, ValueError):
+                        raise ValueError(message) from None
+                    minimum_before = 2000
+                else:
+                    expected_before = list(range(100, before + 1, 100)) if type(before) is int else None
+                    expected_after = list(range(100, after + 1, 100)) if type(after) is int else None
+                    minimum_before = 100
+                if (allow_microbatch_change or allow_query_tile_change
+                        or variant not in allowed_variants
+                        or native_training.get("membership") != "full_train600"
+                        or original_horizon not in ((100, 2000) if profile == "field_response" else (100,))
+                        or native_training.get("optimizer_schedule_horizon") != 2000
+                        or type(before) is not int or type(after) is not int
+                        or not minimum_before <= before < after
+                        or old["engine_config"].get("checkpoint_epochs") != expected_before
+                        or new["engine_config"].get("checkpoint_epochs") != expected_after
+                        or len(schedules) != 1 or schedules[0].get("schedule") != expected_schedule
+                        or old.get("provider_identity", {}).get("training", {}).get("optimizer_schedule") != expected_schedule):
+                    raise ValueError(message)
+                amended = copy.deepcopy(old)
+                amended["engine_config"]["total_epochs"] = after
+                amended["engine_config"]["checkpoint_epochs"] = new["engine_config"]["checkpoint_epochs"]
+                if amended != new:
+                    raise ValueError(message)
+                return {"kind": f"explicit_{profile}_formal_horizon_extension",
+                        "previous_horizon": before, "execution_horizon": after,
+                        "optimizer_schedule_unchanged": True,
+                        "trajectory_note": "Only the execution horizon and future 100-epoch milestones change; the original 2000-epoch optimizer schedule and scientific identity are preserved. After its schedule ends, the existing final learning rate remains clamped."}
             wind_extension = (recipe.get("dataset") == "wind"
                               and recipe.get("schema") in ("wind_relation_anchored_r15_2_v2", "wind_relation_anchored_v1")
                               and type(before) is int and before >= (1000 if recipe.get("schema") == "wind_relation_anchored_r15_2_v2" else 100))
+            if wind_extension and recipe.get("training_profile") == "field_response":
+                try:
+                    expected_checkpoints = _extend_observation_checkpoints(
+                        old["engine_config"].get("checkpoint_epochs"), before, after)
+                except (TypeError, ValueError):
+                    raise ValueError(message) from None
+            else:
+                expected_checkpoints = list(range(100, after + 1, 100)) if type(after) is int else None
             thermal = recipe.get("thermal_port_response", {})
             thermal_extension = (isinstance(recipe.get("dataset"), dict)
                                  and recipe["dataset"].get("name") == "thermal"
@@ -400,8 +510,9 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
             if (allow_microbatch_change or not (wind_extension or thermal_extension or r16_10_extension)
                     or type(before) is not int or type(after) is not int
                     or before % 100 or after <= before or after % 100
-                    or old["engine_config"].get("checkpoint_epochs") != list(range(100, before + 1, 100))
-                    or new["engine_config"].get("checkpoint_epochs") != list(range(100, after + 1, 100))
+                    or (not (wind_extension and recipe.get("training_profile") == "field_response")
+                        and old["engine_config"].get("checkpoint_epochs") != list(range(100, before + 1, 100)))
+                    or new["engine_config"].get("checkpoint_epochs") != expected_checkpoints
                     or not schedules):
                 raise ValueError(message)
             for group in schedules:
@@ -881,1051 +992,6 @@ def _diagnostic_age_branch_amendment(
             "child_history_scope": "only new diagnostic visits and updates; inherited fitting exposure retained in parent identity"}
 
 
-def _render_loss_curves(history: Sequence[Mapping[str, Any]], output: Path, field_metric: str,
-                        loss_metadata: Mapping[str, Mapping[str, str]] | None = None,
-                        provider_identity: Mapping[str, Any] | None = None) -> None:
-    """Write grouped TRAIN/VALIDATION curves and preserve historical metric meaning."""
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-
-    joint_run = any(row.get("phase") == "joint" for row in history)
-    joint_member_routing_arm_prefixes = ("R13-5-", "R13-5A-", "R13-5B-")
-    joint_member_routing_run = any(
-        str(row.get("arm", "")).startswith(joint_member_routing_arm_prefixes) for row in history
-    )
-    anchored_member_routing_run = any(
-        row.get("arm") in ("R13-8-A-EAnchor", "R13-8-L-LocalECover", "R14-Detail-LocalECover") for row in history
-    )
-    paired_member_routing_run = joint_member_routing_run or anchored_member_routing_run
-    scratch_family_run = bool(provider_identity and
-                              provider_identity.get("recipe", {}).get("r16_10_family"))
-    legacy_response_run = bool(provider_identity and provider_identity.get("thermal_state_response"))
-    state_response_run = bool(provider_identity and
-                              provider_identity.get("state_response", {}).get("enabled", False))
-    response_run = legacy_response_run or scratch_family_run or state_response_run
-    member_routing_run = any(
-        str(row.get("arm", "")) in {"R13-3-Full", "R13-3-Route", "R13-3-Relative",
-                                      "R13-4-Full", "R13-4-Guide"}
-        or str(row.get("arm", "")).startswith(joint_member_routing_arm_prefixes)
-        or row.get("arm") in ("R13-8-A-EAnchor", "R13-8-L-LocalECover", "R14-Detail-LocalECover") for row in history
-    )
-    canonical_val89_joint = any(
-        (isinstance(row.get("validation"), Mapping)
-         and (row["validation"].get("scope") == "canonical_VAL89_exposed"
-              or row["validation"].get("case_count") == 89))
-        or (str(row.get("arm", "")).startswith(
-                ("R13-3-", "R13-4-", "R13-8-", "R14-", *joint_member_routing_arm_prefixes))
-            and row.get("case_visits") == 600)
-        for row in history
-    )
-    joint_validation_label = "exposed VAL89" if canonical_val89_joint else "exposed DEV"
-    if scratch_family_run:
-        joint_validation_label = "sampled VAL9/89"
-    elif state_response_run:
-        joint_validation_label = "configured validation panel"
-    budgeted_native_run = any(isinstance(row.get("native_budgeted_routing_state"), Mapping) for row in history)
-    member_routing_native_terms = {
-        "flow/u", "flow/v", "flow/p", "flow/omega",
-        "temperature/fluid", "temperature/surface", "temperature/material", "q_proxy",
-    }
-
-    def objective_at(row: Mapping[str, Any]) -> Mapping[str, Any]:
-        objective = row.get("validation_objective")
-        if not isinstance(objective, Mapping):
-            validation = row.get("validation", {})
-            objective = validation.get("loss_objective") if isinstance(validation, Mapping) else None
-        return objective if isinstance(objective, Mapping) else {}
-
-    def term_group(name: str) -> int:
-        if scratch_family_run and name.startswith("family/"):
-            return 1
-        if name in member_routing_native_terms:
-            return 0
-        if loss_metadata and name in loss_metadata:
-            return {"native_prediction": 0, "physics": 1, "routing": 2}.get(
-                loss_metadata[name].get("panel", "native_prediction"), 0)
-        if name in {"operator_residual", "response"}:
-            return 1
-        if name in {"base_loss", "router_importance_loss", "expected_work", "budget_work_penalty"}:
-            return 2
-        if name == "reconstruction" or name.startswith("native_role/"):
-            return 0
-        return 2
-
-    def term_label(name: str) -> str:
-        if loss_metadata and name in loss_metadata:
-            return loss_metadata[name].get("label", name.replace("_", " "))
-        if name == "reconstruction":
-            return "Field prediction loss"
-        if name == "response":
-            return "Response prediction loss"
-        if name == "operator_residual":
-            return "Heat-balance residual loss"
-        if name == "base_loss":
-            return "Coarse-vs-fine prediction loss"
-        if name == "router_importance_loss":
-            return "Router probability loss"
-        if name == "expected_work":
-            return "Expected selected-read penalty"
-        if name == "budget_work_penalty":
-            return "Equal-case macro work-constraint penalty"
-        if name.startswith("native_role/"):
-            role = name.split("/", 1)[1]
-            role_labels = {
-                "downstream_envelope": "Downstream-region",
-                "hub_slab": "Hub-height slab",
-                "near_turbine": "Near-turbine hub-slab",
-                "volume": "Full-volume",
-                "background": "Background-region",
-            }
-            return f"{role_labels.get(role, role.replace('_', ' ').title())} velocity loss"
-        if name in member_routing_native_terms:
-            member_routing_labels = {
-                "flow/u": "Flow u loss",
-                "flow/v": "Flow v loss",
-                "flow/p": "Pressure loss",
-                "flow/omega": "Vorticity loss",
-                "temperature/fluid": "Fluid temperature loss",
-                "temperature/surface": "Surface temperature loss",
-                "temperature/material": "Material temperature loss",
-                "q_proxy": "Heat-flux proxy loss",
-            }
-            if name in member_routing_labels:
-                return member_routing_labels[name]
-        return name.replace("_", " ")
-
-    wind_role_regions = {
-        "volume": "All sampled native-volume cells; D is the reference rotor diameter.",
-        "hub_slab": "Native cells within 0.5D vertically of hub height: |z - z_hub| <= 0.5D; D is the reference rotor diameter.",
-        "downstream_envelope": (
-            "Geometry-defined sampling region from each active hub: 0 < dx <= 10D and "
-            "sqrt(dy^2 + dz^2) <= 1.5D; D is the reference rotor diameter. This is not a physical wake label."
-        ),
-        "near_turbine": (
-            "Native cells within 1.5D horizontal x-y distance of an active hub and within the hub-height slab; "
-            "D is the reference rotor diameter."
-        ),
-        "background": "Complement of the downstream region and hub-height slab; D is the reference rotor diameter.",
-    }
-
-    def term_definition(name: str) -> dict[str, str]:
-        if loss_metadata and name in loss_metadata:
-            return dict(loss_metadata[name])
-        if name in member_routing_native_terms:
-            return {
-                "panel": "native_prediction",
-                "label": term_label(name),
-                "unit": "dimensionless weighted native prediction loss contribution",
-                "formula": "Native field prediction objective for this output, using the run's TRAIN-fitted normalizer and the native task reduction.",
-                "weight": "Native task configuration; TRAIN history records the weighted contribution.",
-            }
-        if name == "reconstruction":
-            return {
-                "panel": "native_prediction",
-                "label": term_label(name),
-                "unit": "dimensionless weighted scaled squared-error contribution",
-                "formula": "Per case: mean of the scaled fluid, surface, and material mean-square errors, plus 0.05 times scaled q-proxy mean-square error. Adaptive TRAIN may blend 75% main-path loss and 25% already-computed fine-path loss; hard VALIDATION uses the main path only.",
-                "weight": "Overall provider weight 1.0; q-proxy coefficient 0.05.",
-            }
-        if name == "response":
-            return {
-                "panel": "physics",
-                "label": term_label(name),
-                "unit": "dimensionless weighted scaled squared-error contribution",
-                "formula": "Mean-square response prediction error on eligible TRAIN response targets; no response target is available in exposed VALIDATION.",
-                "weight": "Recipe response_coefficient.",
-            }
-        if name == "operator_residual":
-            return {
-                "panel": "physics",
-                "label": term_label(name),
-                "unit": "dimensionless weighted normalized squared-residual contribution",
-                "formula": "Mean-square discrete heat-balance residual normalized by the fixed TRAIN temperature scale; stored residual supervision is TRAIN-only.",
-                "weight": "Recipe operator_coefficient.",
-            }
-        if name == "base_loss":
-            return {
-                "panel": "routing",
-                "label": term_label(name),
-                "unit": "dimensionless weighted prediction squared-error contribution",
-                "formula": "Mean-square error between coarse-path and fine-path predictions, normalized by the fixed TRAIN scale; omitted on hard VALIDATION because no extra fine reference is computed.",
-                "weight": "Configured approximation coefficient 0.1 divided by the squared fixed TRAIN scale.",
-            }
-        if name == "router_importance_loss":
-            return {
-                "panel": "routing",
-                "label": term_label(name),
-                "unit": "dimensionless weighted probability squared-error contribution",
-                "formula": "Mean-square router probability error against detached residual-importance targets; omitted on hard VALIDATION because target construction requires fine-detail values.",
-                "weight": "0.01.",
-            }
-        if name == "expected_work":
-            return {
-                "panel": "routing",
-                "label": term_label(name),
-                "unit": "dimensionless weighted expected selected-read fraction",
-                "formula": "Expected selected fine reads divided by active receiver-source pairs, multiplied by the calibrated TRAIN penalty weight.",
-                "weight": "TRAIN-calibrated coefficient, capped by the provider configuration.",
-            }
-        if name == "budget_work_penalty":
-            return {
-                "panel": "routing",
-                "label": term_label(name),
-                "unit": "dimensionless equal-case macro constraint penalty",
-                "formula": "lambda*[mean_case(C_i - target_i)]+ + zeta/2*[mean_case(C_i - target_i)]+^2; the hinge is applied after equal-case normalization across the complete optimizer update, including any scheduled response request.",
-                "weight": "Serialized Round8 dual state; logged as a reporting value and differentiated through the exact macro residual chain rule.",
-            }
-        if name.startswith("native_role/"):
-            role = name.split("/", 1)[1]
-            role_region = wind_role_regions.get(role, "fixed native role sample; see task recipe")
-            return {
-                "panel": "native_prediction",
-                "label": term_label(name),
-                "unit": "dimensionless weighted normalized velocity squared-error contribution",
-                "formula": "Mean-square xyz velocity error divided by the squared fixed TRAIN scale s_role^2 (s_role is in m/s); hard VALIDATION uses the deployed main path without fine-path replay. "
-                          "Adaptive TRAIN blends 75% main and 25% fine-path losses outside warmup.",
-                "weight": "0.2 per native role.",
-                "role_region": role_region,
-            }
-        return {
-            "panel": "routing",
-            "label": term_label(name),
-            "unit": "provider-defined weighted loss contribution",
-            "formula": "Provider objective term; see run configuration for its specific prediction, residual, or routing definition.",
-            "weight": "Provider-defined; validation weights by epoch are listed separately.",
-        }
-
-    def value_at(row: Mapping[str, Any], name: str, source: str) -> float | None:
-        if source == "train":
-            value = row.get("train_losses", {}).get(name)
-        else:
-            value = objective_at(row).get("terms", {}).get(name)
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    def plot_series(
-        axis: Any, epochs: Sequence[Any], values: Sequence[Any], *, label: str,
-        color: Any = None, linestyle: str = "-", marker: str = ".",
-    ) -> int:
-        numeric = np.asarray(values, dtype=np.float64)
-        invalid = ~np.isfinite(numeric) | (numeric <= 0.0)
-        masked_count = int(invalid.sum())
-        axis.set_yscale("log")
-        if masked_count < len(values):
-            axis.plot(epochs, np.ma.masked_where(invalid, numeric), linestyle=linestyle,
-                      marker=(marker if len(values) <= 100 else None), label=label, color=color)
-        return masked_count
-
-    names: set[str] = set()
-    for row in history:
-        names.update(str(name) for name in row.get("train_losses", {}))
-        names.update(str(name) for name in objective_at(row).get("terms", {}))
-    all_names = sorted(names)
-    figure = Figure(figsize=(15.5, 8.2), constrained_layout=True)
-    FigureCanvasAgg(figure)
-    axes = figure.subplots(2, 3, squeeze=False).ravel()
-    colors = {name: f"C{index % 10}" for index, name in enumerate(all_names)}
-    masked_count_total = 0
-
-    def set_panel_title(axis: Any, heading: str, explanation: str, *, fontsize: float = 9.5) -> None:
-        axis.set_title(f"{heading}\n{explanation}", fontsize=fontsize, linespacing=1.1, pad=5)
-
-    def plot_term_group(axis: Any, group_index: int, selected_names: Sequence[str] | None = None) -> None:
-        nonlocal masked_count_total
-        group_names = ([name for name in all_names if term_group(name) == group_index]
-                       if selected_names is None else list(selected_names))
-        for name in group_names:
-            color = colors[name]
-            for source, series_label in (("train", "TRAIN"), ("validation", "HELD-OUT VALIDATION")):
-                response_weights = provider_identity.get("response_objective_weights", {}) if response_run else {}
-                if (source == "train" and name.startswith("response/")
-                        and response_weights.get(name.removeprefix("response/")) == 0):
-                    continue
-                points = [(int(row["epoch"]), value_at(row, name, source)) for row in history
-                          if type(row.get("epoch")) is int and value_at(row, name, source) is not None]
-                if points:
-                    masked_count_total += plot_series(
-                        axis, [item[0] for item in points], [item[1] for item in points],
-                        label=f"{series_label}: {term_label(name)}", color=color,
-                        linestyle="-" if source == "train" else "--",
-                        marker="." if source == "train" else "o",
-                    )
-        axis.set_xlabel("Completed epoch")
-        axis.grid(alpha=0.25, which="both")
-        if axis.lines:
-            if member_routing_run and group_index == 0:
-                handles, labels = axis.get_legend_handles_labels()
-                training_lines = [(handle, label) for handle, label in zip(handles, labels)
-                                  if label.startswith("TRAIN:")]
-                axis.legend([item[0] for item in training_lines],
-                            [item[1] for item in training_lines], ncol=2,
-                            fontsize=6.0, loc="best", frameon=False,
-                            title="TRAIN lines; same-color validation markers", title_fontsize=6.0)
-            else:
-                axis.legend(fontsize=7.0, loc="best", frameon=False)
-        else:
-            axis.set_yscale("log")
-            axis.set_ylim(1.0, 10.0)
-            empty_message = {
-                0: "No prediction losses saved",
-                1: "No physics or response losses saved",
-                2: "No approximation or routing losses saved",
-            }.get(group_index, "No losses saved for this group")
-            if member_routing_run and group_index == 1:
-                empty_message = "No separately fitted residual or response objective"
-            elif member_routing_run and group_index == 2:
-                empty_message = "No separately fitted routing loss"
-            axis.text(0.5, 0.5, empty_message, ha="center", va="center",
-                      transform=axis.transAxes)
-
-    # Each row records that epoch's weighted contributions; term inventories
-    # can legitimately change between phases.
-    total_axis = axes[0]
-
-    def recorded_sum(values: Any) -> float:
-        if not isinstance(values, Mapping) or not values:
-            return float("nan")
-        try:
-            numbers = [float(value) for value in values.values()]
-        except (TypeError, ValueError):
-            return float("nan")
-        return sum(numbers) if all(math.isfinite(value) for value in numbers) else float("nan")
-
-    train_rows = [row for row in history if type(row.get("epoch")) is int and row.get("train_losses")]
-    validation_rows = [row for row in history if type(row.get("epoch")) is int
-                       and (objective_at(row).get("terms") or "total" in objective_at(row))]
-    if train_rows:
-        masked_count_total += plot_series(
-            total_axis, [row["epoch"] for row in train_rows],
-            [recorded_sum(row["train_losses"]) for row in train_rows],
-            label=("TRAIN: optimized total" if response_run else "TRAIN: recorded weighted sum"),
-            color="C0", marker=".")
-    if validation_rows:
-        masked_count_total += plot_series(
-            total_axis, [row["epoch"] for row in validation_rows],
-            [recorded_sum({"total": objective_at(row)["total"]})
-             if "total" in objective_at(row) else recorded_sum(objective_at(row).get("terms"))
-             for row in validation_rows],
-            label=("VALIDATION: native total" if response_run else "VALIDATION: recorded total"),
-            color="C1", linestyle="--", marker="o")
-    else:
-        pending = not any(isinstance(row.get("validation"), Mapping) and row["validation"] for row in history)
-        total_axis.text(0.02, 0.10, "Validation: first review pending" if pending else
-                        "Validation objective losses were not recorded.", transform=total_axis.transAxes, fontsize=8)
-
-    # Keep a separate shared-name subtotal only when it differs in coverage.
-    comparable_rows = []
-    for row in history:
-        objective = objective_at(row)
-        matched = set(objective.get("matched_terms", ()))
-        if (matched and type(row.get("epoch")) is int
-                and (matched != set(row.get("train_losses", {})) or matched != set(objective.get("terms", {})))):
-            comparable_rows.append((int(row["epoch"]), objective))
-    if comparable_rows and not response_run:
-        for key, label, color, style, marker in (
-            ("training_matched_total", "TRAIN: shared-term subtotal", "C0", ":", "."),
-            ("validation_matched_total", "VALIDATION: shared-term subtotal", "C1", ":", "o"),
-        ):
-            points = [(epoch, objective.get(key)) for epoch, objective in comparable_rows
-                      if objective.get(key) is not None]
-            if points:
-                masked_count_total += plot_series(
-                    total_axis, [point[0] for point in points], [point[1] for point in points],
-                    label=label, color=color, linestyle=style, marker=marker,
-                )
-    if not total_axis.lines:
-        total_axis.set_yscale("log")
-        total_axis.set_ylim(1.0, 10.0)
-    if total_axis.lines:
-        total_axis.legend(fontsize=8, loc="best", frameon=False)
-    adaptive_run = any(str(row.get("arm", "")) == "adaptive_detail" for row in history)
-    train_validation_path_note = (
-        "TRAIN: mean of per-update means\nEach native loss = 0.5 full + 0.5 joint95 restricted\n"
-        "VALIDATION: pooled valid-element mean; joint95 restricted inference"
-        if paired_member_routing_run else
-        "TRAIN: mean of per-update means\nVALIDATION: pooled valid-element mean\n"
-        "All physical heads and shared blocks train jointly\nVALIDATION: same deployed joint path"
-        if joint_run else
-        "TRAIN: mean of per-update means\nVALIDATION: pooled valid-element mean\n"
-        "Adaptive TRAIN: 25% fine-path loss replay\nVALIDATION: hard main path"
-        if adaptive_run else
-        "TRAIN: mean of per-update means\nVALIDATION: pooled valid-element mean\n"
-        "TRAIN: phase-specific optimization path\nVALIDATION: hard main path"
-    )
-    set_panel_title(
-        total_axis, "Shared-name loss summaries",
-        f"{train_validation_path_note}",
-        fontsize=8.2,
-    )
-    total_axis.set_xlabel("Completed epoch")
-    total_axis.set_ylabel("Shared-name weighted loss sum (dimensionless)")
-    total_axis.grid(alpha=0.25, which="both")
-
-    native_axis, physics_axis, selector_axis, routing_axis, work_axis = axes[1:]
-    masked_before_native = masked_count_total
-    plot_term_group(native_axis, 0)
-    native_masked_count = masked_count_total - masked_before_native
-    wind_role_names = [name for name in all_names if name.startswith("native_role/")]
-    if wind_role_names:
-        set_panel_title(
-            native_axis, "Wind velocity losses by sampled region",
-            "Hub slab: |z-z_hub|<=0.5D; downstream: 0<dx<=10D\n"
-            "Downstream yz radius<=1.5D; D = reference rotor diameter",
-            fontsize=8.2,
-        )
-    else:
-        set_panel_title(native_axis, "Prediction losses", "Prediction vs reference; scaled squared error")
-    native_axis.set_ylabel("Weighted loss contribution (dimensionless)")
-    plot_term_group(physics_axis, 1)
-    if paired_member_routing_run:
-        set_panel_title(physics_axis, "No separate residual / response objective",
-                        "No fitted residual or response loss")
-    elif member_routing_run:
-        set_panel_title(physics_axis, "No separate residual / response objective",
-                        "Native prediction only; no fitted residual or response loss")
-    else:
-        set_panel_title(physics_axis, "Physics and response losses",
-                        "Discrete stored-flow residual; response prediction")
-    physics_axis.set_ylabel("Weighted loss contribution (dimensionless)")
-    plot_term_group(routing_axis, 2)
-    if paired_member_routing_run:
-        set_panel_title(routing_axis, "No separate routing penalty",
-                        "Routing learns through the paired native field objective")
-    elif member_routing_run:
-        set_panel_title(routing_axis, "No separate routing penalty",
-                        "Member routing is learned through the joint native field objective")
-    else:
-        set_panel_title(
-            routing_axis, "Other provider objectives" if joint_run else "Approximation and routing losses",
-            "Provider-defined objectives; no detail-gate curriculum" if joint_run else
-            "Coarse/fine prediction mismatch; router probability error vs residual-importance target\n"
-            "Penalty on expected selected fine reads",
-            fontsize=8.9,
-        )
-    routing_axis.set_ylabel("Weighted loss contribution (dimensionless)")
-
-    # FIT delta diagnostics are unweighted equal-family/action means. They
-    # stay separate from the optimized terms, including when their coefficient
-    # is zero, and use endpoint predictions already produced by the provider.
-    diagnostic_names = sorted({name for row in history
-                               for name in row.get("train_diagnostics", {})})
-    if response_run and diagnostic_names:
-        routing_axis.clear()
-        diagnostic_labels = {"response/field_delta": "Field delta", "response/J_delta": "J delta",
-                             "response/P_delta": "P delta"}
-        for index, name in enumerate(diagnostic_names):
-            points = [(int(row["epoch"]), row["train_diagnostics"][name]) for row in history
-                      if type(row.get("epoch")) is int and name in row.get("train_diagnostics", {})]
-            masked_count_total += plot_series(
-                routing_axis, [point[0] for point in points], [point[1] for point in points],
-                label=f"FIT diagnostic: {diagnostic_labels.get(name, term_label(name))}", color=f"C{index % 10}")
-        routing_axis.set_xlabel("Completed epoch")
-        routing_axis.grid(alpha=0.25, which="both")
-
-    selector_points = []
-    for row in history:
-        validation = row.get("validation", {})
-        value = validation.get(field_metric) if isinstance(validation, Mapping) else None
-        try:
-            selector_points.append((int(row["epoch"]), float(value)))
-        except (KeyError, TypeError, ValueError):
-            continue
-    if selector_points:
-        selector_label = (f"{joint_validation_label.upper()}: {field_metric}" if joint_run else
-                          "HELD-OUT VALIDATION: Held-out field prediction error"
-                          if field_metric == "field_score" else f"HELD-OUT VALIDATION: {field_metric}")
-        masked_count_total += plot_series(
-            selector_axis, [point[0] for point in selector_points], [point[1] for point in selector_points],
-            label=selector_label, color="C0", linestyle="-", marker="o",
-        )
-        selector_axis.legend(fontsize=8, loc="best", frameon=False)
-    else:
-        selector_axis.set_yscale("log")
-        selector_axis.set_ylim(1.0, 10.0)
-        selector_axis.text(0.5, 0.5, "No saved validation selector metric", ha="center", va="center",
-                           transform=selector_axis.transAxes)
-    selector_explanation = ("Normalized field MSE for checkpoint selection; not a loss"
-                            if field_metric == "field_score"
-                            else "Checkpoint selector, shown separately from loss")
-    set_panel_title(selector_axis, f"{joint_validation_label.capitalize()} checkpoint selector" if joint_run else
-                    "Held-out field prediction error" if field_metric == "field_score"
-                    else "Held-out checkpoint metric", selector_explanation)
-    selector_axis.set_xlabel("Completed epoch")
-    selector_axis.set_ylabel(
-        "Normalized mean-square field error (dimensionless)" if field_metric == "field_score"
-        else "Provider-defined metric units")
-    selector_axis.grid(alpha=0.25, which="both")
-
-    work_definitions = {
-        "active_pairs": "Active receiver-source pairs processed",
-        "fine_rows": "Fine detail-head rows executed",
-        "selected_detail_rows": "Rows selected by the detail route",
-        "cheap_rows": "Cheap-path rows evaluated",
-        "gate_rows": "Router gate rows evaluated",
-        "operator_rows": "Discrete thermal residual rows evaluated",
-        "node_edge_rows": "Node-to-edge donor rows executed",
-        "receiver_edge_rows": "Receiver-to-edge reads executed",
-        "source_read_rows": "Physical source reads executed",
-        "joint_executed_value_rows_M": "Original nonlinear M value rows executed",
-        "joint_executed_value_rows_E": "Original nonlinear E value rows executed",
-    }
-    work_keys = sorted({key for row in history for key in row.get("work_counts", {})}
-                       & set(work_definitions))
-    member_routing_work_definitions = {
-        f"core_decode_primary_query_{role}_{quantity}_rows": label
-        for role, quantity, label in (
-            ("M", "selected_value", "M selected value rows"),
-            ("E", "selected_value", "E selected value rows"),
-            ("M", "cheap_score", "M cheap-score rows"),
-            ("E", "cheap_score", "E cheap-score rows"),
-        )
-    }
-    joint_member_routing_work_definitions = {
-        f"core_decode_joint_{path}_query_{role}_{quantity}_rows":
-            f"{path} decode: {role} {quantity.replace('_', ' ')} rows"
-        for path in ("full", "restricted")
-        for role, quantity in (("M", "selected_value"), ("E", "selected_value"),
-                               ("M", "cheap_score"), ("E", "cheap_score"))
-    }
-    shared_joint_address_score_key = "core_decode_shared_query_joint_address_score_rows"
-    shared_joint_address_score_label = "Shared joint-address score rows (TRAIN)"
-    if anchored_member_routing_run:
-        anchored_work_series = {}
-        for index, role in enumerate(("M", "E")):
-            for quantity, label, style in (
-                ("anchor_value_reduction_pairs", "full + restricted value-reduction pairs", "-"),
-                ("unique_union_raw_score_pairs", "shared raw-score pairs", "--"),
-            ):
-                keys = ([f"core_decode_joint_{path}_query_{quantity}_{role}" for path in ("full", "restricted")]
-                        if quantity == "anchor_value_reduction_pairs" else
-                        [f"core_decode_joint_shared_query_{quantity}_{role}"])
-                series_label = f"{role} {label} (TRAIN)"
-                anchored_work_series[series_label] = {
-                    "source_counters": keys,
-                    "aggregation": ("sum actual full and restricted value-reduction pairs" if len(keys) == 2
-                                    else "shared raw-score pairs counted once per paired decode"),
-                }
-                points = [(int(row["epoch"]), sum(float(row["work_counts"][key]) for key in keys))
-                          for row in history if type(row.get("epoch")) is int
-                          and isinstance(row.get("work_counts"), Mapping)
-                          and all(key in row["work_counts"] for key in keys)]
-                if points:
-                    work_axis.plot([p[0] for p in points], [p[1] for p in points],
-                                   label=series_label, color=f"C{index}", linestyle=style,
-                                   marker="o" if style == "-" else ".", markersize=3.5)
-        work_axis.set_yscale("symlog", linthresh=1)
-        if work_axis.lines:
-            work_axis.legend(fontsize=6.5, loc="best", frameon=False)
-        else:
-            work_axis.text(0.5, 0.5, "No anchored paired-reader counters saved", ha="center", va="center",
-                           transform=work_axis.transAxes)
-    elif joint_member_routing_run:
-        paired_work_series = {}
-        plotted_paired_work = False
-        for index, (role, quantity, label) in enumerate((
-                ("M", "selected_value", "M selected value"),
-                ("E", "selected_value", "E selected value"),
-                ("M", "cheap_score", "M cheap-score"),
-                ("E", "cheap_score", "E cheap-score"))):
-            full_key = f"core_decode_joint_full_query_{role}_{quantity}_rows"
-            restricted_key = f"core_decode_joint_restricted_query_{role}_{quantity}_rows"
-            series_label = f"{label} rows (full + joint95 restricted TRAIN)"
-            paired_work_series[series_label] = {
-                "source_counters": [full_key, restricted_key],
-                "aggregation": "sum actual full + joint95 restricted decode work",
-            }
-            points = []
-            for row in history:
-                try:
-                    values = row["work_counts"]
-                    if full_key in values and restricted_key in values:
-                        points.append((int(row["epoch"]),
-                                       float(values[full_key]) + float(values[restricted_key])))
-                except (KeyError, TypeError, ValueError):
-                    continue
-            if points:
-                plotted_paired_work = True
-                work_axis.plot(
-                    [point[0] for point in points], [point[1] for point in points],
-                    label=series_label, color=f"C{index % 2}",
-                    linestyle="-" if quantity == "selected_value" else "--",
-                    marker="o" if quantity == "selected_value" else ".",
-                    markersize=3.5,
-                )
-        shared_address_points = []
-        for row in history:
-            try:
-                values = row["work_counts"]
-                if shared_joint_address_score_key in values:
-                    shared_address_points.append(
-                        (int(row["epoch"]), float(values[shared_joint_address_score_key]))
-                    )
-            except (KeyError, TypeError, ValueError):
-                continue
-        paired_work_series[shared_joint_address_score_label] = {
-            "source_counters": [shared_joint_address_score_key],
-            "aggregation": "use the shared address-score counter once per paired decode; do not sum it across full and restricted branches",
-        }
-        if shared_address_points:
-            plotted_paired_work = True
-            work_axis.plot(
-                [point[0] for point in shared_address_points],
-                [point[1] for point in shared_address_points],
-                label=shared_joint_address_score_label, color="C4", linestyle=":",
-                marker="s", markersize=3.5,
-            )
-        work_axis.set_yscale("symlog", linthresh=1)
-        work_axis.axhline(0.0, color="black", linewidth=0.7, alpha=0.55)
-        if plotted_paired_work:
-            work_axis.legend(fontsize=6.5, loc="best", frameon=False)
-        else:
-            work_axis.text(0.5, 0.5, "No paired joint-reader query counters saved", ha="center", va="center",
-                           transform=work_axis.transAxes)
-    elif member_routing_run:
-        for index, (key, label) in enumerate(member_routing_work_definitions.items()):
-            points = []
-            for row in history:
-                try:
-                    values = row["work_counts"]
-                    if key in values:
-                        points.append((int(row["epoch"]), float(values[key])))
-                    elif str(row.get("arm", "")) == "R13-4-Guide":
-                        suffix = key.removeprefix("core_decode_primary_")
-                        paired = [f"core_decode_guide_{path}_{suffix}" for path in ("full", "restricted")]
-                        if all(name in values for name in paired):
-                            points.append((int(row["epoch"]), sum(float(values[name]) for name in paired)))
-                except (KeyError, TypeError, ValueError):
-                    continue
-            if points:
-                work_axis.plot(
-                    [point[0] for point in points], [point[1] for point in points],
-                    label=f"{label} (TRAIN)", color=f"C{index % 2}",
-                    linestyle="-" if "selected_value" in key else "--",
-                    marker="o" if "selected_value" in key else ".",
-                    markersize=3.5,
-                )
-        work_axis.set_yscale("symlog", linthresh=1)
-        work_axis.axhline(0.0, color="black", linewidth=0.7, alpha=0.55)
-        if work_axis.lines:
-            work_axis.legend(fontsize=7.0, loc="best", frameon=False)
-        else:
-            work_axis.text(0.5, 0.5, "No member-routing query counters saved", ha="center", va="center",
-                           transform=work_axis.transAxes)
-    else:
-        for index, key in enumerate(work_keys):
-            points = []
-            for row in history:
-                try:
-                    points.append((int(row["epoch"]), float(row["work_counts"][key])))
-                except (KeyError, TypeError, ValueError):
-                    continue
-            if points:
-                masked_count_total += plot_series(
-                    work_axis, [point[0] for point in points], [point[1] for point in points],
-                    label=f"{work_definitions[key]} (TRAIN)", color=f"C{index % 10}",
-                )
-        if work_keys and work_axis.lines:
-            work_axis.legend(fontsize=7.0, loc="best", frameon=False)
-        else:
-            work_axis.set_yscale("log")
-            work_axis.set_ylim(1.0, 10.0)
-            work_axis.text(0.5, 0.5, "No recorded work counters", ha="center", va="center",
-                           transform=work_axis.transAxes)
-    typed_work_series = False
-    if any("joint_native_routing_state" in row for row in history):
-        for kind, color in (("M", "C0"), ("E", "C1")):
-            for quantity, style in (("deterministic", "-"), ("relaxed", "--")):
-                points=[]
-                for row in history:
-                    values=row.get("work_counts", {})
-                    denominator=values.get("joint_"+kind+"_case_requests", 0)
-                    numerator=values.get("joint_"+kind+"_"+quantity+"_case_sum")
-                    if denominator and numerator is not None:
-                        points.append((int(row["epoch"]), float(numerator)/float(denominator)))
-                if points:
-                    if not typed_work_series:
-                        work_axis.clear()
-                        typed_work_series=True
-                    work_axis.plot([x for x,y in points],[y for x,y in points],color=color,linestyle=style,
-                        label=kind+" "+quantity+" retained fraction")
-        if typed_work_series:
-            work_axis.set_ylim(0.,1.02)
-            work_axis.legend(fontsize=7.,frameon=False)
-    if anchored_member_routing_run:
-        set_panel_title(work_axis, "Anchored paired reader work",
-                        "Full + restricted reduction pairs; shared scores counted once\n"
-                        "Counts are not measured runtime or savings", fontsize=8.5)
-    elif joint_member_routing_run:
-        shared_work_note = (
-            "Shared address score once; 0.5 loss weights"
-            if shared_address_points else "Work counts are separate from 0.5 loss weights"
-        )
-        set_panel_title(work_axis, "R13-5 paired reader work",
-                        f"Sum full + joint95 restricted TRAIN counts\n{shared_work_note}",
-                        fontsize=8.9)
-    elif member_routing_run:
-        set_panel_title(work_axis, "Member-routing query work",
-                        "Exact core counters; zero selected value rows remain visible",
-                        fontsize=8.9)
-    else:
-        set_panel_title(work_axis, "Typed native retained work" if typed_work_series else "Recorded TRAIN work counters",
-                        "Equal-case full-catalogue fractions; timings separate" if typed_work_series else
-                        "Counter sums; not measured executor time or savings")
-    work_axis.set_xlabel("Completed epoch")
-    work_axis.set_ylabel(
-        "Retained fraction" if typed_work_series else
-        "Core counter sum (rows or pairs / epoch)" if anchored_member_routing_run else
-        "Core counter sum (rows / epoch)" if member_routing_run else
-        "Provider counter sum (rows or pairs / epoch)"
-    )
-    work_axis.grid(alpha=0.25, which="both")
-    arms = sorted({str(row["arm"]) for row in history if row.get("arm")})
-    case_counts = sorted({int(row["case_visits"]) for row in history if row.get("case_visits") is not None})
-    scope = ""
-    if len(case_counts) == 1:
-        scope = f"{case_counts[0]} TRAIN cases/epoch"
-    elif case_counts:
-        scope = f"{case_counts[0]}–{case_counts[-1]} TRAIN cases/epoch"
-    guided_rows = [row for row in history if isinstance(row.get("reader_epoch_context"), Mapping)]
-    if guided_rows:
-        origin = int(guided_rows[-1]["reader_epoch_context"]["source_parent_completed_epoch"])
-        if origin:
-            for axis in axes:
-                axis.axvline(origin, color="grey", linewidth=0.9, linestyle=":", alpha=0.8)
-    run_name = output.parents[1].name if output.name == "training" and output.parent.name == "plots" else ", ".join(arms) or "Training"
-    epochs_present = [int(row["epoch"]) for row in history if type(row.get("epoch")) is int]
-    heading = [run_name]
-    if epochs_present:
-        heading.append(f"epoch {max(epochs_present)}")
-    if scope:
-        heading.append(scope)
-    figure.suptitle(" | ".join(heading), fontsize=12)
-    epochs = sorted({int(row["epoch"]) for row in history if type(row.get("epoch")) is int})
-    if epochs:
-        margin = 0.5 if len(epochs) == 1 else max(0.5, (epochs[-1] - epochs[0]) * 0.015)
-        limits = (epochs[0] - margin, epochs[-1] + margin)
-        for axis in axes:
-            axis.set_xlim(*limits)
-
-    # Retain only measured panels and split the crowded native flow/thermal
-    # family into readable groups. Historical histories use the same renderer.
-    visible_axes = [total_axis, selector_axis, native_axis, physics_axis, routing_axis]
-    native_names = [name for name in all_names if term_group(name) == 0]
-    flow_names = [name for name in native_names if name.startswith("flow/")]
-    thermal_names = [name for name in native_names if name.startswith("temperature/") or name == "q_proxy"]
-    if flow_names and thermal_names and len(native_names) > 5:
-        other_names = [name for name in native_names if name not in flow_names + thermal_names]
-        native_axis.clear()
-        masked_count_total -= native_masked_count
-        plot_term_group(native_axis, 0, flow_names)
-        set_panel_title(native_axis, "Flow prediction losses", "Sampled TRAIN and held-out validation")
-        native_axis.set_ylabel("Weighted loss contribution (dimensionless)")
-        thermal_axis = figure.add_subplot(1, 1, 1)
-        plot_term_group(thermal_axis, 0, thermal_names + other_names)
-        set_panel_title(thermal_axis, "Thermal prediction losses", "Sampled TRAIN and held-out validation")
-        thermal_axis.set_ylabel("Weighted loss contribution (dimensionless)")
-        visible_axes.insert(3, thermal_axis)
-    data_present = {axis: axis is total_axis or any(not line.get_label().startswith("_") for line in axis.lines)
-                    for axis in visible_axes}
-    # Concise labels keep definitions in the metadata sidecar. Work counters
-    # remain in history/metadata rather than the default loss figure.
-    total_axis.set_title("Optimized TRAIN and native validation totals" if response_run else
-                         "Weighted loss totals (different reductions)")
-    total_axis.set_ylabel("Weighted loss")
-    selector_axis.set_ylabel("Normalized MSE" if field_metric == "field_score" else "Selector metric")
-    native_axis.set_title("Flow losses" if flow_names and thermal_names and len(native_names) > 5 else "Prediction losses")
-    if flow_names and thermal_names and len(native_names) > 5:
-        thermal_axis.set_title("Thermal losses")
-    selector_axis.set_title((f"{joint_validation_label.capitalize()} field error" if joint_run else "Exposed validation field error") if field_metric == "field_score" else "Exposed validation selector")
-    physics_axis.set_title("Physics and response losses")
-    routing_axis.set_title("FIT response diagnostics (unweighted)" if response_run and diagnostic_names else
-                           "Other objective losses")
-    for axis in [native_axis, physics_axis, routing_axis] + ([thermal_axis] if flow_names and thermal_names and len(native_names) > 5 else []):
-        axis.set_ylabel("Weighted loss")
-        handles, labels = axis.get_legend_handles_labels()
-        by_name = {}
-        for handle, label in zip(handles, labels):
-            name = label.removeprefix("TRAIN: ").removeprefix("HELD-OUT VALIDATION: ")
-            by_name.setdefault(name, handle)
-        if by_name:
-            axis.legend(list(by_name.values()), list(by_name),
-                        ncol=(1 if axis is routing_axis and response_run and diagnostic_names else 2),
-                        fontsize=8, frameon=False,
-                        title=("Unweighted FIT diagnostics" if axis is routing_axis and response_run
-                               and diagnostic_names else "TRAIN: solid   VALIDATION: dashed"), title_fontsize=8)
-    if response_run and diagnostic_names:
-        routing_axis.set_ylabel("Unweighted scaled squared error")
-    visible_axes = [axis for axis in visible_axes if data_present.get(axis, True)]
-    for axis in list(figure.axes):
-        if axis not in visible_axes:
-            figure.delaxes(axis)
-    if visible_axes:
-        if masked_count_total:
-            visible_axes[0].text(
-                0.02, 0.02,
-                "Nonpositive/nonfinite values masked on log axes; history unchanged.",
-                ha="left", va="bottom", fontsize=8, transform=visible_axes[0].transAxes,
-            )
-        rows = math.ceil(len(visible_axes) / 2)
-        grid = figure.add_gridspec(rows, 2)
-        figure.set_size_inches(14, max(4.6, 3.7 * rows))
-        for index, axis in enumerate(visible_axes):
-            axis.set_subplotspec(grid[index // 2, index % 2])
-            if epochs:
-                axis.set_xlim(*limits)
-        # Legacy response histories use an empty cell for their dense legend;
-        # scratch screening keeps unused grid cells blank.
-        if (response_run and not scratch_family_run
-                and len(visible_axes) % 2 and native_axis in visible_axes):
-            legend = native_axis.get_legend()
-            handles, labels = native_axis.get_legend_handles_labels()
-            by_name = {}
-            for handle, label in zip(handles, labels):
-                name = label.removeprefix("TRAIN: ").removeprefix("HELD-OUT VALIDATION: ")
-                by_name.setdefault(name, handle)
-            if legend is not None and by_name:
-                legend.remove()
-                key_axis = figure.add_subplot(grid[rows - 1, 1])
-                key_axis.set_axis_off()
-                key_axis.legend(list(by_name.values()), list(by_name), loc="center left",
-                                fontsize=8, frameon=False,
-                                title="Prediction: TRAIN solid, VALIDATION dashed", title_fontsize=8)
-    elif not history:
-        figure.suptitle("No recorded training or validation metrics")
-
-    validation_weights: dict[str, dict[str, float]] = {}
-    for row in history:
-        objective = objective_at(row)
-        try:
-            epoch = int(row["epoch"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        for name, weight in objective.get("term_weights", {}).items():
-            validation_weights.setdefault(str(name), {})[str(epoch)] = float(weight)
-    metadata = {
-        "figure": "loss_curves",
-        "layout": "data-dependent loss panels; absent groups and work counts omitted",
-        "missing_validation_losses": "Validation objectives cannot be recovered when absent from saved history.",
-        "panel_definitions": {
-        "weighted_loss_totals": "Sum each epoch's recorded already-weighted TRAIN contributions. At review epochs use an explicit validation total if recorded, otherwise sum that review's recorded already-weighted validation objective terms. Nonfinite sums are masked. These are recorded sums; no scalar optimization objective is inferred for a non-scalar method. TRAIN and validation reductions and paths can differ.",
-        "shared_name_loss_summary": "Sum same-named weighted loss terms recorded in both TRAIN and hard VALIDATION; this summary is not directly comparable because TRAIN uses a mean of macro-update means and validation pools valid elements. Adaptive TRAIN may include 25% fine-path loss replay; validation uses hard main-path loss only.",
-            "native_prediction": "Visible note: prediction versus reference, scaled squared error. Validation uses the deployed hard-route main prediction and omits full-detail replay.",
-            "physics": "Visible note: discrete heat-balance residual and response prediction losses. Thermal response and residual targets are TRAIN-only when absent from the exposed validation batch.",
-            "field_selector": f"Visible note: normalized mean-square field error for {field_metric}; held-out selector used for checkpoint selection, shown separately from loss.",
-            "routing": "Visible note: coarse-versus-fine prediction error, router probability error against residual-importance targets, and penalty on expected selected fine reads. Fine references and importance targets are unavailable on hard validation.",
-            "train_work": "Visible note: TRAIN counter sums only, not measured executor time or savings. These counts do not establish sparse executor savings. Training includes full-detail replay where configured; validation work is not recorded.",
-        },
-        "term_definitions": {name: term_definition(name) for name in all_names},
-        "validation_objective_weights_by_epoch": validation_weights,
-        "recorded_value_convention": "TRAIN curves show weighted macro-update mean loss contributions. Validation curves apply the recorded provider weight after summing numerators and valid-element denominators over exposed validation batches.",
-        "selector_metric_unit": "dimensionless normalized mean-square field error for field_score; otherwise provider-defined units",
-        "training_loss_weight_note": "Each term definition lists its formula and fixed or calibrated provider weight. Validation objective weights by epoch are listed separately. TRAIN histories record already-weighted contributions.",
-        "training_reduction": "Arithmetic mean of weighted macro-update means; each optimizer update has equal weight, including a partial final update.",
-        "validation_reduction": "Pooled numerator divided by pooled valid-element denominator, then multiplied by provider term weight.",
-        "prediction_path_comparison": "TRAIN follows the phase-specific optimization path and may include 25% fine-path loss replay; held-out loss uses deployed hard inference on the main prediction only.",
-        "directly_comparable": False,
-        "work_counter_definitions": {key: work_definitions[key] for key in work_keys},
-        "validation_scope": "exposed held-out validation with hard inference; not an independent TEST result",
-    }
-    if joint_run:
-        validation_label = "exposed canonical VAL89" if canonical_val89_joint else "fixed exposed DEV"
-        metadata["validation_scope"] = f"{validation_label} joint inference; not an independent TEST result"
-        metadata["prediction_path_comparison"] = (
-            f"TRAIN and {validation_label} execute the same joint model. TRAIN averages macro-update means across updates; "
-            f"{validation_label} pools valid elements at fixed review weights."
-        )
-        metadata["panel_definitions"].update({
-            "shared_name_loss_summary": f"Same-named provider physical objectives on TRAIN and {validation_label}. Their reductions differ; this is not a directly comparable objective.",
-            "native_prediction": "Provider-defined joint physical field losses against stored references, in TRAIN-fitted scales.",
-            "field_selector": f"{validation_label.title()} {field_metric} used for checkpoint selection; not independent TEST evidence.",
-            "routing": "Other provider-defined objectives; this joint family has no B/F gate or routing curriculum.",
-            "train_work": "Executed primitive counter sums; counts alone do not establish sparse executor savings.",
-        })
-    if budgeted_native_run:
-        metadata["panel_definitions"]["routing"] = (
-            "Round8 learned native routing: binary dispatch and the serialized equal-case macro work-constraint penalty. "
-            "The penalty is differentiated from the mean case residual over the complete optimizer update."
-        )
-        metadata["panel_definitions"]["train_work"] = (
-            "Executed primitive counter sums and native dispatch work; counts are not a runtime or speed claim."
-        )
-    if typed_work_series:
-        metadata["panel_definitions"]["train_work"] = (
-            "Round9 per-type deterministic hard and relaxed full-catalogue retained fractions; "
-            "all requests within each case are aggregated before equal-case means. "
-            "Executed native rows remain separate saved counters; no memory or latency claim is inferred."
-        )
-    if paired_member_routing_run:
-        for name in member_routing_native_terms & set(all_names):
-            metadata["term_definitions"][name]["formula"] = (
-                "TRAIN is 0.5 * matching all-eligible full-reader native field loss + 0.5 * matching joint95 "
-                "restricted-reader native field loss. Validation uses the joint95 restricted path and the maintained native reduction. "
-                "Both use the run's TRAIN-fitted normalizer."
-            )
-        metadata["panel_definitions"].update({
-            "shared_name_loss_summary": (
-                "TRAIN native terms average 0.5 all-eligible full-reader loss and 0.5 joint95 restricted-reader loss. "
-                "Validation uses the joint95 restricted reader; TRAIN macro-update means and pooled validation reductions differ."
-            ),
-            "native_prediction": (
-                ("R13-8 anchored" if anchored_member_routing_run else "R13-5")
-                + " native flow, temperature, and q-proxy losses in TRAIN-fitted scales; TRAIN pairs full and joint95 "
-                "restricted paths at equal weight, while validation uses joint95 restricted inference."
-            ),
-            "physics": "No separately fitted residual or response objective is present for this workflow.",
-            "routing": "Member routing is learned through the paired native field objective; no separate routing penalty is fitted.",
-            "train_work": (
-                "Exact R13-5 M/E selected-value and cheap-score counters summed across full and joint95 restricted TRAIN decodes. "
-                "Shared joint-address score counters are counted once per paired decode. These are actual work counts, "
-                "not loss weights, latency, or executor savings."
-            ),
-        })
-        metadata["training_objective_pairing"] = {
-            "training_loss": "0.5 * full native field loss + 0.5 * joint95 restricted native field loss",
-            "validation_loss": "joint95 restricted native field path",
-            "full_loss_weight": 0.5,
-            "restricted_loss_weight": 0.5,
-        }
-        if anchored_member_routing_run:
-            metadata["panel_definitions"]["train_work"] = (
-                "Actual anchored M/E full plus restricted value-reduction pairs and shared union raw-score pairs "
-                "counted once. These counts are not latency or executor savings."
-            )
-            metadata["paired_work_series"] = anchored_work_series
-            for series in anchored_work_series.values():
-                for key in series["source_counters"]:
-                    metadata["work_counter_definitions"][key] = series["aggregation"]
-        else:
-            metadata["paired_work_series"] = paired_work_series
-            metadata["work_counter_definitions"].update(joint_member_routing_work_definitions)
-            metadata["work_counter_definitions"][shared_joint_address_score_key] = (
-                "Shared address-score rows computed once for the full/restricted paired decode"
-            )
-        metadata["prediction_path_comparison"] = (
-            "TRAIN pairs all-eligible full-reader and joint95 restricted-reader native losses at 0.5 each, then averages "
-            "macro-update means. Validation uses the joint95 restricted reader and pools valid elements at fixed review weights."
-        )
-    elif member_routing_run:
-        metadata["panel_definitions"].update({
-            "native_prediction": "Round13-3 native flow, temperature, and q-proxy prediction losses in TRAIN-fitted scales.",
-            "physics": "No separately fitted residual or response objective is present for this workflow.",
-            "routing": "The routing mechanism is trained through the joint field objective; no separate routing penalty is fitted.",
-            "train_work": "Exact core_decode_primary_query M/E selected-value and cheap-score row counters. Symlog display preserves zero selected-row evidence; row counts are not measured latency or executor savings.",
-        })
-        metadata["work_counter_definitions"].update(member_routing_work_definitions)
-    response_terms = [name for name in all_names if name.startswith("response/") and
-                      loss_metadata and name in loss_metadata]
-    if response_terms:
-        metadata["panel_definitions"]["physics"] = (
-            "TRAIN records weighted paired endpoint and finite-response loss contributions, including "
-            "zero for disabled response weights; exposed native validation has no response labels."
-        )
-        metadata["panel_definitions"]["routing"] = (
-            "Unweighted FIT response diagnostics use the same endpoint predictions and do not enter the "
-            "optimized total; no separately fitted routing penalty is present."
-            if diagnostic_names else
-            "The reader and contextual organization receive gradients through native and response losses; "
-            "no separately fitted routing penalty is present."
-        )
-    if legacy_response_run and not scratch_family_run:
-        spec = provider_identity["thermal_state_response"]
-        balanced_spec = provider_identity.get("r16_6_balanced", {})
-        coefficient = float(balanced_spec.get("coefficient", spec.get("finite_response_coefficient", 0.1)))
-        default_weights = ({"endpoint": 0.25, "field_delta": 0.08, "J_delta": 0.01, "P_delta": 0.01}
-                           if coefficient == 0.1 else
-                           {"endpoint": 0.25, "field_delta": 0.8 * coefficient,
-                            "J_delta": 0.1 * coefficient, "P_delta": 0.1 * coefficient})
-        weights = dict(provider_identity.get("response_objective_weights", default_weights))
-        metadata["response_objective"] = {
-            "finite_response_coefficient": coefficient,
-            "component_weights": weights,
-            "training_total": "sum of recorded weighted native, endpoint and finite-response contributions",
-            "validation_total": "native validation terms only; excludes FIT endpoints and response labels",
-            "diagnostics": "unweighted equal-family/action FIT means, separate from optimized loss",
-        }
-        metadata["panel_definitions"]["weighted_loss_totals"] = (
-            "TRAIN is this arm's recorded optimized objective; VALIDATION is the common native objective "
-            "on the exposed panel. Their prediction paths and reductions differ; TRAIN totals from "
-            "different objective weights are not a shared model-quality metric."
-        )
-    if scratch_family_run:
-        family = provider_identity.get("r16_10_family", {})
-        metadata["response_objective"] = {
-            "arm": provider_identity["recipe"]["r16_10_family"]["arm"],
-            "component_coefficients": dict(family.get("coefficients", {})),
-            "active_components": [name.removeprefix("family/") for name in all_names
-                                  if name.startswith("family/")],
-            "ramp": ("min(local post-training epoch / 40, 1)"
-                     if provider_identity.get("r16_10_posttrain") else
-                     "zero through epoch 10, (epoch-10)/40 through 50, then one"),
-            "training_total": "sum of recorded weighted native and active family contributions",
-            "validation_total": "native objective on fixed sampled VAL9/89; excludes family objectives",
-            "family_reduction": "equal family means; five equal endpoints and paired full/P95 views",
-        }
-        metadata["validation_scope"] = "fixed input-stratified sampled VAL9/89; exposed development evidence"
-        metadata["panel_definitions"]["physics"] = (
-            "Recorded weighted endpoint, finite-response and decision family objectives, when active; "
-            "no family labels enter native validation."
-        )
-    if state_response_run:
-        config = provider_identity.get("state_response", {})
-        calibration = provider_identity.get("state_response_calibration")
-        metadata["response_objective"] = {
-            "component_coefficients": dict(calibration.get("coefficients", {})) if calibration else {},
-            "calibration": calibration if calibration else "pending",
-            "ramp": {"warmup_epochs": int(config.get("warmup_epochs", 10)),
-                     "ramp_epochs": int(config.get("ramp_epochs", 40))},
-            "training_total": "sum of recorded weighted native and active family contributions",
-            "validation_total": "native objective on the configured validation panel; excludes family objectives",
-            "family_reduction": "equal family and action means with paired full and restricted views",
-        }
-        metadata["validation_scope"] = str(provider_identity.get("validation_scope", "configured validation panel"))
-        metadata["panel_definitions"]["physics"] = (
-            "Recorded weighted endpoint and finite-response family objectives; "
-            "no family labels enter native validation."
-        )
-        metadata["panel_definitions"]["weighted_loss_totals"] = (
-            "TRAIN is the sum of recorded weighted native and family objectives; VALIDATION is the native "
-            "objective on the configured panel. Prediction paths and reductions differ."
-        )
-    if (provider_identity and provider_identity.get("thermal_state_response") and
-            provider_identity.get("restricted_evaluation_execution") == "all_native"):
-        for name in member_routing_native_terms & set(all_names):
-            metadata["term_definitions"][name]["formula"] = (
-                "TRAIN and validation use the all-native reader and the run's TRAIN-fitted normalizer; "
-                "TRAIN macro-update means and pooled validation reductions differ."
-            )
-        metadata["panel_definitions"].update({
-            "shared_name_loss_summary": "TRAIN and validation use the all-native reader; their reductions differ.",
-            "native_prediction": "Native flow, temperature, and q-proxy losses use one all-native read in TRAIN and validation.",
-            "train_work": "Recorded all-native work counters are execution counts, not latency or executor savings.",
-        })
-        metadata["training_objective_pairing"] = {
-            "training_loss": "one all-native native field read",
-            "validation_loss": "one all-native native field read",
-        }
-        metadata["prediction_path_comparison"] = (
-            "TRAIN and validation use the all-native reader; TRAIN averages macro-update means and validation pools valid elements."
-        )
-        metadata.pop("paired_work_series", None)
-    _atomic_json(output / "loss_curves_metadata.json", metadata)
-    for suffix in ("pdf", "png"):
-        destination = output / f"loss_curves.{suffix}"
-        temporary = output / f".loss_curves.{os.getpid()}.tmp.{suffix}"
-        figure.savefig(temporary, format=suffix, dpi=140)
-        os.replace(temporary, destination)
-        if len(history) == 1:
-            initial = output / f"loss_curves_initial.{suffix}"
-            if not initial.exists():
-                initial_temporary = output / f".loss_curves_initial.{os.getpid()}.tmp.{suffix}"
-                initial_temporary.write_bytes(destination.read_bytes())
-                os.replace(initial_temporary, initial)
-    if len(history) == 1 and not (output / "loss_curves_initial_metadata.json").exists():
-        _atomic_json(output / "loss_curves_initial_metadata.json", metadata)
-    figure.clear()
-
 @dataclass(frozen=True)
 class SelectionPolicy:
     field_metric: str = "field_score"
@@ -1990,25 +1056,52 @@ def _cpu_tree(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def capture_rng_state() -> dict[str, Any]:
-    """Capture all process RNGs needed for exact epoch-boundary continuation."""
+def capture_rng_state(device: torch.device | str | None = None) -> dict[str, Any]:
+    """Capture host RNGs and, when specified, only the selected CUDA stream.
+
+    Omitting ``device`` retains the historical all-visible-device snapshot for
+    callers that use it to preserve a whole process around diagnostics.
+    """
 
     state: dict[str, Any] = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch_cpu": torch.get_rng_state().clone(),
     }
-    if torch.cuda.is_available():
+    selected = torch.device(device) if device is not None else None
+    if selected is not None and selected.type == "cuda":
+        index = torch.cuda.current_device() if selected.index is None else selected.index
+        state["torch_cuda_selected"] = torch.cuda.get_rng_state(index).clone()
+        state["torch_cuda_selected_source_index"] = index
+    elif selected is None and torch.cuda.is_available():
         state["torch_cuda"] = [item.clone() for item in torch.cuda.get_rng_state_all()]
     return state
 
 
-def restore_rng_state(state: Mapping[str, Any]) -> None:
+def restore_rng_state(state: Mapping[str, Any], *, device: torch.device | str | None = None) -> None:
+    """Restore a saved selected CUDA stream onto the current selected device.
+
+    Old all-device checkpoints retain their historical ordinal restoration; a
+    single saved legacy stream can also be mapped to a different target ordinal.
+    """
     random.setstate(state["python"])
     np.random.set_state(state["numpy"])
     torch.set_rng_state(state["torch_cpu"].cpu())
-    if "torch_cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all([item.cpu() for item in state["torch_cuda"]])
+    target = torch.device(device) if device is not None else None
+    if "torch_cuda_selected" in state:
+        if target is not None and target.type != "cuda":
+            return
+        if not torch.cuda.is_available():
+            return
+        if target is None:
+            target = torch.device("cuda", int(state["torch_cuda_selected_source_index"]))
+        torch.cuda.set_rng_state(state["torch_cuda_selected"].cpu(), device=target)
+    elif "torch_cuda" in state and torch.cuda.is_available():
+        streams = state["torch_cuda"]
+        if target is not None and target.type == "cuda" and len(streams) == 1:
+            torch.cuda.set_rng_state(streams[0].cpu(), device=target)
+        elif target is None or target.type == "cuda":
+            torch.cuda.set_rng_state_all([item.cpu() for item in streams])
 
 
 def named_optimizer_state(model: nn.Module, optimizer: torch.optim.Optimizer) -> dict[str, Any]:
@@ -2118,154 +1211,62 @@ def _atomic_torch_save(path: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _atomic_json(path: Path, payload: Any) -> None:
+def _publish_csv_checkpoint(layout: RunLayout, payload: Mapping[str, Any]) -> None:
+    """Finish references to an already committed latest state; safe to retry."""
+    pending = payload.get("pending_publications", {})
+    epoch = int(payload["epoch"])
+    latest = layout.write_path("latest_model.pt")
+
+    def link_latest(destination: Path) -> None:
+        # A later atomic latest replacement leaves this selected inode intact.
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.link")
+        temporary.unlink(missing_ok=True)
+        try:
+            os.link(latest, temporary)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    if pending.get("milestone"):
+        link_latest(layout.write_path(f"epoch_{epoch:04d}_model.pt"))
+    if pending.get("best_field"):
+        link_latest(layout.write_path("best_by_field_mse_model.pt"))
+    guarded = pending.get("guarded")
+    if guarded:
+        checkpoint = layout.write_path(f"epoch_{epoch:04d}_model.pt")
+        if not checkpoint.is_file():
+            link_latest(checkpoint)
+        _atomic_json(layout.write_path("best_by_response_guarded_selection.json"), {
+            **guarded, "checkpoint": str(checkpoint.relative_to(layout.run_dir)),
+            "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        })
+
+
+def _record_training_event(layout: RunLayout, event: Mapping[str, Any]) -> None:
+    path = layout.write_path("events.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"unix": time.time(), **event}, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
-_OBJECTIVE_METADATA_FIELDS = (
-    "aggregation", "comparability_note", "definition", "is_full_training_objective_note",
-    "training_prediction_mode", "training_reduction", "validation_prediction_mode",
-    "validation_reduction", "term_definitions", "parameter_scope", "representation_scope",
-)
+def _record_recovery_event(layout: RunLayout, evidence: Sequence[Path], epoch: int) -> None:
+    if evidence:
+        _record_training_event(layout, {"event": "scalar_recovery", "checkpoint_epoch": epoch,
+            "evidence": [str(p.relative_to(layout.run_dir)) for p in evidence]})
 
 
-def _compact_training_history(
-    history: Sequence[Mapping[str, Any]], metadata: Mapping[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Use stable run defaults and append-only objective definitions."""
-    rows = copy.deepcopy(list(history))
-    if metadata is None:
-        metadata = {"schema": "training_history_metadata_v1", "shared": {},
-                    "reader_context": {}, "zero_work_counts": {}, "objectives": []}
-        if rows:
-            for key in ("arm", "phase"):
-                if all(key in row and row[key] == rows[0].get(key) for row in rows):
-                    metadata["shared"][key] = rows[0][key]
-            contexts = [row.get("reader_epoch_context") for row in rows]
-            if all(isinstance(context, dict) for context in contexts):
-                metadata["reader_context"] = {
-                    key: value for key, value in contexts[0].items()
-                    if all(key in context and context[key] == value for context in contexts)
-                }
-            counts = [row.get("work_counts") for row in rows]
-            if all(isinstance(count, dict) for count in counts):
-                metadata["zero_work_counts"] = {
-                    key: value for key, value in counts[0].items()
-                    if type(value) in (int, float) and value == 0
-                    and all(key in count and type(count[key]) is type(value) and count[key] == 0 for count in counts)
-                }
-    else:
-        metadata = copy.deepcopy(dict(metadata))
-    if not rows:
-        return rows, metadata
-    for row in rows:
-        absent = []
-        for key, value in metadata["shared"].items():
-            if key not in row:
-                absent.append(key)
-            elif row[key] == value:
-                del row[key]
-        if absent:
-            row["history_absent_shared"] = absent
-        for field, defaults, marker in (
-            ("reader_epoch_context", metadata["reader_context"], "history_absent_context"),
-            ("work_counts", metadata["zero_work_counts"], "history_absent_zero_counts"),
-        ):
-            item = row.get(field)
-            if not isinstance(item, dict):
-                continue
-            absent = []
-            for key, value in defaults.items():
-                if key not in item:
-                    absent.append(key)
-                elif type(item[key]) is type(value) and item[key] == value:
-                    del item[key]
-            if absent:
-                row[marker] = absent
-    for row, original in zip(rows, history):
-        paired = row.get("paired_reader_native_losses")
-        if (isinstance(paired, dict) and "epoch_context" in paired
-                and paired["epoch_context"] == original.get("reader_epoch_context")):
-            del paired["epoch_context"]
-            paired["epoch_context_is_reader_context"] = True
-        validation = row.get("validation")
-        objective = validation.get("loss_objective") if isinstance(validation, dict) else None
-        if isinstance(objective, dict):
-            if row.get("validation_objective") == objective:
-                del row["validation_objective"]
-                row["validation_objective_is_loss_objective"] = True
-            definitions = {key: objective.pop(key) for key in _OBJECTIVE_METADATA_FIELDS if key in objective}
-            if definitions:
-                entries = metadata["objectives"]
-                if definitions not in entries:
-                    entries.append(definitions)
-                objective["metadata_index"] = entries.index(definitions)
-    rows[0]["history_metadata_version"] = 1
-    return rows, metadata
-
-
-def _expand_training_history(rows: Sequence[Mapping[str, Any]], metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Restore the ordinary history view for maintained readers."""
-    expanded = copy.deepcopy(list(rows))
-    if expanded:
-        expanded[0].pop("history_metadata_version", None)
-    for row in expanded:
-        absent_shared = set(row.pop("history_absent_shared", ()))
-        for key, value in metadata.get("shared", {}).items():
-            if key not in absent_shared:
-                row.setdefault(key, value)
-        context = row.get("reader_epoch_context")
-        counts = row.get("work_counts")
-        for item, defaults, marker in (
-            (context, metadata.get("reader_context", {}), "history_absent_context"),
-            (counts, metadata.get("zero_work_counts", {}), "history_absent_zero_counts"),
-        ):
-            absent = set(row.pop(marker, ()))
-            if isinstance(item, dict):
-                for key, value in defaults.items():
-                    if key not in absent:
-                        item.setdefault(key, value)
-        paired = row.get("paired_reader_native_losses")
-        if isinstance(paired, dict) and paired.pop("epoch_context_is_reader_context", False):
-            paired["epoch_context"] = copy.deepcopy(context)
-        validation = row.get("validation")
-        objective = validation.get("loss_objective") if isinstance(validation, dict) else None
-        if isinstance(objective, dict) and "metadata_index" in objective:
-            index = objective.pop("metadata_index")
-            objective.update(metadata["objectives"][index])
-        if row.pop("validation_objective_is_loss_objective", False):
-            row["validation_objective"] = copy.deepcopy(objective)
-    return expanded
-
-
-def _write_training_history(path: Path, history: Sequence[Mapping[str, Any]], *, compact: bool) -> None:
-    if not compact:
-        _atomic_json(path, history)
-        return
-    metadata_path = path.parent / "history_metadata.json"
-    prior_metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else None
-    rows, metadata = _compact_training_history(history, prior_metadata)
-    _atomic_json(metadata_path, metadata)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text("[\n" + ",\n".join(
-        json.dumps(row, separators=(",", ":"), sort_keys=True, allow_nan=False) for row in rows
-    ) + "\n]\n", encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def read_training_history(path: Path) -> list[dict[str, Any]]:
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    sidecar = path.parent / "history_metadata.json"
-    if rows and rows[0].get("history_metadata_version") == 1:
-        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
-        if metadata.get("schema") != "training_history_metadata_v1":
-            raise ValueError("Compact history metadata has an unsupported schema.")
-        return _expand_training_history(rows, metadata)
-    return rows
+def _cuda_allocator_peak(device: torch.device) -> dict[str, Any]:
+    """Return this process's PyTorch allocator peak without resetting it."""
+    if device.type != "cuda":
+        return {"allocated_bytes": None, "reserved_bytes": None, "scope": "unavailable on CPU"}
+    return {"allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
+            "reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
+            "scope": ("PyTorch allocator peak on this process and device since initialization or its last "
+                      "external reset; includes build, resume and calibration performed in this process. "
+                      "Excludes allocations outside the PyTorch allocator.")}
 
 
 def _read_clean_stop_request(output: Path, name: str) -> dict[str, Any] | None:
@@ -2714,6 +1715,14 @@ class TrainingEngine:
             ]))
             order = rng.permutation(len(ordered_cases)).tolist()
             ordered_cases = [ordered_cases[index] for index in order]
+        reorder = getattr(provider, "reorder_epoch_cases", None)
+        if callable(reorder):
+            from collections import Counter
+
+            reordered = list(reorder(tuple(ordered_cases), epoch=sampler_epoch, seed=self.config.seed))
+            if Counter(reordered) != Counter(ordered_cases):
+                raise ValueError("Provider case ordering must preserve the exact epoch membership.")
+            ordered_cases = reordered
         dataset_id = (
             _sampling_dataset_id(provider.identity_payload())
             if self.config.sampling_version == SamplingKey.CASE_EPOCH_VERSION else ""
@@ -2965,7 +1974,7 @@ class TrainingEngine:
         sampling_records: list[str] = []
         work: dict[str, float] = {}
         batch_records: list[dict[str, Any]] = []
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         original_training = model.training
         buffer_snapshot = {
             name: value.detach().clone() for name, value in model.named_buffers()
@@ -3066,7 +2075,7 @@ class TrainingEngine:
                     provider_state_loader(provider_state)
             finally:
                 if restore_random_state:
-                    restore_rng_state(rng_state)
+                    restore_rng_state(rng_state, device=self.device)
 
         def _norm(rows: Mapping[str, torch.Tensor], selected: Sequence[str]) -> float:
             values = [rows[name] for name in selected if name in rows]
@@ -3239,7 +2248,7 @@ class TrainingEngine:
         weighted_losses = {name: 0.0 for name in planned}
         sampling_records: list[str] = []
         batch_records: list[dict[str, Any]] = []
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         original_training = model.training
         buffer_snapshot = {
             name: value.detach().clone() for name, value in model.named_buffers()
@@ -3302,7 +2311,7 @@ class TrainingEngine:
                 if provider_state is not None and callable(provider_state_loader):
                     provider_state_loader(provider_state)
             finally:
-                restore_rng_state(rng_state)
+                restore_rng_state(rng_state, device=self.device)
         for name, expected in planned.items():
             if not math.isclose(observed[name], expected, rel_tol=1.0e-6, abs_tol=1.0e-7):
                 raise ValueError(f"Actual denominator for {name!r} ({observed[name]}) differs from prepass ({expected}).")
@@ -3416,13 +2425,13 @@ class TrainingEngine:
                 (spec.name, tuple(spec.parameter_names)) for spec in source_specs)
 
         results: dict[str, Any] = {}
-        comparison_rng = capture_rng_state()
+        comparison_rng = capture_rng_state(self.device)
         provider_state_reader = getattr(provider, "training_state_dict", None)
         provider_state_loader = getattr(provider, "load_training_state_dict", None)
         starting_provider_state = copy.deepcopy(provider_state_reader()) if callable(provider_state_reader) else None
         try:
             for arm_name, overrides in interventions.items():
-                restore_rng_state(comparison_rng)
+                restore_rng_state(comparison_rng, device=self.device)
                 clone = copy.deepcopy(clone_template).to(self.device)
                 clone.train(True)
                 initial = {
@@ -3519,7 +2528,7 @@ class TrainingEngine:
                     if starting_provider_state is not None and callable(provider_state_loader):
                         provider_state_loader(starting_provider_state)
                 finally:
-                    restore_rng_state(comparison_rng)
+                    restore_rng_state(comparison_rng, device=self.device)
         return {
             "optimizer_updates": declared_optimizer_updates,
             "optimizer_state_start": "checkpoint_named_state" if optimizer_state_by_name is not None else "fresh_zero_moments",
@@ -3527,6 +2536,16 @@ class TrainingEngine:
             "probe_case_keys": sorted(probe_cases, key=str),
             "arms": results,
         }
+
+    def _ordered_training_terms(self, terms: Mapping[str, Any]) -> dict[str, Any]:
+        """Use the run's saved reduction order, including inactive scheduled terms."""
+        order = getattr(self, "_recorded_loss_order", None)
+        if order is None:
+            return dict(terms)
+        extra = set(terms) - set(order)
+        if extra:
+            raise ValueError(f"Losses missing from saved training recording: {sorted(extra)}")
+        return {name: terms[name] for name in order if name in terms}
 
     def _run_update(
         self,
@@ -3547,7 +2566,8 @@ class TrainingEngine:
     ) -> tuple[dict[str, float], dict[str, float], dict[str, float], str | None]:
         planned = {
             name: _denominator(value)
-            for name, value in provider.loss_denominators(microbatches, phase, arm).items()
+            for name, value in self._ordered_training_terms(
+                provider.loss_denominators(microbatches, phase, arm)).items()
         }
         if any(not name for name in planned):
             raise ValueError("Loss term names must be nonempty.")
@@ -3558,6 +2578,44 @@ class TrainingEngine:
         work: dict[str, float] = {}
         sampling_records: list[str] = []
         optimizer.zero_grad(set_to_none=True)
+        # A native-reuse attachment chooses its execution policy once for the
+        # whole effective batch. It cannot postpone response backward until
+        # after the native microbatch graphs have been released.
+        native_reuse = getattr(provider, "native_microbatch_terms", None)
+        native_begin = getattr(provider, "begin_native_update", None)
+        native_priority = getattr(provider, "native_priority_composition", None)
+        native_priority_parameters = native_priority_selected = native_priority_gradients = None
+        if native_priority is not None:
+            if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                raise ValueError("Native-priority gradient composition does not yet support distributed training.")
+            native_priority_parameters = tuple(dict.fromkeys(
+                p for group in optimizer.param_groups for p in group["params"] if p.requires_grad))
+            model_parameters = tuple(p for p in model.parameters() if p.requires_grad)
+            if {id(p) for p in native_priority_parameters} != {id(p) for p in model_parameters}:
+                raise ValueError("Native-priority training requires every trainable model parameter in the optimizer.")
+            if native_priority['scope'] == 'all_parameters':
+                native_priority_selected = native_priority_parameters
+            else:
+                selected_ids = {id(p) for p in native_priority['organization_parameters']}
+                native_priority_selected = tuple(p for p in native_priority_parameters if id(p) in selected_ids)
+                if {id(p) for p in native_priority_selected} != selected_ids:
+                    raise ValueError("Organization parameter ownership differs from the optimizer inventory.")
+            native_priority_gradients = [None] * len(native_priority_selected)
+        if callable(native_reuse):
+            if epoch_update_count is None:
+                epoch_update_count = len(self.epoch_update_slices(
+                    len(provider.epoch_cases(self.sampler_epoch(epoch), self.config.seed))))
+            if not callable(native_begin) or epoch_update_count < 1:
+                raise ValueError("Native graph reuse requires an effective-batch execution policy.")
+            begin_work = native_begin(epoch=epoch, update_index=update_index,
+                                      update_count=epoch_update_count)
+            if not isinstance(begin_work, Mapping):
+                raise TypeError("Native execution policy must return scalar work counts.")
+            work.update({str(name): float(value) for name, value in begin_work.items()})
+            for name in getattr(provider, "native_reuse_loss_names", ()):
+                if name in losses:
+                    raise ValueError("Native reuse and native loss names must be distinct.")
+                losses[name] = 0.0
         native_core = getattr(model, "core", model)
         from .joint_native_objective import JointMacroObjective
         joint_objective = JointMacroObjective(
@@ -3609,6 +2667,8 @@ class TrainingEngine:
             if budgeted_expected_denominator <= 0:
                 raise ValueError("Round8 work objective requires the complete macro's case and response request count.")
         source_read_manager = getattr(provider, "source_read_auxiliary_manager", None)
+        if native_priority is not None and source_read_manager is not None:
+            raise ValueError("Native-priority response composition cannot be combined with source-read auxiliary updates.")
         if source_read_manager is not None:
             if (source_read_ordinary_update_index is None or source_read_primary_fine_rows is None
                     or type(source_read_ordinary_update_index) is not int
@@ -3623,7 +2683,10 @@ class TrainingEngine:
             )
         for batch in microbatches:
             batch_auxiliary = batch.auxiliary if isinstance(batch.auxiliary, Mapping) else {}
-            sample_hash = batch_auxiliary.get("query_sampling_sha256")
+            sample_hash = (batch_auxiliary.get("query_sampling_sha256")
+                           if getattr(provider, "training_output_policy", None) != "csv_v3"
+                           or bool(getattr(provider, "training_stream_hash_history", False))
+                           or bool(getattr(self, "_capture_training_stream", False)) else None)
             if sample_hash is not None:
                 if not isinstance(sample_hash, str) or len(sample_hash) != 64:
                     raise ValueError("Provider query-sampling receipt must be a SHA256 hex string.")
@@ -3695,6 +2758,7 @@ class TrainingEngine:
             terms = provider.loss_terms(predictions, batch.targets, phase, auxiliary_state)
             if not isinstance(terms, Mapping):
                 raise TypeError("loss_terms must return a mapping of names to LossTerm values.")
+            terms = self._ordered_training_terms(terms)
             native_diagnostic = getattr(provider, "diagnose_native_training_terms", None)
             if callable(native_diagnostic):
                 native_diagnostic(model, terms, planned, epoch=epoch,
@@ -3721,6 +2785,32 @@ class TrainingEngine:
                 piece = term.numerator * (effective_weight / planned[name])
                 objective = piece if objective is None else objective + piece
                 losses[name] += float(term.numerator.detach()) / planned[name] * effective_weight
+            native_response_objective = None
+            if callable(native_reuse):
+                reuse_terms, reuse_work = native_reuse(
+                    batch, predictions, auxiliary_state, epoch=epoch,
+                    update_index=update_index, update_count=epoch_update_count)
+                if not isinstance(reuse_terms, Mapping) or not isinstance(reuse_work, Mapping):
+                    raise TypeError("Native reuse must return loss terms and scalar work mappings.")
+                for name, term in self._ordered_training_terms(reuse_terms).items():
+                    if name not in getattr(provider, "native_reuse_loss_names", ()):
+                        raise ValueError(f"Undeclared native-reuse loss {name!r}.")
+                    denominator = _denominator(term.denominator)
+                    if (denominator <= 0 or not math.isfinite(float(term.weight))
+                            or not torch.is_tensor(term.numerator) or term.numerator.numel() != 1):
+                        raise ValueError("Native-reuse losses require finite weights and scalar numerators.")
+                    piece = term.numerator * (float(term.weight) / denominator)
+                    if native_priority is None:
+                        objective = piece if objective is None else objective + piece
+                    else:
+                        native_response_objective = (piece if native_response_objective is None
+                                                     else native_response_objective + piece)
+                    losses[name] += float(piece.detach())
+                for name, value in reuse_work.items():
+                    numeric = float(value)
+                    if not math.isfinite(numeric):
+                        raise ValueError(f"Native-reuse work {name!r} is nonfinite.")
+                    work[str(name)] = work.get(str(name), 0.0) + numeric
             native_work_counts = provider.work_counts(batch, predictions, auxiliary_state)
             if joint_objective.capable:
                 dense = bool(joint_objective.state.get("dense_router_step", False))
@@ -3746,6 +2836,17 @@ class TrainingEngine:
                 raise ValueError("A microbatch produced no differentiable native objective terms.")
             if not bool(torch.isfinite(objective.detach())):
                 raise FloatingPointError("Nonfinite optimizer objective.")
+            if native_response_objective is not None:
+                if not bool(torch.isfinite(native_response_objective.detach())):
+                    raise FloatingPointError("Nonfinite native response objective.")
+                response_gradients = torch.autograd.grad(native_response_objective, native_priority_selected,
+                    retain_graph=True, allow_unused=True)
+                for index, gradient in enumerate(response_gradients):
+                    if gradient is not None:
+                        if native_priority_gradients[index] is None:
+                            native_priority_gradients[index] = gradient.detach().clone()
+                        else:
+                            native_priority_gradients[index].add_(gradient.detach())
             objective.backward()
         for name, expected in planned.items():
             actual = observed.get(name, 0.0)
@@ -3852,12 +2953,25 @@ class TrainingEngine:
             )
             losses["source_read_auxiliary"] = float(auxiliary_loss.detach())
         auxiliary_terms = getattr(provider, "auxiliary_update_terms", None)
+        priority_names = getattr(provider, "state_priority_response_terms", None)
+        if native_priority is not None and (callable(auxiliary_terms) or priority_names is not None):
+            raise ValueError("Native-priority response composition cannot be combined with other auxiliary updates.")
+        priority_gradients = None
+        priority_parameters = None
+        if priority_names is not None and not callable(auxiliary_terms):
+            raise ValueError("State priority requires auxiliary_update_terms.")
         if callable(auxiliary_terms):
             if type(epoch_update_count) is not int or epoch_update_count < 1:
                 raise ValueError("Epoch-normalized auxiliary fitting requires the epoch update count.")
             auxiliary_names = tuple(provider.auxiliary_loss_names)
             if not auxiliary_names or set(auxiliary_names) & set(losses):
                 raise ValueError("Auxiliary loss names must be nonempty and distinct from native losses.")
+            if priority_names is not None:
+                if (not isinstance(priority_names, tuple) or not priority_names
+                        or not set(priority_names) <= set(auxiliary_names)):
+                    raise ValueError("State priority requires declared response loss names.")
+                priority_parameters = tuple(dict.fromkeys(
+                    p for group in optimizer.param_groups for p in group["params"] if p.requires_grad))
             # Explicit zeros preserve the mean over *all* native updates when
             # auxiliary families are distributed sparsely through the epoch.
             losses.update({name: 0.0 for name in auxiliary_names})
@@ -3865,7 +2979,9 @@ class TrainingEngine:
                     model, epoch=epoch, update_index=update_index,
                     update_count=epoch_update_count):
                 objective = None
-                for name, term in terms.items():
+                state_objective = None
+                response_objective = None
+                for name, term in self._ordered_training_terms(terms).items():
                     if name not in auxiliary_names:
                         raise ValueError(f"Undeclared auxiliary loss {name!r}.")
                     denominator = _denominator(term.denominator)
@@ -3874,6 +2990,11 @@ class TrainingEngine:
                         raise ValueError("Auxiliary terms require a scalar numerator and positive denominator.")
                     piece = term.numerator * (float(term.weight) / denominator)
                     objective = piece if objective is None else objective + piece
+                    if priority_names is not None:
+                        if name in priority_names:
+                            response_objective = piece if response_objective is None else response_objective + piece
+                        else:
+                            state_objective = piece if state_objective is None else state_objective + piece
                     losses[name] += float(piece.detach())
                 diagnostic_values = getattr(provider, "auxiliary_diagnostic_values", None)
                 if callable(diagnostic_values):
@@ -3885,7 +3006,27 @@ class TrainingEngine:
                         work[key] = work.get(key, 0.0) + numeric
                 if objective is None or not bool(torch.isfinite(objective.detach())):
                     raise FloatingPointError("Empty or nonfinite auxiliary optimizer objective.")
-                objective.backward()
+                backward_single = getattr(provider, "backward_single_auxiliary", None)
+                if callable(backward_single):
+                    if len(terms) != 1 or priority_names is not None:
+                        raise ValueError("Adaptive weighting requires a single auxiliary objective.")
+                    coefficient = backward_single(optimizer, objective, epoch=epoch)
+                    losses[next(iter(terms))] = float(objective.detach()) * coefficient
+                elif priority_names is None:
+                    objective.backward()
+                else:
+                    if response_objective is None or state_objective is None:
+                        raise ValueError("State-priority episodes require named state and response terms.")
+                    gradients = torch.autograd.grad(response_objective, priority_parameters,
+                                                    retain_graph=True, allow_unused=True)
+                    if priority_gradients is None:
+                        priority_gradients = [None] * len(priority_parameters)
+                    for index, gradient in enumerate(gradients):
+                        if gradient is not None:
+                            gradient = gradient.detach()
+                            priority_gradients[index] = (gradient.clone() if priority_gradients[index] is None
+                                                         else priority_gradients[index] + gradient)
+                    state_objective.backward()
                 del objective, terms, term, piece
                 for name, value in auxiliary_work.items():
                     numeric = float(value)
@@ -3895,12 +3036,39 @@ class TrainingEngine:
         before_step = getattr(provider, "before_optimizer_step", None)
         if callable(before_step):
             before_step(model, optimizer, losses, work, epoch=epoch, update_index=update_index)
+        priority_state = None
+        priority_before = None
+        if priority_gradients is not None:
+            from .state_priority import combine_state_response
+            priority_state, priority_stats = combine_state_response(priority_parameters, priority_gradients)
+            work.update({f"state_priority_{name}": value for name, value in priority_stats.items()})
+            if epoch in (100, 500, 1000):
+                priority_before = [p.detach().clone() for p in priority_parameters]
+        elif priority_names is not None:
+            work["state_priority_absent_count"] = 1.0
+        if native_priority is not None:
+            from .native_priority_composer import compose_native_priority
+            native_priority_stats = compose_native_priority(native_priority_parameters, native_priority_selected,
+                native_priority_gradients, native_priority['maximum_native_norm_ratio'])
+            work.update({f"native_priority_{name}": value for name, value in native_priority_stats.items()})
         parameters = [parameter for group in optimizer.param_groups for parameter in group["params"]
                       if parameter.grad is not None]
         norm = torch.nn.utils.clip_grad_norm_(parameters, self.config.gradient_clip)
         if not torch.isfinite(norm) or norm <= 0:
             raise FloatingPointError("Nonfinite or zero actual parameter gradient.")
+        if priority_gradients is not None:
+            work["state_priority_clip_norm_sum"] = float(norm.detach())
+            work["state_priority_clipped_count"] = float(norm > self.config.gradient_clip)
+        if native_priority is not None:
+            work["native_priority_clip_factor_sum"] = min(
+                1.0, self.config.gradient_clip / (float(norm.detach()) + 1.e-6))
         optimizer.step()
+        if priority_before is not None:
+            work["state_priority_displacement_dot_sum"] = sum(
+                float((gradient.double() * (p.detach() - before).double()).sum())
+                for p, before, gradient in zip(priority_parameters, priority_before, priority_state)
+                if gradient is not None)
+            work["state_priority_displacement_count"] = 1.0
         after_step = getattr(provider, "after_optimizer_step", None)
         if callable(after_step):
             after_step(model, optimizer, norm, epoch=epoch, update_index=update_index)
@@ -3945,8 +3113,9 @@ class TrainingEngine:
         del phase
         validation_phase = "joint" if self.config.training_mode == "joint" else "hard"
         previous_mode = model.training
-        rng_state = capture_rng_state()
+        rng_state = capture_rng_state(self.device)
         records: list[Mapping[str, Any]] = []
+        reader_records: dict[str, list[Mapping[str, Any]]] = {}
         loss_totals: dict[str, dict[str, float]] = {}
         loss_batch_counts: dict[str, int] = {}
         batch_count = 0
@@ -3971,10 +3140,23 @@ class TrainingEngine:
                     state_reader = getattr(provider, "training_state_dict", None)
                     state_restorer = getattr(provider, "load_training_state_dict", None)
                     provider_state = copy.deepcopy(state_reader()) if callable(state_reader) else None
+                    objective_rng = capture_rng_state(self.device)
+                    objective_mode = model.training
                     try:
+                        objective_predictor = getattr(provider, "validation_objective_predictions", None)
+                        loss_predictions, loss_auxiliary = predictions, auxiliary_state
+                        if callable(objective_predictor):
+                            loss_predictions, loss_auxiliary = objective_predictor(
+                                model, batch, arm=arm, epoch=epoch)
+                        view_records = getattr(provider, "validation_reader_records", None)
+                        if callable(view_records):
+                            for view_name, view_record in view_records(loss_predictions, batch, loss_auxiliary).items():
+                                reader_records.setdefault(str(view_name), []).append(view_record)
                         terms = validation_loss_fn(
-                            predictions, batch.targets, auxiliary_state, batch=batch, arm=arm)
+                            loss_predictions, batch.targets, loss_auxiliary, batch=batch, arm=arm)
                     finally:
+                        model.train(objective_mode)
+                        restore_rng_state(objective_rng, device=self.device)
                         if provider_state is not None and callable(state_restorer):
                             state_restorer(provider_state)
                     if not isinstance(terms, Mapping):
@@ -4006,6 +3188,48 @@ class TrainingEngine:
             if any(count != batch_count for count in loss_batch_counts.values()):
                 raise ValueError("Each validation objective term must be present in every validation batch.")
             result = dict(provider.reduce_native_metrics(records))
+            for view_name, view_rows in reader_records.items():
+                if len(view_rows) != batch_count:
+                    raise ValueError("Every validation batch must provide each declared reader view.")
+                result[f"reader_{view_name}"] = dict(provider.reduce_native_metrics(view_rows))
+            auxiliary_validation = getattr(provider, "validation_auxiliary_terms", None)
+            if callable(auxiliary_validation):
+                state_reader = getattr(provider, "training_state_dict", None)
+                state_restorer = getattr(provider, "load_training_state_dict", None)
+                provider_state = copy.deepcopy(state_reader()) if callable(state_reader) else None
+                auxiliary_rng = capture_rng_state(self.device)
+                auxiliary_mode = model.training
+                try:
+                    terms = auxiliary_validation(model, epoch=epoch, arm=arm)
+                finally:
+                    model.train(auxiliary_mode)
+                    restore_rng_state(auxiliary_rng, device=self.device)
+                    if provider_state is not None and callable(state_restorer):
+                        state_restorer(provider_state)
+                if not isinstance(terms, Mapping):
+                    raise TypeError("validation_auxiliary_terms must return a mapping of LossTerm values.")
+                for name, term in terms.items():
+                    if not isinstance(name, str) or not name or name in loss_totals:
+                        raise ValueError("Auxiliary validation terms need unique nonempty names.")
+                    if not isinstance(term, LossTerm) or not torch.is_tensor(term.numerator) or term.numerator.numel() != 1:
+                        raise ValueError(f"Auxiliary validation loss {name!r} must be a scalar LossTerm.")
+                    denominator = _denominator(term.denominator)
+                    numerator, weight = float(term.numerator.detach()), float(term.weight)
+                    if denominator <= 0 or not math.isfinite(numerator) or not math.isfinite(weight):
+                        raise ValueError(f"Auxiliary validation loss {name!r} has invalid values.")
+                    loss_totals[name] = {"numerator": numerator, "denominator": denominator, "weight": weight}
+                auxiliary_diagnostics = getattr(provider, "validation_auxiliary_diagnostic_values", None)
+                if callable(auxiliary_diagnostics):
+                    diagnostics = auxiliary_diagnostics(terms)
+                    if not isinstance(diagnostics, Mapping):
+                        raise TypeError("Auxiliary validation diagnostics must return a mapping.")
+                    values = {}
+                    for name, value in diagnostics.items():
+                        numeric = float(value)
+                        if not isinstance(name, str) or not name or not math.isfinite(numeric):
+                            raise ValueError("Auxiliary validation diagnostics need finite values and nonempty names.")
+                        values[name] = numeric
+                    result["validation_diagnostics"] = values
             extra_metrics = getattr(provider, "extra_validation_metrics", None)
             if callable(extra_metrics):
                 result.update(extra_metrics(model, arm, validation_phase))
@@ -4024,7 +3248,7 @@ class TrainingEngine:
         finally:
             torch.set_grad_enabled(previous_grad_mode)
             model.train(previous_mode)
-            restore_rng_state(rng_state)
+            restore_rng_state(rng_state, device=self.device)
         result["validation_execution_mode"] = arm
         result["validation_route_phase"] = validation_phase
         return result
@@ -4044,6 +3268,8 @@ class TrainingEngine:
         group_specs: Sequence[OptimizerGroupSpec],
         provider_training_state: Mapping[str, Any] | None = None,
         source_read_auxiliary_state: Mapping[str, Any] | None = None,
+        parameter_averaging_state: Mapping[str, Any] | None = None,
+        include_history: bool = True,
     ) -> dict[str, Any]:
         payload = {
             "checkpoint_schema_version": 1,
@@ -4054,17 +3280,23 @@ class TrainingEngine:
             "current_epoch": int(epoch),
             "model_state_dict": _cpu_tree(model.state_dict()),
             "optimizer_state_by_name": named_optimizer_state(model, optimizer),
-            "rng_state": _cpu_tree(capture_rng_state()),
+            "rng_state": _cpu_tree(capture_rng_state(self.device)),
             "sampler_state": _cpu_tree(sampler_state),
-            "history": _cpu_tree(list(history)),
             "best_field_score": float(best_field),
             "best_response_guarded_score": float(best_guarded),
             "optimizer_group_names": [group["group_name"] for group in optimizer.param_groups],
             "optimizer_schedule_contract": [_optimizer_spec_payload(spec) for spec in group_specs],
             "provider_training_state": _cpu_tree(provider_training_state or {}),
         }
+        if include_history:
+            payload["history"] = _cpu_tree(list(history))
+        else:
+            payload["history_path"] = "metrics/history.csv"
+            payload["checkpoint_schema_version"] = 2
         if source_read_auxiliary_state is not None:
             payload["source_read_auxiliary_state"] = _cpu_tree(source_read_auxiliary_state)
+        if parameter_averaging_state is not None:
+            payload["parameter_averaging_state"] = _cpu_tree(parameter_averaging_state)
         return payload
 
     @_exclusive_training_run
@@ -4077,6 +3309,7 @@ class TrainingEngine:
         identity: Mapping[str, Any],
         arm: str,
         stop_after: int,
+        review_terminal_epoch: bool = True,
         optimizer_seed: Mapping[str, Any] | None = None,
         resume_checkpoint: str | Path | None = None,
         branch_from_checkpoint: str | Path | None = None,
@@ -4100,16 +3333,52 @@ class TrainingEngine:
         joint_native_child: Mapping[str, Any] | None = None,
         numerical_pooling_amendment: Mapping[str, Any] | None = None,
         output_policy_amendment: Mapping[str, Any] | None = None,
-        compact_history: bool = False,
+        compact_history: bool | None = None,
         relation_guided_transfer: Mapping[str, Any] | None = None,
         joint_member_routing_transfer: Mapping[str, Any] | None = None,
+        field_runtime: FieldExecution | None = None,
     ) -> dict[str, Any]:
-        """Fit one warmup or arm segment and save exact epoch-boundary state."""
+        """Fit one warmup or arm segment and save exact epoch-boundary state.
+
+        Disabling the automatic terminal review retains scheduled reviews and
+        clean-stop reviews. This supports a normal process pause when checking
+        recovery against an uninterrupted run with the same validation cadence.
+        """
+        if type(review_terminal_epoch) is not bool:
+            raise ValueError("review_terminal_epoch must be boolean.")
 
         output = Path(output_dir).resolve()
         output.mkdir(parents=True, exist_ok=True)
         layout = RunLayout(output)
-        layout.ensure()
+        marker_path = output / "artifact_layout.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8")) if marker_path.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            marker = {}
+        output_policy = (marker.get("training_output_policy") if resume_checkpoint is not None
+                         else getattr(provider, "training_output_policy", "categorized_v2")
+                         if layout.canonical_writes else None)
+        csv_output = output_policy == "csv_v3"
+        self._recorded_loss_order = None
+        modern_output = output_policy in {"categorized_v2", "csv_v3"}
+        if not csv_output:
+            layout.ensure()
+        elif branch_from_checkpoint is not None or external_state_continuation:
+            raise ValueError("CSV recording supports fresh runs and their exact resumes; historical branches retain their original format.")
+        if output_policy == "categorized_v2" and resume_checkpoint is not None:
+            saved_compact = marker.get("compact_history")
+            if type(saved_compact) is not bool:
+                raise ValueError("Saved output policy is missing its history serialization setting.")
+            if compact_history is not None and compact_history != saved_compact:
+                raise ValueError("Exact resume must preserve the saved history serialization setting.")
+            compact_history = saved_compact
+        elif compact_history is None:
+            compact_history = modern_output
+        history_in_logs = bool(getattr(provider, "training_history_in_logs", False))
+        history_path = (layout.write_path("history.csv") if csv_output else
+                        layout.write_path("history.json", category="logs") if history_in_logs and not modern_output
+                        else layout.write_path("history.json"))
+        curve_path = layout.write_path("loss_curves.png", category="logs") if history_in_logs and not modern_output else layout.write_path("loss_curves.png")
         if external_state_continuation and resume_checkpoint is None:
             raise ValueError("External full-state continuation requires an explicit saved checkpoint.")
         if resume_checkpoint is None:
@@ -4117,6 +3386,7 @@ class TrainingEngine:
                 "latest_model.pt",
                 "last.pt",
                 "history.json",
+                "history.csv",
                 "fit_summary.json",
                 "active_process.json",
                 "progress.json",
@@ -4124,7 +3394,7 @@ class TrainingEngine:
             has_epoch_checkpoints = any((output / "checkpoints").glob("epoch_*_model.pt")) or any(
                 output.glob("epoch_*_model.pt")
             )
-            if any(layout.read_path(name).exists() for name in markers) or has_epoch_checkpoints:
+            if any(layout.read_path(name).exists() for name in markers) or history_path.exists() or has_epoch_checkpoints:
                 raise ValueError("A new fit requires a fresh run directory; use exact resume for existing history.")
         elif external_state_continuation:
             if (branch_from_checkpoint is not None or not allow_horizon_extension
@@ -4558,6 +3828,19 @@ class TrainingEngine:
             from honf_runtime.compat import load_trusted_checkpoint
 
             source_payload = load_trusted_checkpoint(source_path, map_location="cpu")
+            if csv_output and resume_checkpoint is not None and not external_state_continuation:
+                from .scalar_history import read_scalar_rows, recover_scalar_rows
+
+                boundary = int(source_payload["epoch"])
+                evidence = [item for path in (history_path, layout.write_path("validation.csv"))
+                            if (item := recover_scalar_rows(path, boundary, writer_lock_held=True)) is not None]
+                _record_recovery_event(layout, evidence, boundary)
+                saved_rows = read_training_history(history_path)
+                if [int(row["epoch"]) for row in saved_rows] != list(range(1, boundary + 1)):
+                    raise ValueError("CSV history is missing committed epochs; measurements cannot be reconstructed.")
+                if len(read_scalar_rows(layout.write_path("validation.csv"))) != source_payload.get("committed_validation_rows"):
+                    raise ValueError("CSV validation is missing committed measurements; they cannot be reconstructed.")
+                _publish_csv_checkpoint(layout, source_payload)
             if fresh_initialization is not None and (
                     source_payload.get("experiment_identity", {}).get("fresh_initialization")
                     != fresh_initialization):
@@ -4735,6 +4018,29 @@ class TrainingEngine:
         if self.config.sampling_version == SamplingKey.CASE_EPOCH_VERSION:
             sealed_identity["sampling_dataset_id"] = sampling_dataset_id
         amendment = None
+        calibration_adoption = None
+        calibration_input = getattr(provider, "native_pair_calibration_input", None)
+        calibration_output = getattr(provider, "native_pair_calibration_output", None)
+        if resume_checkpoint is not None and not calibration_input and not calibration_output:
+            reference_path = layout.read_path('native_pair_calibration_reference.json', category='configs')
+            if reference_path.is_file():
+                reference = json.loads(reference_path.read_text())
+                if (reference.get('schema') != 'thermal_native_pair_calibration_reference_v1'
+                        or reference.get('role') not in ('publisher', 'consumer')
+                        or not isinstance(reference.get('path'), str) or not reference['path']):
+                    raise ValueError('Saved native pair calibration reference is malformed.')
+                if reference['role'] == 'consumer':
+                    if not callable(getattr(provider, 'adopt_native_pair_calibration', None)):
+                        raise ValueError('This provider cannot restore a native calibration consumer reference.')
+                    calibration_input = reference['path']
+                    provider.native_pair_calibration_input = calibration_input
+                else:
+                    if not callable(getattr(provider, 'native_pair_calibration_record', None)):
+                        raise ValueError('This provider cannot restore a native calibration publisher reference.')
+                    calibration_output = reference['path']
+                    provider.native_pair_calibration_output = calibration_output
+                    provider.native_pair_calibration_source_run = str(output)
+                    provider.native_pair_calibration_source_checkpoint = str(source_path)
         if source_payload is not None:
             if external_state_continuation:
                 declaration = provider_identity.get("recipe", {}).get("continuation", {})
@@ -4864,10 +4170,23 @@ class TrainingEngine:
                     run_directory=str(output),
                 )
             else:
-                amendment = _resume_identity_amendment(source_payload.get("experiment_identity", {}), sealed_identity,
-                    allow_microbatch_change=allow_microbatch_change,
-                    allow_horizon_extension=allow_horizon_extension,
-                    allow_query_tile_change=allow_query_tile_change)
+                saved_identity = source_payload.get("experiment_identity", {})
+                provider_amendment = getattr(provider, "resume_identity_amendment", None)
+                if (allow_horizon_extension and saved_identity.get("recipe", {}).get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")
+                        and (resume_checkpoint is None
+                             or int(source_payload["epoch"]) < (1 if is_staged_field_response(saved_identity["recipe"]) else 100)
+                             or not int(source_payload["epoch"]) < int(stop_after) <= self.config.total_epochs)):
+                    raise ValueError("Formal extension requires a completed same-run checkpoint and a later declared stop.")
+                if (resume_checkpoint is not None and saved_identity != sealed_identity
+                        and callable(provider_amendment) and not allow_microbatch_change
+                        and not allow_horizon_extension and not allow_query_tile_change):
+                    amendment = provider_amendment(saved_identity, sealed_identity,
+                        source_epoch=int(source_payload["epoch"]), stop_after=int(stop_after))
+                else:
+                    amendment = _resume_identity_amendment(saved_identity, sealed_identity,
+                        allow_microbatch_change=allow_microbatch_change,
+                        allow_horizon_extension=allow_horizon_extension,
+                        allow_query_tile_change=allow_query_tile_change)
             if readout_extension_amendment is not None:
                 if amendment is not None:
                     raise ValueError("Round6 extension receipt cannot be combined with another resume amendment.")
@@ -4921,10 +4240,56 @@ class TrainingEngine:
                 amendment["exact_non_arm_provider_state_verified"] = True
             if callable(restore_provider_state):
                 restore_provider_state(provider_state)
+            calibration_source = getattr(provider, "native_pair_calibration_input", None)
+            if resume_checkpoint is not None and calibration_source:
+                adopter = getattr(provider, "adopt_native_pair_calibration", None)
+                if not callable(adopter):
+                    raise ValueError("This provider cannot adopt native pair calibration.")
+                calibration_adoption = adopter(calibration_source, source_epoch=int(source_payload["epoch"]))
+                provider.native_pair_calibration_input = None
         if resume_checkpoint is not None:
             _consume_acknowledged_clean_stop(output, clean_stop_name, layout)
         optimizer, optimizer_specs = self._make_optimizer(
             model, provider, arm, start_epoch, optimizer_seed, group_specs=group_specs)
+        csv_columns: tuple[str, ...] = ()
+        if csv_output:
+            from .scalar_history import (VALIDATION_COLUMNS, training_recording_definitions,
+                                         resolve_training_recording, validate_scalar_header)
+
+            history_columns = getattr(provider, "training_history_columns", None)
+            if not callable(history_columns):
+                raise ValueError("CSV recording requires the provider's complete scheduled training_history_columns().")
+            from .state_priority import recording_columns_and_definitions
+            declared, column_definitions = recording_columns_and_definitions(provider)
+            base_columns = ("epoch", "phase", "arm", "temperature", "case_visits", "optimizer_updates",
+                            "microbatches", "partial_update_cases", "train_seconds")
+            if self.config.parameter_averaging is not None:
+                from .parameter_averaging import parameter_averaging_recording_columns
+
+                averaging_columns, averaging_definitions = parameter_averaging_recording_columns()
+                base_columns += averaging_columns
+                column_definitions = {**column_definitions, **averaging_definitions}
+            base_columns += ("train_loss_total",)
+            csv_columns = (*base_columns,
+                *(f"learning_rates.{group['group_name']}" for group in optimizer.param_groups), *declared)
+            metadata_reader = getattr(provider, "loss_metadata", None)
+            incoming_definitions = training_recording_definitions(csv_columns,
+                dict(metadata_reader()) if callable(metadata_reader) else {}, column_definitions)
+            definitions_path = output / "configs" / "metric_definitions.json"
+            if not definitions_path.exists():
+                if resume_checkpoint is not None:
+                    raise ValueError(f"Missing saved recording definitions: {definitions_path}")
+                _atomic_json(definitions_path, incoming_definitions)
+            saved_definitions = json.loads(definitions_path.read_text())
+            csv_columns, self._recorded_loss_order = resolve_training_recording(
+                saved_definitions, incoming_definitions)
+            # Historical CSV totals used _mean_mapping's lexicographic order.
+            # Recover that behavior without migrating the saved definitions.
+            recorded_total_order = tuple(saved_definitions.get(
+                "training_total_order", sorted(name.removeprefix("train_losses.")
+                    for name in csv_columns if name.startswith("train_losses."))))
+            validate_scalar_header(history_path, csv_columns)
+            validate_scalar_header(layout.write_path("validation.csv"), VALIDATION_COLUMNS)
         if identity_is_joint_native and branch_from_checkpoint is not None:
             from .joint_native_child import verify_joint_native_optimizer
             if identity_is_continuous_joint:
@@ -4989,9 +4354,16 @@ class TrainingEngine:
             current_group_names = [group["group_name"] for group in optimizer.param_groups]
             saved_groups = source_payload["optimizer_state_by_name"].get("groups", [])
             current_groups = named_optimizer_state(model, optimizer).get("groups", [])
+            schedule_matches = (source_payload.get("optimizer_schedule_contract")
+                                == [_optimizer_spec_payload(spec) for spec in optimizer_specs])
+            if amendment is not None and amendment.get("kind") == "native_pair_train150_schedule_correction":
+                schedule_matches = (
+                    source_payload.get("optimizer_schedule_contract")
+                    == source_payload.get("experiment_identity", {}).get("optimizer_schedule_contract")
+                    and [_optimizer_spec_payload(spec) for spec in optimizer_specs]
+                    == sealed_identity.get("optimizer_schedule_contract"))
             if (saved_group_names != current_group_names or saved_groups != current_groups
-                    or source_payload.get("optimizer_schedule_contract")
-                    != [_optimizer_spec_payload(spec) for spec in optimizer_specs]):
+                    or not schedule_matches):
                 raise ValueError("Exact resume optimizer group membership/order differs from its checkpoint.")
         if restored_rng is not None:
             if joint_member_routing_transfer is not None:
@@ -5003,7 +4375,14 @@ class TrainingEngine:
                     target_device=self.device,
                 )
             else:
-                restore_rng_state(restored_rng)
+                restore_rng_state(restored_rng, device=self.device)
+        parameter_average = (ParameterAveraging(self.config.parameter_averaging)
+                             if self.config.parameter_averaging is not None else None)
+        if parameter_average is not None and source_payload is not None:
+            saved_average = source_payload.get("parameter_averaging_state")
+            if saved_average is None:
+                raise ValueError("Averaging-enabled resume requires the saved parameter averaging state.")
+            parameter_average.load_state_dict(saved_average, model, checkpoint_epoch=int(source_payload["epoch"]))
         if relation_guided_transfer is not None or joint_member_routing_transfer is not None:
             provider.prepare_transfer_health(model, source_epoch=int(source_payload["epoch"]))
         if source_read_child is not None:
@@ -5063,7 +4442,9 @@ class TrainingEngine:
                 setattr(provider, "source_read_auxiliary_manager", source_read_manager)
         elif source_payload is not None and "source_read_auxiliary_state" in source_payload:
             raise ValueError("A non-sparse lineage cannot restore source-read auxiliary manager state.")
-        history = list(source_payload.get("history", [])) if source_payload is not None else []
+        history = (read_training_history(history_path) if csv_output and resume_checkpoint is not None
+                   and not external_state_continuation else
+                   list(source_payload.get("history", [])) if source_payload is not None else [])
         if fresh_initialization is not None and source_payload is not None:
             first_epoch_row = next((row for row in history if int(row.get("epoch", -1)) == 1), None)
             first_epoch_audit = (first_epoch_row.get("observed_stream_audit")
@@ -5083,12 +4464,20 @@ class TrainingEngine:
                 "preserved_case_visits": sum(int(row["case_visits"]) for row in history),
                 "preserved_optimizer_updates": sum(int(row["optimizer_updates"]) for row in history),
                 "recorded_unix": time.time()}
-            if (amendment.get("kind") != "explicit_spatial_group_full_state_continuation"
+            if (amendment.get("kind") not in ("explicit_spatial_group_full_state_continuation",
+                                                "native_pair_train150_schedule_correction",
+                                                "explicit_native_pair_formal_horizon_extension",
+                                                "explicit_field_response_formal_horizon_extension",
+                                                "explicit_observation_response_horizon_extension")
                     and relation_guided_transfer is None
                     and joint_member_routing_transfer is None):
                 amendment["source_checkpoint_sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
             resume_amendments.append(amendment)
-            amendment_name = ('joint_member_routing_transfer' if joint_member_routing_transfer is not None else
+            amendment_name = ('native_pair_horizon_extension' if amendment.get('kind') == 'explicit_native_pair_formal_horizon_extension' else
+                              'field_response_horizon_extension' if amendment.get('kind') == 'explicit_field_response_formal_horizon_extension' else
+                              'observation_response_horizon_extension' if amendment.get('kind') == 'explicit_observation_response_horizon_extension' else
+                              'native_pair_schedule_amendment' if amendment.get('kind') == 'native_pair_train150_schedule_correction' else
+                              'joint_member_routing_transfer' if joint_member_routing_transfer is not None else
                               'relation_guided_transfer' if relation_guided_transfer is not None else
                               'joint_native_child' if identity_is_joint_native and branch_from_checkpoint is not None else
                               'joint_native_resume' if identity_is_joint_native else
@@ -5109,7 +4498,7 @@ class TrainingEngine:
                               'mathematical_route_amendment' if mathematical_route_branch is not None
                               else 'microbatch_amendment')
             _atomic_json(layout.write_path(f"{amendment_name}_epoch_{start_epoch:04d}.json",
-                category='logs' if (relation_guided_transfer is not None or joint_member_routing_transfer is not None or identity_is_joint_native or identity_is_moment_hyperedge or joint_core_revision is not None or diagnostic_age_branch is not None
+                category='logs' if (amendment.get('kind') in ('native_pair_train150_schedule_correction', 'explicit_native_pair_formal_horizon_extension', 'explicit_field_response_formal_horizon_extension', 'explicit_observation_response_horizon_extension') or relation_guided_transfer is not None or joint_member_routing_transfer is not None or identity_is_joint_native or identity_is_moment_hyperedge or joint_core_revision is not None or diagnostic_age_branch is not None
                                     or architecture_child_initialization is not None
                                     or identity_is_native_budgeted
                                     or identity_is_native_retrieval
@@ -5119,6 +4508,29 @@ class TrainingEngine:
                                     or inherited_attention_sparse_child is not None
                                     or numerical_pooling_amendment is not None
                                     or output_policy_amendment is not None) else None), amendment)
+        if calibration_input or calibration_output:
+            if calibration_input:
+                provider.read_native_pair_calibration(calibration_input)
+            calibration_reference = {'schema': 'thermal_native_pair_calibration_reference_v1',
+                'role': 'consumer' if calibration_input else 'publisher',
+                'path': str(calibration_input or calibration_output)}
+            reference_path = layout.write_path('native_pair_calibration_reference.json', category='configs')
+            if reference_path.exists():
+                if json.loads(reference_path.read_text()) != calibration_reference:
+                    raise ValueError('This run already references a different shared native calibration.')
+            else:
+                _atomic_json(reference_path, calibration_reference)
+        if calibration_adoption is not None:
+            calibration_adoption = {**calibration_adoption, 'next_epoch': start_epoch}
+            receipt_path = layout.write_path(f'native_pair_calibration_adoption_epoch_{start_epoch:04d}.json',
+                                             category='logs')
+            if receipt_path.exists():
+                if (json.dumps(json.loads(receipt_path.read_text()), sort_keys=True)
+                        != json.dumps(calibration_adoption, sort_keys=True)):
+                    raise ValueError('Existing native calibration adoption receipt differs.')
+            else:
+                _atomic_json(receipt_path, calibration_adoption)
+            resume_amendments.append(calibration_adoption)
         best_field = float(source_payload.get("best_field_score", float("inf"))) if source_payload else float("inf")
         best_guarded = float(source_payload.get("best_response_guarded_score", float("inf"))) if source_payload else float("inf")
         branch_parent = (copy.deepcopy(source_payload.get("branch_parent"))
@@ -5271,7 +4683,12 @@ class TrainingEngine:
                     stream.flush()
                     os.fsync(stream.fileno())
             joint_step_recorder = record_joint_step
+        runtime_record = {}
+        if field_runtime is not None:
+            execute_update, runtime_record = field_runtime.bind(
+                model, self.device, identity["recipe"]["factual_response"]["reconstruction_epochs"])
         active = {
+            **runtime_record,
             "status": "running", "arm": arm, "identity": sealed_identity, "device": str(self.device),
             "pid": os.getpid(),
             "process_start_ticks": Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19],
@@ -5285,7 +4702,11 @@ class TrainingEngine:
         if (resume_checkpoint is None or external_state_continuation) and layout.canonical_writes:
             identity_path = layout.path("experiment_identity.json")
             marker_path = layout.path("artifact_layout.json")
-            if not marker_path.exists():
+            if modern_output:
+                _atomic_json(marker_path, {**marker, "artifact_layout_version": 1,
+                    "run_dir": str(output), "training_output_policy": output_policy,
+                    **({"compact_history": compact_history} if not csv_output else {})})
+            elif not marker_path.exists():
                 _atomic_json(marker_path, {
                     "artifact_layout_version": 1,
                     "run_dir": str(output),
@@ -5298,7 +4719,17 @@ class TrainingEngine:
             source_state_path = layout.path("source_state.json")
             if not source_state_path.exists():
                 _atomic_json(source_state_path, source_state_snapshot(PROJECT_ROOT))
-        _atomic_json(layout.write_path("active_process.json"), active)
+        def write_active_process() -> None:
+            record = dict(active)
+            if modern_output:
+                record.pop("identity", None)
+                record["identity_path"] = str(layout.path("experiment_identity.json"))
+            _atomic_json(layout.write_path("active_process.json"), record)
+
+        write_active_process()
+        if csv_output:
+            _record_training_event(layout, {"event": "resume" if resume_checkpoint is not None else "launch",
+                                           "start_epoch": start_epoch, "stop_after": int(stop_after), **runtime_record})
         if resume_checkpoint is not None:
             restored = {"event": "checkpoint_restored", "source_epoch": start_epoch - 1,
                 "next_epoch": start_epoch, "microbatch_cases": self.config.microbatch_cases,
@@ -5316,10 +4747,16 @@ class TrainingEngine:
         latest_epoch = int(source_payload["epoch"]) if resume_checkpoint is not None else 0
         completed_visits = sum(int(row["case_visits"]) for row in history)
         completed_updates = sum(int(row["optimizer_updates"]) for row in history)
+        validation_record_count = (int(source_payload.get("committed_validation_rows", 0))
+                                   if csv_output and source_payload is not None else 0)
         clean_stopped = False
         previous_phase = self.config.stage_for_epoch(start_epoch - 1) if start_epoch > 1 else None
         try:
             for epoch in range(start_epoch, int(stop_after) + 1):
+                epoch_executor = None
+                epoch_executor_hook = getattr(provider, "begin_training_epoch", None)
+                if callable(epoch_executor_hook):
+                    epoch_executor = epoch_executor_hook(model, epoch)
                 # Callbacks (preparation, validation, or a prior calibration hook)
                 # may leave the module in evaluation mode. The engine owns the
                 # mode for every optimization epoch.
@@ -5345,7 +4782,8 @@ class TrainingEngine:
                 training_memory = None
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
-                    torch.cuda.reset_peak_memory_stats(self.device)
+                    if not csv_output:
+                        torch.cuda.reset_peak_memory_stats(self.device)
                     training_memory = {
                         "baseline_allocated_bytes": torch.cuda.memory_allocated(self.device),
                         "baseline_reserved_bytes": torch.cuda.memory_reserved(self.device),
@@ -5368,8 +4806,11 @@ class TrainingEngine:
                         or completed_updates + math.ceil(len(ordered_cases) / self.config.effective_cases)
                         > architecture_contract["scientific_update_limit"]):
                     raise ValueError("Architecture child case membership or optimizer update cap changed during fitting.")
-                order_hash = _case_order_digest(ordered_cases)
                 capture_fresh_stream = fresh_initialization is not None and epoch == 1
+                record_stream_hash = (not csv_output or capture_fresh_stream
+                                      or bool(getattr(provider, "training_stream_hash_history", False)))
+                self._capture_training_stream = record_stream_hash
+                order_hash = _case_order_digest(ordered_cases) if record_stream_hash else None
                 observed_mask_hashes: list[dict[str, Any]] = []
                 observed_query_hashes: list[dict[str, Any]] = []
                 observed_denominator_records: list[dict[str, Any]] = []
@@ -5388,7 +4829,8 @@ class TrainingEngine:
                             update_index=update_index, update_cases=update_cases,
                             sampling_dataset_id=sampling_dataset_id)
                         update_kwargs = {}
-                        if callable(getattr(provider, "auxiliary_update_terms", None)):
+                        if (callable(getattr(provider, "auxiliary_update_terms", None))
+                                or callable(getattr(provider, "native_microbatch_terms", None))):
                             update_kwargs["epoch_update_count"] = update_count
                         if source_read_manager is not None:
                             update_kwargs.update({
@@ -5400,11 +4842,12 @@ class TrainingEngine:
                         if (capture_fresh_stream
                                 and bool(getattr(self, "supports_successful_mask_digest", False))):
                             update_kwargs["capture_successful_mask_digest"] = True
-                        losses, work, denominators, sampling_hash = self._run_update(
-                            model, provider, optimizer, microbatches,
-                            phase=phase, arm=arm, epoch=epoch, update_index=update_index,
-                            **update_kwargs,
-                        )
+                        with execute_update(epoch) if field_runtime is not None else nullcontext():
+                            losses, work, denominators, sampling_hash = self._run_update(
+                                model, provider, optimizer, microbatches,
+                                phase=phase, arm=arm, epoch=epoch, update_index=update_index,
+                                **update_kwargs,
+                            )
                         diagnostic_prefix = "__train_diagnostic__/"
                         diagnostics = {key[len(diagnostic_prefix):]: work.pop(key)
                                        for key in list(work) if key.startswith(diagnostic_prefix)}
@@ -5512,7 +4955,8 @@ class TrainingEngine:
                             torch.cuda.get_per_process_memory_fraction(self.device)
                             if hasattr(torch.cuda, "get_per_process_memory_fraction") else None
                         ),
-                        "scope": "complete epoch including data transfer, forward, backward and optimizer; excludes monitoring",
+                        "scope": ("process allocator peak since initialization or last external reset" if csv_output else
+                                  "complete epoch including data transfer, forward, backward and optimizer; excludes monitoring"),
                     })
                 train_seconds = time.perf_counter() - epoch_started
                 row: dict[str, Any] = {
@@ -5528,8 +4972,16 @@ class TrainingEngine:
                     "train_seconds": train_seconds,
                     "train_losses": _mean_mapping([item["losses"] for item in update_rows]),
                     "work_counts": _sum_mapping([item["work"] for item in update_rows]),
-                    "case_order_sha256": order_hash,
                 }
+                if getattr(provider, "state_priority_response_terms", None) is not None:
+                    for name in ("active_count", "absent_count", "projected_count", "suppressed_count",
+                                 "zero_response_count", "cosine_count", "retained_fraction_count",
+                                 "clipped_count", "displacement_count"):
+                        row["work_counts"].setdefault(f"state_priority_{name}", 0.0)
+                if order_hash is not None:
+                    row["case_order_sha256"] = order_hash
+                if epoch_executor is not None:
+                    row["executor"] = copy.deepcopy(epoch_executor)
                 diagnostic_sums = _sum_mapping([item["diagnostics"] for item in update_rows])
                 if diagnostic_sums:
                     # Updates without auxiliary exposure contribute zero: each
@@ -5734,10 +5186,21 @@ class TrainingEngine:
                 epoch_hook = getattr(provider, "completed_training_epoch", None)
                 if callable(epoch_hook):
                     epoch_hook(model, self, epoch, output, row)
+                if parameter_average is not None:
+                    if epoch >= parameter_average.start_epoch:
+                        if self.device.type == "cuda":
+                            torch.cuda.synchronize(self.device)
+                        averaging_started = time.perf_counter()
+                        parameter_average.completed_epoch(model, epoch)
+                        if self.device.type == "cuda":
+                            torch.cuda.synchronize(self.device)
+                        row["parameter_averaging_seconds"] = time.perf_counter() - averaging_started
+                    else:
+                        row["parameter_averaging_seconds"] = 0.0
                 clean_stop_request = _read_clean_stop_request(output, clean_stop_name)
                 clean_stop_requested = clean_stop_request is not None
                 review = (epoch % self.config.monitor_every == 0 or epoch in self.config.monitor_epochs
-                          or epoch == stop_after or clean_stop_requested)
+                          or (epoch == stop_after and review_terminal_epoch) or clean_stop_requested)
                 improved_field = improved_guarded = False
                 if review:
                     validation_started = time.perf_counter()
@@ -5835,6 +5298,10 @@ class TrainingEngine:
                     field_score = float(metrics[self.selection.field_metric])
                     if not math.isfinite(field_score):
                         raise FloatingPointError("Nonfinite declared field selector.")
+                    on_review = getattr(provider, "scheduled_reconstruction_review", None)
+                    if callable(on_review) and (epoch % self.config.monitor_every == 0
+                                                 or epoch in self.config.monitor_epochs):
+                        on_review(epoch, field_score)
                     if identity_is_moment_hyperedge:
                         from .moment_hyperedge_protocol import moment_selection_eligible
 
@@ -5860,7 +5327,35 @@ class TrainingEngine:
                         or epoch in self.config.checkpoint_epochs):
                     row["post_epoch_frozen_state_audit"] = frozen_state_guard(model, epoch)
                 history.append(row)
-                print(json.dumps(row, sort_keys=True, default=str, allow_nan=False), flush=True)
+                if csv_output:
+                    from .scalar_history import (VALIDATION_COLUMNS, append_scalar_rows,
+                                                 training_scalar_row, validation_scalar_rows)
+
+                    row["train_losses"] = self._ordered_training_terms(row["train_losses"])
+                    row["train_loss_total"] = sum(float(row["train_losses"][name])
+                        for name in recorded_total_order if name in row["train_losses"])
+                    append_scalar_rows(history_path, csv_columns, [training_scalar_row(row, csv_columns)])
+                    if review:
+                        validation_records = validation_scalar_rows(
+                            row, wind_velocity_components=getattr(provider, "wind_validation_csv_components", False))
+                        append_scalar_rows(layout.write_path("validation.csv"), VALIDATION_COLUMNS,
+                                           validation_records)
+                        validation_record_count += len(validation_records)
+                if modern_output:
+                    console_row = {key: row[key] for key in (
+                        "epoch", "phase", "case_visits", "optimizer_updates", "learning_rates",
+                        "train_seconds", "train_losses") if key in row}
+                    if "response_fit_family_ids" in row:
+                        console_row["response_fit_family_count"] = len(row["response_fit_family_ids"])
+                    if "gradient_norm" in row.get("work_counts", {}):
+                        console_row["gradient_norm"] = row["work_counts"]["gradient_norm"]
+                    if isinstance(row.get("validation"), Mapping):
+                        console_row["validation"] = {key: row["validation"][key] for key in (
+                            "field_score", "flow_rmse_mean", "temperature_rmse_mean")
+                            if key in row["validation"]}
+                    print(json.dumps(console_row, sort_keys=True, default=str, allow_nan=False), flush=True)
+                else:
+                    print(json.dumps(row, sort_keys=True, default=str, allow_nan=False), flush=True)
                 milestone = ((review if self.config.checkpoint_epochs is None
                               else epoch in self.config.checkpoint_epochs)
                              or epoch == stop_after or improved_guarded)
@@ -5868,18 +5363,26 @@ class TrainingEngine:
                     (epoch == 1 and (self.config.training_mode != "joint"
                                      or self.config.write_initial_artifacts))
                     or epoch % self.config.curve_every == 0 or epoch == stop_after or clean_stop_requested)
+                if csv_output:
+                    first_child_history = ((source_payload or {}).get('branch_parent') or {}).get('child_definitions_begin_epoch')
+                    curve_due = (epoch == 1 or epoch == first_child_history or review or clean_stop_requested or epoch == stop_after
+                                 or (self.config.curve_every is not None and epoch % self.config.curve_every == 0))
                 should_save = (review or milestone or (curve_due and not identity_is_moment_hyperedge)
                                or (self.config.latest_every is not None and epoch % self.config.latest_every == 0))
+                if csv_output:
+                    should_save = (review or milestone or
+                                   (self.config.latest_every is not None and epoch % self.config.latest_every == 0))
                 if should_save:
                     sampler_state = {
                         "seed": self.config.seed,
                         "completed_epoch": epoch,
                         "next_epoch": epoch + 1,
                         "next_case_cursor": 0,
-                        "last_case_order_sha256": order_hash,
                         "case_visits_this_epoch": len(ordered_cases),
                         "optimizer_updates_this_epoch": len(update_rows),
                     }
+                    if order_hash is not None:
+                        sampler_state["last_case_order_sha256"] = order_hash
                     if sampler_epoch != epoch:
                         sampler_state["absolute_sampling_epoch"] = sampler_epoch
                     fit_sampler_reader = getattr(provider, "fit_sampler_epoch", None)
@@ -5892,14 +5395,18 @@ class TrainingEngine:
                         provider_training_state=getattr(provider, "training_state_dict", dict)(),
                         source_read_auxiliary_state=(
                             source_read_manager.state_dict() if source_read_manager is not None else None
-                        ))
+                        ), parameter_averaging_state=(parameter_average.state_dict()
+                                                     if parameter_average is not None else None),
+                        include_history=not csv_output)
                     if resume_amendments:
                         payload["resume_amendments"] = resume_amendments
                     if branch_parent is not None:
                         payload["branch_parent"] = branch_parent
-                    _write_training_history(layout.write_path("history.json"), history, compact=compact_history)
-                    if milestone:
-                        _atomic_torch_save(layout.write_path(f"epoch_{epoch:04d}_model.pt"), payload)
+                    if not csv_output:
+                        _write_training_history(history_path, history, compact=compact_history,
+                            omit_stream_hashes=modern_output and not bool(getattr(provider, "training_stream_hash_history", False)))
+                        if milestone:
+                            _atomic_torch_save(layout.write_path(f"epoch_{epoch:04d}_model.pt"), payload)
                     validation_sidecar_due = (
                         epoch == stop_after or clean_stop_requested
                         or (self.config.checkpoint_epochs is None
@@ -5907,7 +5414,7 @@ class TrainingEngine:
                     )
                     if review and validation_sidecar_due:
                         _atomic_json(layout.write_path(f"validation_epoch_{epoch:04d}.json"), row["validation"])
-                    if review:
+                    if review and not csv_output:
                         if improved_field:
                             _atomic_torch_save(layout.write_path("best_by_field_mse_model.pt"), payload)
                         if improved_guarded:
@@ -5923,33 +5430,45 @@ class TrainingEngine:
                                 "checkpoint": str(selected_checkpoint.relative_to(output)),
                                 "checkpoint_sha256": hashlib.sha256(selected_checkpoint.read_bytes()).hexdigest(),
                             })
-                    # Advance the resume cursor only after required milestone
-                    # and selector artifacts exist, including the terminal age.
+                    if csv_output:
+                        payload["committed_validation_rows"] = validation_record_count
+                        guarded = None
+                        if improved_guarded:
+                            guarded = {"selector": "response_guarded_field_score",
+                                "field_metric": self.selection.field_metric, "field_score": field_score,
+                                "guard_metric": guard_key, "guard_value": float(metrics[guard_key]),
+                                "maximum_guard_ratio": self.selection.maximum_response_ratio, "epoch": int(epoch)}
+                        payload["pending_publications"] = {"milestone": milestone,
+                            "best_field": improved_field, "guarded": guarded}
                     _atomic_torch_save(layout.write_path("latest_model.pt"), payload)
+                    if csv_output:
+                        _publish_csv_checkpoint(layout, payload)
                     latest_epoch = epoch
                 if curve_due:
-                    _write_training_history(layout.write_path("history.json"), history, compact=compact_history)
+                    if not csv_output:
+                        _write_training_history(history_path, history, compact=compact_history,
+                            omit_stream_hashes=modern_output and not bool(getattr(provider, "training_stream_hash_history", False)))
                     curve_identity = provider_identity
                     if provider_identity.get("state_response", {}).get("enabled", False):
                         metadata_reader = getattr(provider, "state_response_metadata", None)
                         response_metadata = metadata_reader() if callable(metadata_reader) else {}
                         curve_identity = {**provider_identity,
                                           "state_response_calibration": response_metadata.get("calibration")}
-                    curve_rng = capture_rng_state()
+                    curve_rng = capture_rng_state(self.device)
                     try:
                         _render_loss_curves(
                             history,
-                            layout.write_path("loss_curves.png").parent,
+                            curve_path.parent,
                             self.selection.field_metric,
                             **({"loss_metadata": provider.loss_metadata()}
                                if callable(getattr(provider, "loss_metadata", None)) else {}),
                             **({"provider_identity": curve_identity}
-                            if (provider_identity.get("thermal_state_response")
-                                or provider_identity.get("state_response", {}).get("enabled", False)
-                                or provider_identity.get("recipe", {}).get("r16_10_family")) else {}),
+                               if _curve_provider_identity(curve_identity) is not None else {}),
+                            **({"metadata_output": history_path.parent} if modern_output else {}),
+                            **({"separate_totals": True} if csv_output else {}),
                         )
                     finally:
-                        restore_rng_state(curve_rng)
+                        restore_rng_state(curve_rng, device=self.device)
                 completed_visits += len(ordered_cases)
                 completed_updates += len(update_rows)
                 _atomic_json(layout.write_path("progress.json"), {
@@ -5981,7 +5500,10 @@ class TrainingEngine:
             active.update(status="clean_stopped" if clean_stopped else "completed",
                           completed_epoch=stopped_at, ended_unix=time.time(), engine_seconds=elapsed,
                           process_seconds=max(0.0, time.time() - float(active["started_unix"])))
-            _atomic_json(layout.write_path("active_process.json"), active)
+            write_active_process()
+            if csv_output:
+                _record_training_event(layout, {"event": "clean_stop" if clean_stopped else "completed",
+                                               "completed_epoch": stopped_at})
             guarded_summary = best_guarded if math.isfinite(best_guarded) else None
             best_field_summary, selector_status = _reported_best_field_score(
                 best_field, moment_hyperedge=identity_is_moment_hyperedge,
@@ -5998,11 +5520,18 @@ class TrainingEngine:
                 "best_response_guarded_score": guarded_summary,
                 "branch_parent": branch_parent,
             }
+            if modern_output:
+                summary.pop("identity", None)
+                summary["identity_path"] = str(layout.path("experiment_identity.json"))
+            if csv_output:
+                summary["cuda_allocator_peak"] = _cuda_allocator_peak(self.device)
             if selector_status is not None:
                 summary["best_field_selection_status"] = selector_status
             _atomic_json(layout.write_path("fit_summary.json"), summary)
             result = {**active, "completed_epoch": stopped_at, "best_field_score": best_field_summary,
                     "best_response_guarded_score": guarded_summary, "branch_parent": branch_parent}
+            if modern_output:
+                result["identity_path"] = str(layout.path("experiment_identity.json"))
             if selector_status is not None:
                 result["best_field_selection_status"] = selector_status
             return result
@@ -6012,7 +5541,10 @@ class TrainingEngine:
                           process_seconds=max(0.0, time.time() - float(active["started_unix"])),
                           exception_type=type(exc).__name__, exception_message=str(exc))
             try:
-                _atomic_json(layout.write_path("active_process.json"), active)
+                write_active_process()
+                if csv_output:
+                    _record_training_event(layout, {"event": "failure", "completed_epoch": stopped_at,
+                        "exception_type": type(exc).__name__, "exception_message": str(exc)})
             except OSError:
                 pass  # Preserve the original failure when its receipt cannot be written.
             raise
@@ -6036,10 +5568,12 @@ def _sum_mapping(rows: Sequence[Mapping[str, float]]) -> dict[str, float]:
 
 
 def _reported_best_field_score(value: float, *, moment_hyperedge: bool) -> tuple[float | None, str | None]:
-    """Keep pre-eligibility Round5 summaries JSON-safe without changing checkpoint state."""
+    """Keep summaries JSON-safe before the first selection, preserving checkpoint state."""
 
     if math.isfinite(value):
         return float(value), ("selected" if moment_hyperedge else None)
     if moment_hyperedge:
         return None, "not_yet_eligible"
+    if value == math.inf:
+        return None, "no_field_score_yet"
     return float(value), None

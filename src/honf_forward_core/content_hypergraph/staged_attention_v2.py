@@ -305,6 +305,7 @@ class SpatialRouteAttentionV2(nn.Module):
         scene_tensor_versions: tuple[tuple[int, int, int], ...] = (),
         model_config_key: tuple[object, ...] = (),
         value_policy=None,
+        live_message_capture=None,
     ) -> (
         tuple[Tensor, Tensor | None]
         | tuple[Tensor, Tensor | None, RouteScoreSnapshot]
@@ -312,7 +313,16 @@ class SpatialRouteAttentionV2(nn.Module):
     ):
         batch, query_count, _ = destination.shape
         key_count = donor.shape[1]
+        if live_message_capture is not None and (route_name != "em" or value_policy is None
+                or self.content_replacement is not None or self.pair_message is not None
+                or getattr(value_policy, "all_open", False)):
+            raise ValueError("Receiver-specific capture requires the live guarded E←M value reduction.")
         if key_count == 0:
+            if live_message_capture is not None:
+                # No donor projection or contextual reduction ran in this branch.
+                live_message_capture.update(
+                    coefficients=destination.new_zeros(batch, query_count, 0, self.heads),
+                    donor_values=donor.new_zeros(batch, 0, self.heads, self.head_width))
             attention = destination.new_zeros(batch, self.heads, query_count, 0) if return_attention else None
             update = destination.new_zeros(batch, query_count, self.width)
             if not export_score_snapshot and not capture_native_route_snapshot:
@@ -461,7 +471,8 @@ class SpatialRouteAttentionV2(nn.Module):
                 destination_mask, value_policy, route_name=route_name,
                 stage_identity=stage_identity, destination_ids=destination_ids,
                 donor_ids=donor_ids, receiver_normalized=receiver_normalized,
-                donor_normalized=donor_normalized, geometry_features=geometry_features)
+                donor_normalized=donor_normalized, geometry_features=geometry_features,
+                live_message_capture=live_message_capture)
             if native_snapshot is not None:
                 # Snapshot binds scores to their actual source-state stage;
                 # coefficients are exported separately, never recomputed afterward.
@@ -557,6 +568,7 @@ class StagedContextCycleV2(nn.Module):
         model_config_key: tuple[object, ...] = (),
         geometry_features: dict[str, Tensor] | None = None,
         value_policy=None,
+        capture_receiver_specific_message: bool = False,
     ) -> tuple[Tensor, Tensor, dict[str, object]]:
         module_lengths = scene.module_characteristic_lengths
         environment_lengths = scene.environment_characteristic_lengths
@@ -599,6 +611,7 @@ class StagedContextCycleV2(nn.Module):
         module_after_mm = module_states + self.dropout(mm)
         module_after_mm = module_after_mm * scene.module_mask[:, :, None].to(module_after_mm.dtype)
 
+        live_message_capture = {} if capture_receiver_specific_message else None
         em_result = self.em(
             environment_states, module_after_mm,
             scene.environment_coordinates, scene.module_coordinates,
@@ -620,6 +633,7 @@ class StagedContextCycleV2(nn.Module):
             model_config_key=model_config_key,
             geometry_features=None if geometry_features is None else geometry_features["em"],
             value_policy=value_policy,
+            **({"live_message_capture": live_message_capture} if capture_receiver_specific_message else {}),
         )
         if export_route_scores or (capture_native_routes and "em" in native_capture_route_names):
             em, em_weights, em_snapshot = em_result
@@ -695,6 +709,10 @@ class StagedContextCycleV2(nn.Module):
             "environment_after_ee": environment_next,
             "module_after_me": module_next,
         }
+        if capture_receiver_specific_message:
+            from ..continuous_joint.preparation import make_receiver_specific_message
+            trace["receiver_specific_message"] = make_receiver_specific_message(
+                live_message_capture, scene, self.em.output.weight, f"cycle{cycle_index}/em")
         if return_attention:
             for name, value in (
                 ("mm_attention", mm_weights),

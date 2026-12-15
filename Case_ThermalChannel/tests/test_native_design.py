@@ -4,7 +4,7 @@ import copy
 import numpy as np
 import torch
 
-from channelthermal.native_design import build_native_design, score_native_design
+from channelthermal.native_design import build_native_design, prepare_native_design, score_native_design, score_native_design_field
 from channelthermal.native_functionals import native_design_functionals
 
 
@@ -59,10 +59,11 @@ def test_real_small_native_model_scoring_without_targets():
     try:
         with torch.inference_mode():
             actual = score_native_design(model, design, tau=.4149511814117432, mode='restricted')
-            prepared = model.prepare_native(design.structure, design.fluid_xy, physical_heat=design.heat,
-                local_query_points=design.local_query_points, ntheta=64, scene_key=(design.case_id,))
+            prepared = prepare_native_design(model, design)
             with model.core.read_execution('restricted'):
-                native, counts, _ = model.apply_native_with_work_counts(prepared, design.heat)
+                native, counts, output = model.apply_native_with_work_counts(prepared, design.heat)
+            supplied = score_native_design_field(model, design, prepared, output.joint_fields,
+                                                  tau=.4149511814117432)
             field, material = native['pred_field'], native['pred_internal_temperature'][..., 0]
             fmask = torch.as_tensor(design.fluid_valid)[None] & prepared.stencils['fluid'].valid
             mmask = torch.as_tensor(design.material_valid)[None] & prepared.stencils['material'].valid.reshape(material.shape)
@@ -72,6 +73,7 @@ def test_real_small_native_model_scoring_without_targets():
         torch.set_num_threads(old_threads)
     for key in ('pred_field', 'pred_interface', 'pred_internal_temperature'):
         torch.testing.assert_close(actual['native'][key], native[key], rtol=0, atol=0)
+        torch.testing.assert_close(supplied['native'][key], native[key], rtol=0, atol=0)
     torch.testing.assert_close(actual['functionals']['J'], j, rtol=0, atol=0)
     torch.testing.assert_close(actual['functionals']['P'], p, rtol=0, atol=0)
     assert torch.equal(actual['fields']['flow/p']['mask'], fmask)

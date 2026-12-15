@@ -30,6 +30,27 @@ def restore_joint_member_routing_transfer_rng_state(state, *, source_device, tar
     """
     from .unified_training import restore_rng_state
 
+    if "torch_cuda_selected" in state:
+        # New shared-engine checkpoints own one selected stream, which can be
+        # mapped directly without inspecting other visible CUDA devices.
+        target = torch.device(target_device)
+        restore_rng_state(state, device=target)
+        available = torch.cuda.is_available() and target.type == "cuda"
+        target_index = (torch.cuda.current_device() if target.index is None else target.index) if available else None
+        source_index = state.get("torch_cuda_selected_source_index")
+        return {
+            "source_saved_cuda_device_count": 1,
+            "target_visible_cuda_device_count": torch.cuda.device_count() if available else 0,
+            "saved_cuda_streams_identical": True,
+            "source_declared_training_device": str(source_device) if source_device is not None else None,
+            "source_cuda_state_index": source_index,
+            "target_training_device": str(target),
+            "restored_cuda_rng_scope": "selected_training_device_only",
+            "cuda_rng_mapping": ([{"source_logical_device": source_index,
+                                   "target_logical_device": target_index}] if available else []),
+            "status": "selected_source_stream_restored" if available else "no_cuda_stream_to_restore",
+        }
+
     cpu_state = {key: value for key, value in state.items() if key != "torch_cuda"}
     restore_rng_state(cpu_state)
 

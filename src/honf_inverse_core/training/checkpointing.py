@@ -75,6 +75,8 @@ def load_inverse_checkpoint(path: str | Path, *, map_location: str | torch.devic
     checkpoint = torch.load(Path(path).expanduser().resolve(), map_location=map_location, weights_only=False)
     if checkpoint.get("checkpoint_schema_name") != "honf_hierarchical_inverse":
         raise ValueError("Inverse checkpoint schema mismatch.")
+    if int(checkpoint.get("checkpoint_schema_version", 0)) != 1:
+        raise ValueError("Unsupported inverse checkpoint schema version.")
     missing = sorted(REQUIRED_PROVENANCE_KEYS - set(checkpoint.get("provenance", {})))
     if checkpoint.get("model_config", {}).get("plan_token_mode", "indexed") == "exchangeable_set":
         missing.extend(

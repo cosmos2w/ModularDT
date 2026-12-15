@@ -394,6 +394,76 @@ def test_r13_5_full_train_history_uses_canonical_val89_label(tmp_path, monkeypat
     assert metadata["validation_scope"] == "exposed canonical VAL89 joint inference; not an independent TEST result"
 
 
+@pytest.mark.parametrize("recorded_count", [True, False])
+@pytest.mark.parametrize("case_count", [9, 89])
+def test_joint_curve_uses_recorded_validation_coverage(tmp_path, monkeypatch, recorded_count, case_count):
+    from honf_runtime.unified_training import _curve_provider_identity
+
+    validation = {"field_score": 0.3, "scope": "canonical_VAL89_exposed"}
+    if recorded_count:
+        validation["case_count"] = case_count
+    history = [{"epoch": 1, "arm": "R14-Detail-LocalECover", "phase": "joint",
+                "case_visits": 600, "train_losses": {"flow/u": 0.2}, "validation": validation}]
+    before = copy.deepcopy(history)
+    identity = {"validation_case_ids": [str(i) for i in range(case_count)],
+                "validation_scope": ("explicit_input_selected_validation" if case_count == 9
+                                     else "canonical89_exposed_original_test_excluding_0273"),
+                "recipe": {"evaluation": {"validation_split": (
+                    "input_selected_pair_enriched_VAL9_of_89" if case_count == 9 else "canonical_VAL89")}}}
+    captured = _capture_figures(monkeypatch, tmp_path)
+
+    _render_loss_curves(history, tmp_path, "field_score", provider_identity=_curve_provider_identity(identity))
+
+    title = "Input-selected val9 of 89 field error" if case_count == 9 else "Exposed val89 field error"
+    figure = captured[0]
+    index = figure["titles"].index(title)
+    assert np.allclose(figure["lines"][index][0], [0.3])
+    metadata = json.loads((tmp_path / "loss_curves_metadata.json").read_text())
+    label = "input-selected VAL9 of 89" if case_count == 9 else "exposed canonical VAL89"
+    assert metadata["validation_scope"] == f"{label} joint inference; not an independent TEST result"
+    assert label.lower() in metadata["panel_definitions"]["field_selector"].lower()
+    assert history == before
+
+
+@pytest.mark.parametrize('observation_spec', [
+    {'variant': 'native_control', 'reader_policy': 'sampled_equal_probability'},
+    {'variant': 'sampled_reader_response'},
+])
+def test_sampled_native_reader_curve_descriptors_preserve_saved_terms(tmp_path, monkeypatch, observation_spec):
+    history = [{'epoch': 2, 'arm': 'R14-Detail-LocalECover', 'phase': 'joint',
+                'case_visits': 150, 'train_losses': {'flow/u': .4, 'port/outside_temperature': .2},
+                'validation': {'field_score': .3},
+                'validation_objective': {'terms': {'flow/u': .1, 'port/outside_temperature': .05}}}]
+    terms = {name: {'panel': 'native_prediction', 'label': name, 'unit': 'scaled squared error',
+                   'formula': 'Native masked field loss. TRAIN executes one probability-weighted sampled '
+                              'reader per effective batch; validation executes and averages both readers.'}
+             for name in history[0]['train_losses']}
+    identity = {'observation_response': {'mode': 'coupled_native',
+                'validation_objective_complete': True, **observation_spec}}
+    before = copy.deepcopy((history, terms, identity))
+    captured = _capture_figures(monkeypatch, tmp_path)
+
+    _render_loss_curves(history, tmp_path, 'field_score', terms, identity, separate_totals=True)
+
+    metadata = json.loads((tmp_path / 'loss_curves_metadata.json').read_text())
+    assert 'one full or restricted reader per effective batch' in metadata['prediction_path_comparison']
+    assert 'Validation executes both readers' in metadata['prediction_path_comparison']
+    assert 'sampled TRAIN reader' in metadata['panel_definitions']['train_work']
+    assert 'paired_work_series' not in metadata
+    for name, term in terms.items():
+        assert metadata['term_definitions'][name]['formula'] == term['formula']
+    assert 'one full or restricted reader' in metadata['panel_definitions']['native_prediction']
+    assert 'Validation executes both readers' in metadata['training_objective_pairing']['validation_loss']
+    figure = captured[0]
+    train_panel = figure['titles'].index('Total TRAIN loss')
+    validation_panel = figure['titles'].index('Total measurable validation loss')
+    assert figure['labels'][train_panel] == ['TRAIN: sampled-reader objective estimate']
+    assert figure['labels'][validation_panel] == ['VALIDATION: dual-reader objective']
+    assert figure['lines'][train_panel][0].tolist() == pytest.approx([.6])
+    assert figure['lines'][validation_panel][0].tolist() == pytest.approx([.15])
+    assert (history, terms, identity) == before
+
+
 @pytest.mark.parametrize('read_mode', ['joint95', 'all_native'])
 def test_r16_response_and_reader_metadata_match_actual_objective(tmp_path, monkeypatch, read_mode):
     history = [{'epoch': 1, 'arm': 'R14-Detail-LocalECover', 'phase': 'joint', 'case_visits': 150,

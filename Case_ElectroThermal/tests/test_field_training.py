@@ -43,6 +43,18 @@ def _model():
     return torch.nn.Linear(2,1)
 
 
+@pytest.fixture(autouse=True)
+def toy_volume(tmp_path, monkeypatch):
+    # Only the synthetic task's scratch volume changes. Keep the production
+    # path containment, locking and atomic checkpoint checks in the test.
+    monkeypatch.setattr('honf_runtime.field_training._training_volume', lambda: tmp_path)
+
+
+def test_reject_output_outside_task_volume(tmp_path):
+    with pytest.raises(ValueError, match='training outputs'):
+        fit(_model(), ToyTask(), _config(1)['training'], output=tmp_path.parent / 'outside')
+
+
 def test_complete_epoch_resume_matches_uninterrupted(tmp_path):
     full, split = tmp_path/'full', tmp_path/'split'
     config = _config(2)

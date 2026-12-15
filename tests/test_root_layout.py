@@ -20,6 +20,23 @@ def test_project_paths_are_root_relative_and_independent_of_cwd(tmp_path, monkey
     assert bundle.effective['case']['id'] == 'ThermalChannel'
 
 
+def test_homepage_links_open_relative_to_the_markdown_file():
+    # Previews can be rooted at either the checkout or its parent directory.
+    # Keep links file-relative and check the exact spelling on disk.
+    from urllib.parse import unquote, urlsplit
+
+    text = (ROOT / "README.md").read_text()
+    links = re.findall(r"\]\(([^)]+)\)", text)
+    assert links
+    for link in links:
+        target = urlsplit(link)
+        if target.scheme in {"https", "http", "mailto"} or not target.path:
+            continue
+        assert target.path.startswith("./"), link
+        file = (ROOT / unquote(target.path)).resolve(strict=True)
+        assert file.is_relative_to(ROOT) and file.is_file(), link
+
+
 def test_homepage_images_are_portable_decodable_and_not_upscaled():
     text = (ROOT/'README.md').read_text()
     images = re.findall(r'<img src="([^"]+)" alt="([^"]+)" width="(\d+)"', text)

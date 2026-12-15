@@ -53,7 +53,7 @@ def main() -> int:
     os.environ.setdefault("MPLCONFIGDIR", str(args.output / "tmp" / "matplotlib"))
     import matplotlib
     matplotlib.use("Agg")
-    from honf_viz.organization_data import load_scene, require_matched
+    from honf_viz.organization_data import load_scene, require_matched, wind_slice_scope
     from honf_viz.organization_overview import render_overview, render_incidence
     from honf_viz.organization_services import render_donor_services, render_incoming_neighborhoods
     from honf_viz.organization_connected_hyperedges import render_connectivity_hyperedges
@@ -87,7 +87,17 @@ def main() -> int:
                                       "connection_limit": args.connection_limit},
                 "figures": {item.stem: item.evidence for item in figures}}
     (args.output / "evidence.json").write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
-    text = ["# Global HONF organization", "", "This gallery shows prepared scene-wide information organization. Query invocation is a separate supplementary view. Original member identities and weights are retained; all display selections and permutations are recorded in evidence.json.", "",
+    layer_scope = wind_slice_scope(scenes[0])
+    if layer_scope is None:
+        heading = "# Global HONF organization"
+        introduction = "This gallery shows prepared scene-wide information organization. Query invocation is a separate supplementary view. Original member identities and weights are retained; all display selections and permutations are recorded in evidence.json."
+    else:
+        heading = f'# Wind XY organization layer z={layer_scope["z_D"]:g} D'
+        introduction = ("This gallery shows a single wind-relative XY height layer with all original turbines projected "
+                        "into the plane and only the selected E members. Other E layers and their access mass are "
+                        "omitted without renormalization; per-address omissions are in evidence.json. The adjacent "
+                        "complete 3D capture remains authoritative. Query invocation is a separate supplementary view.")
+    text = [heading, "", introduction, "",
             "| Scene | Case | Partition | Epoch | Checkpoint |", "| --- | --- | --- | --- | --- |"]
     for scene in scenes:
         meta = scene.identity()

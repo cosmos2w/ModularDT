@@ -8,6 +8,7 @@ import numpy as np
 from .organization_data import (
     FigureArtifact,
     OrganizationScene,
+    apply_figure_scope,
     apply_style,
     decorate_domain,
     require_matched,
@@ -322,4 +323,6 @@ def render_native_hyperedges(
             mass_notes.append(f"{scene.name}: {100 * min(fractions):.2f}–{100 * max(fractions):.2f}%")
     caption = (f"The same {len(rows)} representative native directory rows ({labels}) were selected from all "
                f"{reference.n_e} E addresses using equally weighted, normalized shared-directory profiles and deterministic medoid refinement; these are display exemplars, not learned groups. Each square is an original M and each circle an original E; the edge-colored rim marks its own E. Every vertex lies inside exactly its displayed hyperedges. E entries are displayed at directory weight ≥ {e_threshold:g}, with positive own-E entries and all positive M entries retained. Retained mass across selected edges: {'; '.join(mass_notes) if mass_notes else 'all selected directory rows are empty'}. The threshold changes no model execution; exact memberships, omissions and provenance are retained in the evidence. Ellipse shapes, areas and abstract distances are illustrative; the locator preserves physical anchor coordinates. No query samples or query-read weights are used.")
-    return save_figure(fig, output, "06_native_overlapping_hyperedges", title, caption, evidence)
+    stem = "06_native_overlapping_hyperedges"
+    title, caption = apply_figure_scope(fig, stem, title, caption, evidence, scenes)
+    return save_figure(fig, output, stem, title, caption, evidence)

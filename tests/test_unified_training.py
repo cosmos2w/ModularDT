@@ -29,6 +29,9 @@ from honf_runtime.unified_training import (
 
 
 class _ToyProvider:
+    # Several sampling tests explicitly inspect the optional diagnostic hashes.
+    training_stream_hash_history = True
+
     def __init__(self, *, bad_prepass: bool = False):
         self.bad_prepass = bad_prepass
         self.validation_phases = []
@@ -103,6 +106,42 @@ class _ToyProvider:
 class _GuardedToyProvider(_ToyProvider):
     def reduce_native_metrics(self, records):
         return {**super().reduce_native_metrics(records), "response_guard_max_ratio": 0.9}
+
+
+def test_validation_raw_auxiliary_diagnostic_reuses_terms_and_preserves_state():
+    class Provider(_ToyProvider):
+        def __init__(self):
+            super().__init__()
+            self.counter = 9
+            self.auxiliary_calls = 0
+
+        def training_state_dict(self):
+            return {"counter": self.counter}
+
+        def load_training_state_dict(self, state):
+            self.counter = state["counter"]
+
+        def validation_auxiliary_terms(self, model, *, epoch, arm):
+            self.auxiliary_calls += 1
+            self.counter += 1
+            torch.rand(1)
+            return {"response/difference": LossTerm(model.weight.sum() * 0 + 7, 2, 0)}
+
+        def validation_auxiliary_diagnostic_values(self, terms):
+            term = terms["response/difference"]
+            return {"response_difference_raw": float(term.numerator) / term.denominator}
+
+    provider = Provider()
+    engine = TrainingEngine(EngineConfig(seed=0, microbatch_cases=2, effective_cases=4,
+        total_epochs=10, training_mode="joint"), device="cpu")
+    model = nn.Linear(1, 1)
+    rng = torch.get_rng_state().clone()
+    result = engine._evaluate(model, provider, "joint", "joint", 1)
+    assert result["validation_loss_terms"]["response/difference"] == 0
+    assert result["validation_diagnostics"] == {"response_difference_raw": 3.5}
+    assert provider.auxiliary_calls == 1
+    assert provider.counter == 9
+    assert torch.equal(torch.get_rng_state(), rng)
 
 
 def test_validation_loss_allows_empty_mask_in_one_batch():
@@ -209,6 +248,23 @@ def _tree_hash(run_dir: Path) -> dict[str, str]:
         for path in run_dir.rglob("*")
         if path.is_file()
     }
+
+
+def test_pause_before_first_review_reports_pending_and_resumes(tmp_path):
+    output = tmp_path / "before_review"
+    engine = TrainingEngine(_sparse_config(), device="cpu")
+    model = nn.Linear(1, 1)
+    args = dict(identity={"run": "before_review"}, arm="adaptive_detail")
+    result = engine.fit(model, _ToyProvider(), output, stop_after=1, review_terminal_epoch=False, **args)
+    summary = json.loads(_artifact(output, "fit_summary.json").read_text())
+    for record in (summary, result):
+        assert record["best_field_score"] is None
+        assert record["best_field_selection_status"] == "no_field_score_yet"
+    checkpoint = _checkpoint(output)
+    assert torch.load(checkpoint, map_location="cpu", weights_only=False)["best_field_score"] == float("inf")
+    resumed = engine.fit(model, _ToyProvider(), output, stop_after=2, resume_checkpoint=checkpoint, **args)
+    assert np.isfinite(resumed["best_field_score"])
+    assert "best_field_selection_status" not in resumed
 
 
 def test_sparse_outputs_keep_only_milestones_and_update_real_curves(tmp_path):
@@ -486,7 +542,7 @@ def test_curve_rng_is_preserved_and_sparse_resume_is_exact(tmp_path, monkeypatch
                 prediction = prediction + torch.rand_like(prediction) * 0.05 + np.random.rand() * 0.05
             return prediction, auxiliary
 
-    def noisy_curve(*args):
+    def noisy_curve(*args, **kwargs):
         torch.rand(7)
         np.random.rand(7)
 
@@ -599,7 +655,7 @@ def test_response_history_records_unweighted_exposure_and_exact_resume(tmp_path,
 
 
 def test_sparse_nonmilestone_clean_stop_saves_latest_without_extra_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args: None)
+    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args, **kwargs: None)
     output = tmp_path / "sparse_clean"
     output.mkdir()
     (output / "CLEAN_STOP_REQUEST.json").write_text(json.dumps({"request_id": "sparse-stop"}))
@@ -622,7 +678,7 @@ def test_unused_output_controls_preserve_legacy_checkpoint_identity():
 
 @pytest.mark.parametrize("failed_sidecar", ["epoch_0010_model.pt", "best_by_field_mse_model.pt"])
 def test_failed_terminal_sidecar_does_not_advance_latest_past_recoverable_age(tmp_path, monkeypatch, failed_sidecar):
-    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args: None)
+    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args, **kwargs: None)
     original_save = runtime._atomic_torch_save
 
     def fail_terminal(path, payload):
@@ -750,7 +806,7 @@ def test_exact_resume_cannot_rewind_to_an_old_monitoring_checkpoint(tmp_path):
 
 
 def test_legacy_exact_resume_uses_root_latest_over_stale_checkpoint_alias(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args: None)
+    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args, **kwargs: None)
     output = tmp_path / "legacy_resume"
     engine = TrainingEngine(_config(), device="cpu")
     model = nn.Linear(1, 1)
@@ -1094,7 +1150,7 @@ def test_packing_changes_preserve_samples_denominators_gradients_and_fp32_update
 
 
 def test_case_epoch_sampling_recipe_is_stored_and_resume_is_strict(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args: None)
+    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args, **kwargs: None)
     config = replace(_sparse_config(), sampling_version=SamplingKey.CASE_EPOCH_VERSION)
     identity = {"run": "case-epoch-resume"}
     torch.manual_seed(820)
@@ -1180,7 +1236,7 @@ def test_branch_requires_literal_warmup_boundary(tmp_path):
 
 
 def test_microbatch_amendment_preserves_weights_moments_history_and_future_exact_resume(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args: None)
+    monkeypatch.setattr(runtime, "_render_loss_curves", lambda *args, **kwargs: None)
     output = tmp_path / "continuation"
     model = nn.Linear(1, 1)
     config = _sparse_config()

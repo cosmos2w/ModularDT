@@ -58,7 +58,7 @@ class OrganizationScene:
             case = self.metadata.get("case_id")
         if case is None and self.metadata.get("row") is not None:
             case = f"row {self.metadata['row']}"
-        return {"label": self.name, "source_npz": str(self.source),
+        result = {"label": self.name, "source_npz": str(self.source),
                 "case": case, "epoch": self.metadata.get("epoch"),
                 "partition": self.metadata.get("partition"),
                 "checkpoint": self.metadata.get("checkpoint"),
@@ -66,6 +66,12 @@ class OrganizationScene:
                 "directory_provenance": self.metadata.get("route_provenance", self.metadata.get("directory_provenance")),
                 "coordinate_units": self.metadata.get("coordinate_units", "source geometry units"),
                 "projection": self.metadata.get("projection")}
+        scope = wind_slice_scope(self)
+        if scope is not None:
+            result["display_scope"] = scope
+        if "inference_weights" in self.metadata:
+            result["inference_weights"] = self.metadata["inference_weights"]
+        return result
 
 
 @dataclass
@@ -157,6 +163,84 @@ def require_matched(scenes: list[OrganizationScene]) -> None:
             raise ValueError("Comparative plots require aligned original M/E IDs; align exports in the adapter.")
         if not np.array_equal(s.module_xy, reference.module_xy) or not np.array_equal(s.environment_xy, reference.environment_xy):
             raise ValueError("This comparison requires the same original layout; use separate reports for different layouts.")
+        left, right = wind_slice_scope(reference), wind_slice_scope(s)
+        if (left is None) != (right is None) or (left is not None and left["z_D"] != right["z_D"]):
+            raise ValueError("Matched Wind slice comparisons require the same physical height layer.")
+
+
+def wind_slice_scope(scene: OrganizationScene) -> dict | None:
+    """Expose the source capture's actual partial 3D scope and omitted mass."""
+    meta = scene.metadata
+    if meta.get("full_3d_capture_required") is not True:
+        return None
+    mode = scene.directory_key.removeprefix("C_")
+    omission = meta.get("directory_omissions", {}).get(mode)
+    z = meta.get("environment_centre_z_D")
+    if (not isinstance(omission, dict) or not isinstance(z, (int, float)) or not np.isfinite(z)):
+        raise ValueError("A Wind slice must declare its physical height and saved directory omissions.")
+    ids = omission.get("displayed_address_ids", [])
+    omitted = omission.get("omitted_mass_by_address", [])
+    retained = omission.get("retained_mass_by_address", [])
+    if (tuple('E' + str(value) for value in ids) != scene.e_ids or len(omitted) != scene.n_e
+            or len(retained) != scene.n_e or not np.isfinite(omitted).all()
+            or not np.isfinite(retained).all() or np.any(np.asarray(omitted) < 0)):
+        raise ValueError("Wind slice omitted and retained masses must align with original E addresses.")
+    return {"kind": "wind_xy_layer", "z_D": float(z),
+            "z_bounds_D": meta.get("environment_layer_z_bounds_D"),
+            "projection": meta.get("projection"), "directory": mode,
+            "displayed_address_ids": list(scene.e_ids),
+            "omitted_environment_ids": omission.get("omitted_environment_ids", []),
+            "omitted_mass_by_address": list(omitted), "retained_mass_by_address": list(retained),
+            "omitted_mass_total": float(omission.get("omitted_mass_total", sum(omitted))),
+            "retained_mass_fraction": omission.get("retained_mass_fraction"),
+            "inference_weights": meta.get("inference_weights"),
+            "context_omissions": meta.get("context_stages", []),
+            "full_3d_capture": meta.get("capture_source")}
+
+
+def apply_figure_scope(fig, stem: str, title: str, caption: str, evidence: dict, scenes):
+    """Correct titles and captions when a saved scene is an explicit Wind layer."""
+    if not scenes:
+        return title, caption
+    scopes = [wind_slice_scope(scene) for scene in scenes]
+    if not any(scope is not None for scope in scopes):
+        return title, caption
+    if any(scope is None for scope in scopes) or len({scope["z_D"] for scope in scopes}) != 1:
+        raise ValueError("A figure cannot mix a Wind height slice with another display scope.")
+    layer = f'Wind XY layer z={scopes[0]["z_D"]:g} D'
+    if stem.startswith("01_"):
+        subject = "access regions"
+    elif stem.startswith("02_"):
+        subject = "member incidence"
+    elif stem.startswith("03_"):
+        subject = title
+    elif stem.startswith("05_"):
+        subject = title
+    else:
+        subject = "partial hyperedges and connectivity"
+    display_title = f"{layer}: {subject}"
+    if fig._suptitle is not None:
+        fig._suptitle.set_text(display_title)
+    title = display_title
+    if stem.startswith("07_") and len(scenes) == 1:
+        title += f" · {scenes[0].name}, page {evidence['page']}"
+    detail = []
+    for scene, scope in zip(scenes, scopes):
+        fraction = scope["retained_mass_fraction"]
+        fraction_text = f"; {100 * fraction:.1f}% of displayed rows' full access mass retained" if fraction is not None else ""
+        detail.append(f'{scene.name}: {scope["omitted_mass_total"]:.4g} omitted E-access mass{fraction_text}')
+    prefix = (f'{layer}. All original turbines are projected into XY; only E addresses and E donors at this height '
+              'are displayed. Other E layers are omitted without renormalizing saved weights, so dominance, '
+              'selections and displayed hyperedge intersections describe this slice. '
+              + '; '.join(detail) + '. Per-address omitted and retained mass and omitted contextual donors '
+              'are recorded in numerical evidence; the adjacent full 3D capture remains authoritative. ')
+    caption = caption.replace("All original members and soft directory weights remain unchanged;",
+                              "Displayed original-member weights retain their saved values;")
+    caption = caption.replace("Columns are all original E addresses;",
+                              "Columns are the selected-layer original E addresses;")
+    caption = caption.replace("from all original E addresses", "from the selected-layer original E addresses")
+    evidence["display_scope"] = {scene.name: scope for scene, scope in zip(scenes, scopes)}
+    return title, prefix + caption
 
 
 def apply_style() -> None:
@@ -208,7 +292,8 @@ def decorate_domain(ax, scene: OrganizationScene, *, labels: bool = False) -> No
         if labels:
             ax.text(*xy, scene.m_ids[i], ha="center", va="center", fontsize=8, zorder=5)
     x0, x1, y0, y1 = scene.bounds
-    ax.set(xlim=(x0, x1), ylim=(y0, y1), xlabel="x", ylabel="y")
+    labels = ("downstream x/D", "crosswind y/D") if wind_slice_scope(scene) else ("x", "y")
+    ax.set(xlim=(x0, x1), ylim=(y0, y1), xlabel=labels[0], ylabel=labels[1])
     ax.set_aspect("equal")
 
 

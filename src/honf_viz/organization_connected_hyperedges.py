@@ -12,7 +12,7 @@ import re
 import numpy as np
 
 from .organization_connectivity import select_connections, select_native_rows
-from .organization_data import FigureArtifact, OrganizationScene, decorate_domain, require_matched
+from .organization_data import FigureArtifact, OrganizationScene, apply_figure_scope, decorate_domain, require_matched
 from .organization_hyperedges import _ellipse_layout
 
 
@@ -406,6 +406,9 @@ def render_native_connectivity(
                 "layout_locator": locator,
             }
             title = f"Native hyperedges with connectivity: {view.name}, page {page_index}"
+            title, caption = apply_figure_scope(
+                fig, stem, title, caption, evidence, (view.layout,) if view.layout is not None else None,
+            )
             artifacts.append(_save(fig, output, stem, title, caption, evidence))
     return artifacts
 

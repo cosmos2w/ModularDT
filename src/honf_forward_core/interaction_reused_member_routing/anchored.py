@@ -7,6 +7,8 @@ those indices remain connected to the applied final-cycle EM/EE tensors.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 from typing import Any, Mapping
 
@@ -19,6 +21,106 @@ from ..content_hypergraph.query_chunks_v1 import slice_query_v1
 from ..read_execution import read_execution, validate_read_mode
 from .core import InteractionJointOutput, InteractionReusedMemberRoutingCore, _pack_work_counts, _tensor_version
 from .primitives import build_joint_member_measure, prior_weighted_scores, read_probability
+
+
+_decoder_execution = ContextVar("anchored_decoder_execution", default="checkpoint")
+_training_execution = ContextVar("anchored_training_execution", default=False)
+_retention_cutoff = ContextVar("anchored_retention_cutoff", default=None)
+_checkpoint_integer_plans = ContextVar("anchored_checkpoint_integer_plans", default=False)
+_MESSAGE_REUSE_MODES = ("coefficient_only", "receiver_specific")
+_MESSAGE_CONTRAST_MODES = ("native", "off", "head_mean", "head_mean_norm_matched")
+_MESSAGE_COUNT_KEYS = (
+    "query_receiver_message_head_moment_entries",
+    "query_receiver_message_value_pairs",
+    "query_receiver_message_projection_rows",
+)
+
+
+@contextmanager
+def anchored_training_execution(enabled: bool = False):
+    """Opt into indexed reader operations and fused first-order CUDA FP32 training."""
+    if type(enabled) is not bool:
+        raise ValueError("Indexed training execution requires a boolean.")
+    token = _training_execution.set(enabled)
+    try:
+        yield
+    finally:
+        _training_execution.reset(token)
+
+
+def _sorted_union_inverse(ids: Tensor, size: int) -> tuple[Tensor, Tensor]:
+    """Rank only the occupied integer addresses, in the original sorted order."""
+    if size > 8 * ids.numel():
+        return torch.unique(ids, sorted=True, return_inverse=True)
+    present = torch.zeros(size, dtype=torch.bool, device=ids.device)
+    present.index_fill_(0, ids, True)
+    keys = present.nonzero(as_tuple=False).flatten()
+    ranks = ids.new_empty(size)
+    ranks.index_copy_(0, keys, torch.arange(keys.numel(), device=ids.device))
+    return keys, ranks[ids]
+
+
+def _gather_scalar(values: Tensor, indices: Tensor) -> Tensor:
+    # A single index dimension avoids general advanced-index sorting in backward.
+    return values.index_select(0, indices) if _training_execution.get() else values[indices]
+
+
+def _fused_reader(values: Tensor) -> bool:
+    return (_training_execution.get() and values.is_cuda and values.dtype == torch.float32
+            and values.shape[-1] == 128 and not torch.is_autocast_enabled())
+
+
+@contextmanager
+def anchored_checkpoint_integer_plans(enabled: bool):
+    """Select checkpoint index reuse for controlled executor comparisons."""
+    if type(enabled) is not bool:
+        raise ValueError("Checkpoint integer-plan selection must be boolean.")
+    token = _checkpoint_integer_plans.set(enabled)
+    try:
+        yield
+    finally:
+        _checkpoint_integer_plans.reset(token)
+
+
+@contextmanager
+def anchored_decoder_execution(mode: str | float, *, checkpoint_above_bytes: int | None = None):
+    """Optionally recompute selected tiles once live CUDA allocations reach a threshold.
+
+    This is checked before each tile. Leave room for the next tile and backward
+    workspace when choosing the threshold. It is not a hard allocator limit.
+    """
+    if isinstance(mode, str):
+        if mode not in ("checkpoint", "retain"):
+            raise ValueError("Anchored decoder execution must be 'checkpoint' or 'retain'.")
+        mode = 0.0 if mode == "checkpoint" else 1.0
+    if (isinstance(mode, bool) or not isinstance(mode, (float, int))
+            or not math.isfinite(float(mode)) or not 0 <= mode <= 1):
+        raise ValueError("Anchored decoder retained fraction must be finite and in [0, 1].")
+    if checkpoint_above_bytes is not None and (type(checkpoint_above_bytes) is not int or checkpoint_above_bytes < 1):
+        raise ValueError("The activation retention cutoff must be a positive byte count.")
+    token = _decoder_execution.set(mode)
+    cutoff_token = _retention_cutoff.set(checkpoint_above_bytes)
+    try:
+        yield
+    finally:
+        _retention_cutoff.reset(cutoff_token)
+        _decoder_execution.reset(token)
+
+
+def _below_retention_cutoff(device: torch.device) -> bool:
+    cutoff = _retention_cutoff.get()
+    return cutoff is None or device.type != "cuda" or torch.cuda.memory_allocated(device) < cutoff
+
+
+def retained_decoder_tile_indices(tile_count: int, fraction: float) -> tuple[int, ...]:
+    """Evenly spaced tile centres; the final partial tile counts as one tile."""
+    if type(tile_count) is not int or tile_count < 0:
+        raise ValueError("Tile count must be a nonnegative integer.")
+    if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+            or not math.isfinite(float(fraction)) or not 0 <= fraction <= 1):
+        raise ValueError("Decoder retained fraction must be finite and in [0, 1].")
+    count = min(tile_count, math.floor(tile_count * fraction + .5))
+    return tuple((2 * index + 1) * tile_count // (2 * count) for index in range(count))
 
 
 @dataclass(frozen=True)
@@ -97,6 +199,59 @@ class AnchoredRoleRead:
     strength: Tensor
     context_before_strength: Tensor | None
     context: Tensor | None
+    access_prior_agreement: Tensor | None = None
+
+
+_ENVIRONMENT_READ_STATISTICS = ("count_normalized_entropy", "access_prior_agreement")
+
+
+def _normalized_log_positive_prior(prior: Tensor, group: Tensor | None = None,
+                                   group_count: int | None = None) -> Tensor:
+    """Normalize positive priors without subtracting large, nearly equal logs.
+
+    Combining the normalization in log space also combines its gradients before
+    the raw prior logarithm's backward division, preserving representable zero
+    derivatives at agreement even when the priors are subnormal.
+    """
+    positive = prior > 0
+    safe_prior = torch.where(prior > 0, prior, torch.ones_like(prior))
+    log_prior = safe_prior.log()
+    masked = torch.where(positive, log_prior, torch.full_like(log_prior, -torch.inf))
+    if group is None:
+        if prior.shape[-1] == 0:
+            return prior
+        maximum = masked.amax(-1, keepdim=True)
+        maximum = torch.where(torch.isfinite(maximum), maximum, torch.zeros_like(maximum))
+        shifted = torch.where(positive, log_prior - maximum, torch.zeros_like(log_prior))
+        total = (torch.exp(shifted) * positive.to(prior.dtype)).sum(-1, keepdim=True)
+        log_total = torch.where(total > 0, total, torch.ones_like(total)).log()
+        log_q = shifted - log_total
+    else:
+        maximum = prior.new_full((group_count,), -torch.inf).scatter_reduce(
+            0, group, masked, reduce="amax", include_self=True)
+        maximum = torch.where(torch.isfinite(maximum), maximum, torch.zeros_like(maximum))
+        shifted = torch.where(positive, log_prior - maximum[group], torch.zeros_like(log_prior))
+        scaled = torch.exp(shifted) * positive.to(prior.dtype)
+        total = prior.new_zeros(group_count).index_add(0, group, scaled)
+        log_total = torch.where(total > 0, total, torch.ones_like(total)).log()
+        log_q = shifted - log_total[group]
+    return torch.where(positive, log_q, torch.zeros_like(log_q))
+
+
+def _prior_agreement_terms(probabilities: Tensor, log_q: Tensor) -> Tensor:
+    """KL uses actual executed p, including historical probability floors."""
+    log_p = torch.where(probabilities > 0, probabilities, torch.ones_like(probabilities)).log()
+    return torch.where(probabilities > 0, probabilities * (log_p - log_q),
+                       torch.zeros_like(probabilities))
+
+
+def _agreement_from_kl(kl: Tensor, absolute_terms: Tensor, present: Tensor) -> Tensor:
+    # KL is nonnegative. Remove only a roundoff-sized negative residual; a
+    # substantive violation stays visible as nonfinite rather than being
+    # silently converted into perfect agreement. No device/host synchronization.
+    tolerance = 8 * torch.finfo(kl.dtype).eps * (1 + absolute_terms)
+    nonnegative = torch.where(kl >= -tolerance, kl.clamp_min(0), torch.full_like(kl, torch.nan))
+    return torch.where(present, torch.exp(-nonnegative), torch.zeros_like(kl))
 
 
 def _validate_measure(value: Tensor, shape: tuple[int, ...], name: str) -> None:
@@ -340,6 +495,36 @@ def compile_e_access_directory(
     )
 
 
+def _measure_only_access_rows(rows: PackedEAccessRows, scene) -> PackedEAccessRows:
+    """Replace selected within-role proportions while retaining each role's mass."""
+    if not rows.member_index.numel():
+        return rows
+    row_count = rows.batch_size * rows.anchor_count
+    row_lengths = (rows.offsets[:, 1:] - rows.offsets[:, :-1]).reshape(-1)
+    row_index = torch.repeat_interleave(
+        torch.arange(row_count, device=rows.member_index.device),
+        row_lengths.to(device=rows.member_index.device),
+    )
+    batch_index = torch.div(row_index, rows.anchor_count, rounding_mode="floor")
+    group = 2 * row_index + (~rows.is_module).to(torch.long)
+    measure = torch.cat((scene.module_measure, scene.environment_measure), dim=-1)
+    measure = measure.to(dtype=rows.access_weight.dtype)[batch_index, rows.member_index]
+    prior_mass = rows.access_weight.new_zeros(2 * row_count).index_add(0, group, rows.access_weight)
+    measure_mass = measure.new_zeros(2 * row_count).index_add(0, group, measure)
+    if bool(((prior_mass > 0) & (measure_mass <= 0)).any()):
+        raise ValueError("Selected access role has positive prior mass but zero physical measure.")
+    denominator = measure_mass[group]
+    denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
+    prior = prior_mass[group] * (measure / denominator)
+    return replace(rows, access_weight=prior, measure=measure)
+
+
+def _measure_only_access_directory(directory: EAccessDirectory, scene, modes) -> EAccessDirectory:
+    """Apply the control after the original full/restricted supports are selected."""
+    return replace(directory, **{mode: _measure_only_access_rows(getattr(directory, mode), scene)
+                                 for mode in modes})
+
+
 def anchored_row_read(
     raw_scores: Tensor,
     access_prior: Tensor,
@@ -352,6 +537,7 @@ def anchored_row_read(
     *,
     score_calibration: str = "inherited",
     reduce_values: bool = True,
+    read_statistic: str = "count_normalized_entropy",
 ) -> AnchoredRoleRead:
     """Read one role from one E row using one final p for stats and values.
 
@@ -359,7 +545,8 @@ def anchored_row_read(
     shape ``[Q,S]``. ``access_prior`` and ``candidate`` describe this one
     compiled row and role; values are the corresponding original records.
     The typed gate receives the usual query, p-weighted calibrated score mean,
-    and entropy normalized by the full scene eligible count.
+    and the requested statistic. Core callers opt into prior agreement only
+    for E; the default retains entropy divided by the scene eligible count.
     """
     if raw_scores.ndim != 2:
         raise ValueError("raw_scores must have [Q,S] axes for one anchor row.")
@@ -387,6 +574,8 @@ def anchored_row_read(
         raise ValueError("query_mask must be boolean [Q] on the score device.")
     if score_calibration not in ("inherited", "bounded_tanh"):
         raise ValueError("score_calibration must be 'inherited' or 'bounded_tanh'.")
+    if read_statistic not in _ENVIRONMENT_READ_STATISTICS:
+        raise ValueError("Unsupported anchored read statistic.")
     if isinstance(scene_eligible_count, Tensor):
         if scene_eligible_count.shape not in ((), (queries,)) or scene_eligible_count.device != raw_scores.device:
             raise ValueError("scene_eligible_count must be scalar or [Q] on the score device.")
@@ -433,7 +622,14 @@ def anchored_row_read(
         entropy / eligible_count.clamp_min(2.0).log(),
         torch.zeros_like(entropy),
     )
-    gate_inputs = torch.cat((normalized_query, expectation[:, None], normalized_entropy[:, None]), dim=-1)
+    agreement = None
+    statistic = normalized_entropy
+    if read_statistic == "access_prior_agreement":
+        positive_prior = torch.where(candidate_rows, prior_rows, torch.zeros_like(prior_rows))
+        terms = _prior_agreement_terms(probabilities, _normalized_log_positive_prior(positive_prior))
+        agreement = _agreement_from_kl(terms.sum(-1), terms.abs().sum(-1), has_members[:, 0])
+        statistic = agreement
+    gate_inputs = torch.cat((normalized_query, expectation[:, None], statistic[:, None]), dim=-1)
     gate_logits = typed_gate(gate_inputs)
     if gate_logits.shape != (queries, 2):
         raise ValueError("typed_gate must return two logits per query.")
@@ -459,6 +655,7 @@ def anchored_row_read(
         strength=strength,
         context_before_strength=value_read,
         context=context,
+        access_prior_agreement=agreement,
     )
 
 
@@ -487,6 +684,26 @@ class _AnchorReadGroup:
     row: EAccessRow
 
 
+@dataclass(frozen=True)
+class ReceiverMessageHeadInputs:
+    """The ordinary joint-head inputs and the separate live receiver message."""
+
+    encoded_query: Tensor
+    module_context: Tensor
+    environment_context: Tensor
+    receiver_message: Tensor
+    query_mask: Tensor
+    work_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ReceiverMessageRead:
+    """The proposal read and the work it actually executed."""
+
+    message: Tensor
+    work_counts: dict[str, int]
+
+
 class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
     """R13-8 A/L core with actual E exchange rows governing member reads."""
 
@@ -500,6 +717,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         "query_anchor_value_reduction_pairs_M", "query_anchor_value_reduction_pairs_E",
         "query_M_member_query_affine_rows", "query_E_member_query_affine_rows",
         "query_joint_field_head_rows",
+        "query_full_reader_head_rows", "query_restricted_reader_head_rows",
         "mediated_source_eligible_alternatives", "mediated_conditioned_anchor_M_rows",
         "mediated_conditioned_positive_ME_edges", "mediated_expanded_ME_edge_rows",
         "mediated_source_prefix_sort_entries", "mediated_E_prefix_sort_entries",
@@ -512,8 +730,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                  input_dataset: str = "native_records", query_tile_size: int = 256,
                  retained_mass: float = 0.95, score_calibration: str = "inherited",
                  access_measure: str = "inventory_unit_total",
+                 within_role_access_prior: str = "learned",
                  ee_incidence_aggregation: str = "pre_gate",
-                 ee_gate_mode: str = "legacy", ee_initial_tau: float | None = None):
+                 ee_gate_mode: str = "legacy", ee_initial_tau: float | None = None,
+                 environment_read_statistic: str = "count_normalized_entropy",
+                 message_reuse: str = "coefficient_only"):
         if locator_mode not in ("e_anchor", "local_e_cover"):
             raise ValueError("locator_mode must be 'e_anchor' or 'local_e_cover'.")
         if (isinstance(retained_mass, bool) or not isinstance(retained_mass, (float, int))
@@ -523,6 +744,13 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             raise ValueError("score_calibration must be 'inherited' or 'bounded_tanh'.")
         if access_measure not in ("inventory_unit_total", "mean_one", "active_domain"):
             raise ValueError("Unsupported anchored access_measure.")
+        if within_role_access_prior not in ("learned", "measure_only"):
+            raise ValueError("Unsupported within-role access prior.")
+        if environment_read_statistic not in _ENVIRONMENT_READ_STATISTICS:
+            raise ValueError("Unsupported environment read statistic.")
+        if message_reuse not in _MESSAGE_REUSE_MODES:
+            raise ValueError("Unsupported contextual message reuse mode.")
+        self.message_reuse = message_reuse
         if ee_incidence_aggregation not in ("pre_gate", "post_gate"):
             raise ValueError("Unsupported EE incidence aggregation.")
         if ee_gate_mode not in ("legacy", "relative_quadratic", "relative_sigmoid"):
@@ -534,6 +762,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 or not math.isfinite(ee_initial_tau) or ee_initial_tau <= 0):
             raise ValueError("Relative EE requires post-gate aggregation and a positive finite initial tau.")
         self.access_measure = access_measure
+        self.within_role_access_prior = within_role_access_prior
+        self.environment_read_statistic = environment_read_statistic
         self.ee_incidence_aggregation = ee_incidence_aggregation
         self.ee_gate_mode = ee_gate_mode
         self.ee_initial_tau = ee_initial_tau
@@ -601,6 +831,12 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         }
         if self.access_measure != "inventory_unit_total":
             config["access_measure"] = self.access_measure
+        if self.within_role_access_prior != "learned":
+            config["within_role_access_prior"] = self.within_role_access_prior
+        if self.environment_read_statistic != "count_normalized_entropy":
+            config["environment_read_statistic"] = self.environment_read_statistic
+        if self.message_reuse != "coefficient_only":
+            config["message_reuse"] = self.message_reuse
         if self.ee_incidence_aggregation != "pre_gate":
             config["ee_incidence_aggregation"] = self.ee_incidence_aggregation
         if self.ee_gate_mode != "legacy":
@@ -613,8 +849,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         config = dict(config)
         required = {"schema", "architecture", "locator_mode", "base_model_config", "input_dataset",
                     "input_capability", "query_tile_size", "retained_mass", "score_calibration"}
-        if (set(config) - {"access_measure", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau"} != required or config.get("schema") != cls.schema
+        if (set(config) - {"access_measure", "within_role_access_prior", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau", "environment_read_statistic", "message_reuse"} != required or config.get("schema") != cls.schema
                 or config.get("access_measure", "inventory_unit_total") not in ("inventory_unit_total", "mean_one", "active_domain")
+                or config.get("within_role_access_prior", "learned") not in ("learned", "measure_only")
+                or config.get("message_reuse", "coefficient_only") not in _MESSAGE_REUSE_MODES
+                or config.get("environment_read_statistic", "count_normalized_entropy") not in _ENVIRONMENT_READ_STATISTICS
                 or config.get("ee_incidence_aggregation", "pre_gate") not in ("pre_gate", "post_gate")):
             raise ValueError("R13-8 anchored routing configuration inventory/schema differs.")
         gate_mode = config.get("ee_gate_mode", "legacy")
@@ -659,9 +898,15 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                    input_dataset=config["input_dataset"], query_tile_size=config["query_tile_size"],
                    retained_mass=config["retained_mass"], score_calibration=config["score_calibration"],
                    access_measure=config.get("access_measure", "inventory_unit_total"),
+                   within_role_access_prior=config.get("within_role_access_prior", "learned"),
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
-                   ee_initial_tau=config.get("ee_initial_tau"))
+                   ee_initial_tau=config.get("ee_initial_tau"),
+                   environment_read_statistic=config.get("environment_read_statistic", "count_normalized_entropy"),
+                   message_reuse=config.get("message_reuse", "coefficient_only"))
+
+    def _captures_receiver_specific_message(self) -> bool:
+        return self.message_reuse == "receiver_specific"
 
     @staticmethod
     def _directory_versions(directory: EAccessDirectory) -> tuple[int, ...]:
@@ -762,6 +1007,10 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             access_measure=("active_domain" if self.access_measure == "active_domain"
                             else "inventory_unit_total"),
         )
+        if self.within_role_access_prior == "measure_only":
+            directory = _measure_only_access_directory(directory, scene, ("full", "restricted"))
+            organization.work_counts["prepared_e_directory_measure_only_entries"] = int(
+                directory.full.member_index.numel() + directory.restricted.member_index.numel())
         organization.e_access_directory = directory
         organization.work_counts.update({
             "prepared_e_directory_compile_pair_rows": int(applied_em.numel() + applied_ee.numel()),
@@ -807,9 +1056,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         self._validate_anchor_carrier(organization.scene, query)
 
     @staticmethod
-    def _directory_trace(prepared) -> dict[str, Tensor]:
+    def _directory_trace(prepared, directory=None) -> dict[str, Tensor]:
         """Expose compiled access columns separately from their applied source blocks."""
-        directory = prepared.e_access_directory
+        directory = prepared.e_access_directory if directory is None else directory
         result = {
             "e_access_own_e_member_index": directory.own_e_member_index,
             "e_access_applied_EM": prepared.anchored_applied_EM,
@@ -895,7 +1144,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         local = torch.arange(read_id.numel(), device=anchors.device) - previous[read_id]
         entries = starts[read_id] + local
         members = table.member_index[entries]
-        prior = table.access_weight[entries]
+        prior = _gather_scalar(table.access_weight, entries)
         original = table.original_id[entries]
         is_module = table.is_module[entries]
         structural = table.structural_self[entries]
@@ -918,6 +1167,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 if kind == "remove_member":
                     keep = ~hit
                 else:
+                    if self._captures_receiver_specific_message():
+                        raise ValueError("Receiver-specific reuse requires an executed contextual edge for each member.")
                     target_role, target_id = control.get("target_role", role), control.get("target_id")
                     if target_role not in ("M", "E") or target_id is None:
                         raise ValueError("Reassignment requires target_role and target_id.")
@@ -944,7 +1195,13 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 "entries": entries, "members": members, "prior": prior, "original": original,
                 "is_module": is_module, "pair_key": pair_key}
 
-    def _raw_union_scores(self, prepared, query, qstates, keys, *, query_terms=None):
+    def _supports_checkpoint_integer_plan(self, intervention):
+        """Only the standard directory expansion has the replay contract below."""
+        return (self._packed_memberships.__func__ is AnchoredMemberRoutingCore._packed_memberships
+                and intervention.get("access_intervention") is None
+                and intervention.get("directory_intervention") is None)
+
+    def _raw_union_scores(self, prepared, query, qstates, keys, *, query_terms=None, message_only=False):
         """Evaluate the unchanged factored scorer exactly once per union pair."""
         total = prepared.scene.num_modules + prepared.scene.num_environment_tokens
         query_index = torch.div(keys, total, rounding_mode="floor")
@@ -956,6 +1213,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         raw = qstates.new_zeros(keys.shape)
         counts = {}
         for role, use in (("M", module), ("E", ~module)):
+            if message_only and role == "E":
+                continue
             positions = use.nonzero(as_tuple=False).flatten()
             if query_terms is not None and positions.numel() == 0:
                 counts[f"query_unique_union_raw_score_pairs_{role}"] = 0
@@ -970,8 +1229,13 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             key_term = prepared._anchored_affine_key_terms[f"member_{role}_{role}"]
             rows = torch.stack((rb, rq, rm), dim=-1)
             geometry = self._pair_geometry(prepared.scene, query, role, rows)
-            hidden = query_term[rb, rq] + key_term[rb, rm]
-            hidden = hidden + F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
+            if _fused_reader(query_term):
+                from .training_kernels import gather_add
+                projected = F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
+                hidden = gather_add(query_term, key_term, rb, rq, rm, projected)
+            else:
+                hidden = query_term[rb, rq] + key_term[rb, rm]
+                hidden = hidden + F.linear(geometry, scorer[0].weight[:, 2 * self.context_dim:])
             scores = scorer[2](scorer[1](hidden)).squeeze(-1)
             raw = raw.index_copy(0, positions, scores)
             counts[f"query_unique_union_raw_score_pairs_{role}"] = positions.numel()
@@ -983,29 +1247,89 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         values = prepared.member_values_M if role == "M" else prepared.member_values_E
         return values[batch, slot], {}
 
+    def _read_receiver_message(self, prepared, query, packed, union_index, uq, um, ub, beta, intervention):
+        state = prepared.receiver_specific_message
+        batch, queries = query.batch_size, query.num_queries
+        mode = intervention.get("message_contrast", "native")
+        if mode == "off":
+            return beta.new_zeros((batch, queries, self.context_dim)), {}
+
+        module_rows = packed["is_module"]
+        if _training_execution.get():
+            module_rows = module_rows.nonzero(as_tuple=False).flatten()
+        row_index = packed["read_id"][module_rows]
+        receiver = packed["anchors"][row_index]
+        edge_batch = packed["reads"][row_index, 0]
+        donor = packed["members"][module_rows]
+        permutation = intervention.get("message_receiver_permutation")
+        if permutation is not None:
+            receiver = permutation[edge_batch, receiver]
+        contrast = state.coefficients[edge_batch, receiver, donor] - state.receiver_mean[edge_batch, donor]
+        contrast = contrast * state.receiver_mask.any(-1)[edge_batch, None]
+        edge_weights = beta[module_rows, None]
+
+        # Reduce scalar head moments first. The captured width-sized donor value
+        # is gathered once for each selected query/member pair, never per address.
+        module_ids = union_index[module_rows]
+        if _training_execution.get():
+            module_union, moment_index = _sorted_union_inverse(module_ids, uq.numel())
+        else:
+            module_union, moment_index = torch.unique(module_ids, sorted=True, return_inverse=True)
+        values = state.donor_values[ub[module_union], um[module_union]]
+        query_rows = uq[module_union]
+
+        def project(coefficients):
+            moments = self._segment_sum(edge_weights * coefficients, moment_index, module_union.numel())
+            products = (moments[..., None] * values).flatten(1)
+            result = self._segment_sum(products, query_rows, batch * queries)
+            return F.linear(result, state.output_weight).reshape(batch, queries, self.context_dim)
+
+        if mode == "native":
+            message = project(contrast)
+        else:
+            message = project(contrast.mean(-1, keepdim=True).expand_as(contrast))
+            if mode == "head_mean_norm_matched":
+                native_norm = project(contrast).norm(dim=-1, keepdim=True)
+                mean_norm = message.norm(dim=-1, keepdim=True)
+                safe_norm = torch.where(mean_norm > 0, mean_norm, torch.ones_like(mean_norm))
+                scale = torch.where((mean_norm > 0) & (native_norm > 0), native_norm / safe_norm, 1.)
+                message = message * scale
+        projections = 2 if mode == "head_mean_norm_matched" else 1
+        return message, {
+            "query_receiver_message_head_moment_entries": projections * contrast.numel(),
+            "query_receiver_message_value_pairs": projections * module_union.numel(),
+            "query_receiver_message_projection_rows": projections * batch * queries,
+        }
+
+    def _joint_field(self, encoded_query, module_context, environment_context):
+        fused = torch.cat((encoded_query, module_context, environment_context), -1)
+        return self.member_router.joint_head(self.member_router.joint_trunk(fused))
+
     def _read_packed(self, prepared, query, qstates, qnorm, packed, union_keys, raw, *, return_trace,
-                     value_cache=None, physical_value_counts=None, intervention=None, projection_cache=None):
+                     value_cache=None, physical_value_counts=None, intervention=None, projection_cache=None,
+                     directory=None, message_output=None):
         """Calibrate and normalize each located row/role, then coalesce values."""
         reads, rid = packed["reads"], packed["read_id"]
         read_count, groups = len(reads), 2 * len(reads)
         group = rid * 2 + (~packed["is_module"]).to(torch.long)
-        union_index = torch.searchsorted(union_keys, packed["pair_key"])
-        scores, prior = raw[union_index], packed["prior"]
+        union_index = (packed["union_index"] if "union_index" in packed else
+                       torch.searchsorted(union_keys, packed["pair_key"]))
+        scores, prior = _gather_scalar(raw, union_index), packed["prior"]
         tiny = torch.finfo(scores.dtype).tiny
         mass = self._segment_sum(prior, group, groups)
         if self.score_calibration == "bounded_tanh":
             ell = 4. * torch.tanh(scores / 4.)
         else:
-            denominator = mass[group]
+            denominator = _gather_scalar(mass, group)
             if "source_ell" in packed:
                 denominator = torch.where(denominator > 0, denominator, torch.ones_like(denominator))
             else:
                 denominator = denominator.clamp_min(tiny)
             conditional = prior / denominator
             means = self._segment_sum(conditional * scores, group, groups)
-            centered = scores - means[group]
+            centered = scores - _gather_scalar(means, group)
             variance = self._segment_sum(conditional * centered.square(), group, groups)
-            ell = 4. * torch.tanh(centered / (4. * torch.sqrt(variance[group] + 1.)))
+            ell = 4. * torch.tanh(centered / (4. * torch.sqrt(_gather_scalar(variance, group) + 1.)))
         if "source_ell" in packed:
             ell = torch.where(packed["is_module"], packed["source_ell"], ell)
         if "source_ell" in packed:
@@ -1017,9 +1341,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             0, group, log_weight, reduce="amax", include_self=True)
         smallest = (torch.nextafter(scores.new_zeros(()), scores.new_ones(()))
                     if "source_ell" in packed else tiny)
-        numerator = torch.exp(log_weight - maximum[group]).clamp_min(smallest)
+        numerator = torch.exp(log_weight - _gather_scalar(maximum, group)).clamp_min(smallest)
         normalizer = self._segment_sum(numerator, group, groups)
-        probabilities = numerator / normalizer[group].clamp_min(tiny)
+        probabilities = numerator / _gather_scalar(normalizer, group).clamp_min(tiny)
         expectation = self._segment_sum(probabilities * ell, group, groups).reshape(read_count, 2)
         entropy = self._segment_sum(-probabilities * probabilities.clamp_min(tiny).log(), group, groups)
         entropy = entropy.reshape(read_count, 2)
@@ -1028,20 +1352,32 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                                   (prepared.scene.environment_mask & (prepared.scene.environment_measure > 0)).sum(-1)), -1)
         eligible = scene_count[b].to(scores)
         entropy = torch.where(eligible > 1, entropy / eligible.clamp_min(2).log(), torch.zeros_like(entropy))
+        agreement = None
+        if message_output != "message" and self.environment_read_statistic == "access_prior_agreement":
+            environment = ~packed["is_module"]
+            log_q = _normalized_log_positive_prior(prior[environment], rid[environment], read_count)
+            terms = _prior_agreement_terms(probabilities[environment], log_q)
+            kl = self._segment_sum(terms, rid[environment], read_count)
+            absolute_terms = self._segment_sum(terms.abs(), rid[environment], read_count)
+            agreement = _agreement_from_kl(kl, absolute_terms, mass.reshape(read_count, 2)[:, 1] > 0)
         evidence = None
         if hasattr(self, "evidence_strength"):
             if self.score_calibration == "inherited":
                 evidence_mean, evidence_variance = means, variance
             else:
-                conditional_evidence = prior / mass[group].clamp_min(tiny)
+                conditional_evidence = prior / _gather_scalar(mass, group).clamp_min(tiny)
                 evidence_mean = self._segment_sum(conditional_evidence * scores, group, groups)
                 evidence_variance = self._segment_sum(
-                    conditional_evidence * (scores - evidence_mean[group]).square(), group, groups)
+                    conditional_evidence * (scores - _gather_scalar(evidence_mean, group)).square(), group, groups)
             evidence = torch.stack((mass.log1p(), evidence_mean.asinh(), evidence_variance.log1p()), -1)
             evidence = evidence.reshape(read_count, 2, 3)
         strength_parts, gate_parts = [], []
         for role_index, role in enumerate(("M", "E")):
-            gate_input = torch.cat((qnorm[b, q], expectation[:, role_index, None], entropy[:, role_index, None]), -1)
+            if message_output == "message" and role == "E":
+                strength_parts.append(torch.zeros_like(strength_parts[0]))
+                continue
+            statistic = agreement if role == "E" and agreement is not None else entropy[:, role_index]
+            gate_input = torch.cat((qnorm[b, q], expectation[:, role_index, None], statistic[:, None]), -1)
             logits = self.typed_read_gates[role](gate_input)
             contrast = logits[:, 0] - logits[:, 1]
             if evidence is not None:
@@ -1051,13 +1387,23 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         strength = torch.stack(strength_parts, -1)
         if packed.get("suppress_module_values", False):
             strength = torch.stack((torch.zeros_like(strength[:, 0]), strength[:, 1]), dim=-1)
-        beta = packed["weights"][rid] * strength.reshape(-1)[group] * probabilities
-        coalesced = self._segment_sum(beta, union_index, len(union_keys))
+        beta = _gather_scalar(packed["weights"], rid) * _gather_scalar(strength.reshape(-1), group) * probabilities
         total = prepared.scene.num_modules + prepared.scene.num_environment_tokens
         uq = torch.div(union_keys, total, rounding_mode="floor")
         um = union_keys.remainder(total)
         ub = torch.div(uq, query.num_queries, rounding_mode="floor")
         contexts, counts = {}, {}
+        message = None
+        if self._captures_receiver_specific_message():
+            message, counts = self._read_receiver_message(
+                prepared, query, packed, union_index, uq, um, ub, beta, intervention or {})
+        if message_output == "message":
+            counts.update(query_anchor_member_pairs_M=beta.numel(),
+                          query_anchor_normalization_rows_M=read_count,
+                          query_anchor_typed_gate_rows_M=read_count)
+            return message, None, counts
+
+        coalesced = self._segment_sum(beta, union_index, len(union_keys))
         row_contexts = {} if getattr(self, "_uses_hyperedge_rows", False) else None
         for role_index, role in enumerate(("M", "E")):
             role_selected = ((um < prepared.scene.num_modules) if role == "M" else (um >= prepared.scene.num_modules))
@@ -1065,6 +1411,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             # only for their own actual positive member coefficients.
             selected = role_selected & (coalesced > 0)
             positions = selected.nonzero(as_tuple=False).flatten()
+            subset = None
             value_positions = positions
             if row_contexts is not None:
                 # A row context precedes lambda. Even when a tiny coverage
@@ -1090,12 +1437,19 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                     if old_positions.numel():
                         safe = lookup.clamp_max(old_positions.numel() - 1)
                         found = (lookup < old_positions.numel()) & (old_positions[safe] == value_positions)
-                        selected_values = old_values[safe]
+                        selected_values = old_values
                     else:
                         found = torch.zeros_like(value_positions, dtype=torch.bool)
                         selected_values = qstates.new_zeros((value_positions.numel(), self.context_dim))
                     missing = (~found).nonzero(as_tuple=False).flatten()
                     value_counts = {}
+                    if old_positions.numel():
+                        # Positions are unique. A complete subset can read cached
+                        # values directly, including in the gradient scatter.
+                        if not missing.numel() and row_contexts is None and _fused_reader(old_values):
+                            subset = safe
+                        else:
+                            selected_values = old_values[safe]
                     if missing.numel():
                         missing_values, value_counts = self._selected_member_values(
                             prepared, query, qstates, role, ub[value_positions[missing]],
@@ -1106,8 +1460,14 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 value_counts = {}
             blended_values = (selected_values if row_contexts is None else
                               selected_values[torch.searchsorted(value_positions, positions)])
-            contributions = blended_values * coalesced[positions, None]
-            context = self._segment_sum(contributions, uq[positions], query.batch_size * query.num_queries)
+            if _fused_reader(blended_values) and row_contexts is None:
+                from .training_kernels import blended_context
+                weights = coalesced.index_select(0, positions).unsqueeze(1)
+                context = blended_context(blended_values, weights, subset, uq[positions],
+                                          query.batch_size * query.num_queries)
+            else:
+                contributions = blended_values * coalesced[positions, None]
+                context = self._segment_sum(contributions, uq[positions], query.batch_size * query.num_queries)
             contexts[role] = context.reshape(query.batch_size, query.num_queries, self.context_dim)
             if row_contexts is not None:
                 row_contexts[role], row_counts = self._hyperedge_role_rows(
@@ -1121,15 +1481,21 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             counts[f"query_anchor_coalesced_value_pairs_{role}"] = positions.numel()
             counts[f"query_anchor_value_reduction_pairs_{role}"] = positions.numel()
             counts.update(value_counts)
-        fused = torch.cat((qstates, contexts["M"], contexts["E"]), -1)
-        trunk = self.member_router.joint_trunk(fused)
+        if message_output == "head_inputs":
+            if message is None:
+                message = torch.zeros_like(contexts["M"])
+            return torch.cat((qstates, contexts["M"], contexts["E"], message), -1), None, counts
+        module_context = contexts["M"] if message is None else contexts["M"] + message
         hyperedge_trace = None
         if hasattr(self, "_hyperedge_correction"):
+            fused = torch.cat((qstates, module_context, contexts["E"]), -1)
+            trunk = self.member_router.joint_trunk(fused)
             correction, hyperedge_counts, hyperedge_trace = self._hyperedge_correction(
                 query, packed, contexts, row_contexts, intervention or {}, return_trace=return_trace)
-            trunk = trunk + correction
+            fields = self.member_router.joint_head(trunk + correction)
             counts.update(hyperedge_counts)
-        fields = self.member_router.joint_head(trunk)
+        else:
+            fields = self._joint_field(qstates, module_context, contexts["E"])
         fields = fields * self._query_mask(query)[..., None].to(fields)
         counts["query_joint_field_head_rows"] = query.batch_size * query.num_queries
         trace = None
@@ -1147,7 +1513,15 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                      "anchored_applied_EM": prepared.anchored_applied_EM,
                      "anchored_applied_EE": prepared.anchored_applied_EE,
                      "context_M": contexts["M"], "context_E": contexts["E"], "joint_fields": fields}
-            trace.update(self._directory_trace(prepared))
+            trace.update(self._directory_trace(prepared, directory))
+            if message is not None:
+                trace["receiver_specific_message"] = message
+                trace["encoded_query"] = qstates
+                trace["receiver_specific_message_stage"] = prepared.receiver_specific_message.stage_identity
+                trace["anchor_read_member_coefficients_before_coalescing"] = beta
+            if agreement is not None:
+                trace["environment_read_statistic"] = self.environment_read_statistic
+                trace["anchor_read_access_prior_agreement_E"] = agreement
             if hyperedge_trace is not None:
                 trace.update(hyperedge_trace)
             if getattr(self, "reader_capability", None) == "all_native":
@@ -1175,18 +1549,59 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 trace[f"candidate_mask_{role}"] = trace[f"member_weights_{role}"] > 0
         return fields, trace, counts
 
-    def _decode_tile(self, prepared, query, read_modes, *, return_trace=False, intervention=None):
+    def _decode_tile(self, prepared, query, read_modes, *, return_trace=False, intervention=None, directory=None,
+                     integer_plan=None, message_output=None):
         controls = {} if intervention is None else dict(intervention)
         if set(controls) - ({"read_mode", "access_intervention", "directory_intervention", "member_role",
-                            "member_id", "source_role", "source_id", "target_role", "target_id", "anchor_id"}
+                            "member_id", "source_role", "source_id", "target_role", "target_id", "anchor_id",
+                            "within_role_access_prior", "message_contrast", "message_receiver_permutation"}
                             | getattr(self, "_extra_read_interventions", set())):
             raise ValueError("Unsupported anchored read intervention.")
         qstates = self._query_states(prepared, query)
-        directory = prepared.e_access_directory
-        packed = {mode: self._packed_memberships(prepared, query, getattr(directory, mode), controls)
-                  for mode in read_modes}
-        union_keys = torch.unique(torch.cat([row["pair_key"] for row in packed.values()]), sorted=True)
-        raw, qnorm, shared = self._raw_union_scores(prepared, query, qstates, union_keys)
+        directory = prepared.e_access_directory if directory is None else directory
+        message_only = message_output == "message"
+        if integer_plan:
+            packed = {}
+            for mode in read_modes:
+                row = dict(integer_plan["memberships"][mode])
+                b, q, k = row["reads"].unbind(-1)
+                # Both floating inputs stay live during checkpoint recomputation.
+                row["prior"] = _gather_scalar(getattr(directory, mode).access_weight, row["entries"])
+                row["weights"] = query.anchor_weights[b, q, k]
+                packed[mode] = row
+            union_keys = integer_plan["union_keys"]
+        else:
+            packed = {mode: self._packed_memberships(prepared, query, getattr(directory, mode), controls)
+                      for mode in read_modes}
+            if message_only:
+                for row in packed.values():
+                    keep = row["is_module"]
+                    for name in ("read_id", "entries", "members", "prior", "original", "is_module", "pair_key"):
+                        row[name] = row[name][keep]
+            keys = [row["pair_key"] for row in packed.values()]
+            if _training_execution.get():
+                members = prepared.scene.num_modules + prepared.scene.num_environment_tokens
+                size = query.batch_size * query.num_queries * members
+                union_keys, inverse = _sorted_union_inverse(torch.cat(keys), size)
+                for row, ranks in zip(packed.values(), inverse.split([key.numel() for key in keys])):
+                    row["union_index"] = ranks
+            else:
+                union_keys = torch.unique(torch.cat(keys), sorted=True)
+            if integer_plan is not None:
+                integer_plan["memberships"] = {}
+                for mode, row in packed.items():
+                    # Do not cache floating priors, anchor weights, scores, values,
+                    # or their exact-positive selections across the replay.
+                    indexes = {name: row[name].detach() for name in
+                               ("reads", "anchors", "read_id", "entries", "members", "original",
+                                "is_module", "pair_key")}
+                    indexes["union_index"] = (row["union_index"] if "union_index" in row else
+                                              torch.searchsorted(union_keys, row["pair_key"]))
+                    row["union_index"] = indexes["union_index"]
+                    integer_plan["memberships"][mode] = indexes
+                integer_plan["union_keys"] = union_keys.detach()
+        raw, qnorm, shared = self._raw_union_scores(prepared, query, qstates, union_keys,
+                                                   message_only=message_only)
         outputs = {}
         share_values = len(read_modes) > 1 and getattr(self, "_share_paired_selected_values", False)
         value_cache = {} if share_values else None
@@ -1195,24 +1610,84 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             fields, trace, counts = self._read_packed(prepared, query, qstates, qnorm, packed[mode],
                                                      union_keys, raw, return_trace=return_trace,
                                                      value_cache=value_cache, physical_value_counts=shared,
-                                                     intervention=controls, projection_cache=projection_cache)
+                                                     intervention=controls, projection_cache=projection_cache,
+                                                     directory=directory, message_output=message_output)
+            if message_output is None:
+                counts[f"query_{mode}_reader_head_rows"] = query.batch_size * query.num_queries
             outputs[mode] = (fields, trace, counts)
         return outputs, shared
 
-    def _decode_requests(self, prepared, query, modes, *, intervention=None, return_trace=False):
+    def _decode_requests(self, prepared, query, modes, *, intervention=None, return_trace=False,
+                         message_output=None):
         self.validate_prepared_state(prepared, query)
+        controls = {} if intervention is None else dict(intervention)
+        message_contrast = controls.get("message_contrast", "native")
+        permutation = controls.get("message_receiver_permutation")
+        if (message_contrast not in _MESSAGE_CONTRAST_MODES
+                or ((message_contrast != "native" or permutation is not None or message_output == "message")
+                    and not self._captures_receiver_specific_message())):
+            raise ValueError("Message contrast diagnostics and proposal reads require receiver-specific reuse.")
+        if permutation is not None:
+            measure = prepared.scene.environment_measure
+            present = prepared.scene.environment_mask
+            slots = torch.arange(measure.shape[-1], device=measure.device).expand_as(measure)
+            if (not isinstance(permutation, Tensor) or permutation.dtype != torch.long
+                    or permutation.shape != measure.shape or permutation.device != measure.device
+                    or not torch.equal(permutation.sort(-1).values, slots)
+                    or not torch.equal(measure.gather(1, permutation), measure)
+                    or not torch.equal(present.gather(1, permutation), present)):
+                raise ValueError("Receiver reassignment must permute equal-measure, equally present E records.")
+        prior_override = controls.get("within_role_access_prior")
+        if prior_override not in (None, "measure_only"):
+            raise ValueError("The within-role access intervention must be 'measure_only'.")
+        if prior_override is not None and (
+                controls.get("access_intervention") is not None
+                or controls.get("directory_intervention") is not None):
+            raise ValueError("The fixed-support access intervention cannot change the selected members.")
+        if prior_override is not None and getattr(self, "reader_capability", None) == "all_native":
+            raise ValueError("All-native reads have no selected access rows to intervene on.")
+        directory = prepared.e_access_directory
+        intervention_entries = 0
+        if prior_override == "measure_only" and self.within_role_access_prior == "learned":
+            directory = _measure_only_access_directory(directory, prepared.scene, modes)
+            intervention_entries = sum(getattr(directory, mode).member_index.numel() for mode in modes)
+        execution = _decoder_execution.get()
+        fraction = 0.0 if execution == "checkpoint" else float(execution)
+        tile_count = (query.num_queries + self.query_tile_size - 1) // self.query_tile_size
+        retained = set(retained_decoder_tile_indices(tile_count, fraction))
         if return_trace and query.num_queries > self.query_tile_size:
             raise ValueError("Anchored traces require an explicit query slice within query_tile_size.")
         fields = {mode: [] for mode in modes}
         counts = {mode: {} for mode in modes}
         shared_counts, traces = {}, {}
         count_keys = self._ANCHOR_COUNT_KEYS
-        for start in range(0, query.num_queries, self.query_tile_size):
+        if self._captures_receiver_specific_message():
+            count_keys = count_keys + _MESSAGE_COUNT_KEYS
+        for tile_index, start in enumerate(range(0, query.num_queries, self.query_tile_size)):
             tile = slice_query_v1(query, start, min(start + self.query_tile_size, query.num_queries))
-            if self.training and torch.is_grad_enabled() and not return_trace:
-                def execute(coordinates, anchor_weights, tile=tile):
+            if (self.training and torch.is_grad_enabled() and not return_trace
+                    and (tile_index not in retained or not _below_retention_cutoff(tile.coordinates.device))):
+                integer_plan = ({} if message_output is None and _checkpoint_integer_plans.get()
+                                and self._supports_checkpoint_integer_plan(controls) else None)
+                plan_versions = (tuple(_tensor_version(value) for value in
+                                       (tile.anchor_indices, tile.anchor_weights)
+                                       + (() if tile.query_mask is None else (tile.query_mask,))),
+                                 self._directory_versions(directory)) if integer_plan is not None else None
+                def execute(coordinates, anchor_weights, tile=tile, integer_plan=integer_plan,
+                            plan_versions=plan_versions, indexed=_training_execution.get()):
+                    if integer_plan:
+                        current_versions = (tuple(_tensor_version(value) for value in
+                                                  (tile.anchor_indices, tile.anchor_weights)
+                                                  + (() if tile.query_mask is None else (tile.query_mask,))),
+                                            self._directory_versions(directory))
+                        if current_versions != plan_versions:
+                            raise ValueError("Checkpoint membership changed before replay; rebuild the prediction.")
                     local = replace(tile, coordinates=coordinates, anchor_weights=anchor_weights)
-                    result, shared = self._decode_tile(prepared, local, modes, intervention=intervention)
+                    # Backward can replay this closure after the caller leaves its execution scope.
+                    with anchored_training_execution(indexed):
+                        result, shared = self._decode_tile(prepared, local, modes, intervention=controls,
+                                                           directory=directory, integer_plan=integer_plan,
+                                                           message_output=message_output)
                     tensors = tuple(result[mode][0] for mode in modes)
                     packed_counts = tuple(_pack_work_counts(result[mode][2], count_keys, coordinates) for mode in modes)
                     return tensors + packed_counts + (_pack_work_counts(shared, count_keys, coordinates),)
@@ -1221,7 +1696,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                 local_counts = result[len(modes):2 * len(modes)]
                 local_shared = result[-1]
             else:
-                result, shared = self._decode_tile(prepared, tile, modes, return_trace=return_trace, intervention=intervention)
+                result, shared = self._decode_tile(prepared, tile, modes, return_trace=return_trace,
+                                                   intervention=controls, directory=directory,
+                                                   message_output=message_output)
                 output_fields = tuple(result[mode][0] for mode in modes)
                 local_counts = tuple(_pack_work_counts(result[mode][2], count_keys, tile.coordinates) for mode in modes)
                 local_shared = _pack_work_counts(shared, count_keys, tile.coordinates)
@@ -1235,10 +1712,16 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             return ({name: int(number) for name, number in zip(count_keys, value.cpu().tolist())}
                     if isinstance(value, Tensor) else {})
         outputs = {}
+        output_width = {None: self.output_dim, "message": self.context_dim,
+                        "head_inputs": 4 * self.context_dim}[message_output]
         for mode in modes:
-            output = torch.cat(fields[mode], 1) if fields[mode] else query.coordinates.new_zeros(query.batch_size, 0, self.output_dim)
+            output = (torch.cat(fields[mode], 1) if fields[mode]
+                      else query.coordinates.new_zeros(query.batch_size, 0, output_width))
             outputs[mode] = InteractionJointOutput(output, traces.get(mode), unpack(counts[mode]))
-        return outputs, unpack(shared_counts)
+        shared = unpack(shared_counts)
+        if intervention_entries:
+            shared["intervention_measure_only_access_entries"] = int(intervention_entries)
+        return outputs, shared
 
     def decode(self, organization, query, controls=None, *, intervention=None, return_trace=False,
                trace_request=None, **kwargs):
@@ -1260,6 +1743,37 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                                                 return_trace=return_trace or trace_request is not None)
         return outputs["full"], outputs["restricted"], shared
 
+    def decode_head_inputs(self, prepared, query, *, read_mode=None, intervention=None):
+        """Keep the ordinary head inputs separate for physical proposal evaluation."""
+        if hasattr(self, "_hyperedge_correction"):
+            raise ValueError("The ordinary head inputs do not include a nonlinear hyperedge correction.")
+        output = self._decode_proposal_parts(prepared, query, read_mode, intervention, "head_inputs")
+        encoded, module, environment, message = output.joint_fields.split(self.context_dim, dim=-1)
+        return ReceiverMessageHeadInputs(encoded, module, environment, message, self._query_mask(query),
+                                         output.work_counts)
+
+    def decode_message_only(self, prepared, query, *, read_mode=None, intervention=None):
+        """Compute the same receiver message without ordinary member values or the E read."""
+        output = self._decode_proposal_parts(prepared, query, read_mode, intervention, "message")
+        return ReceiverMessageRead(output.joint_fields, output.work_counts)
+
+    def _decode_proposal_parts(self, prepared, query, mode, intervention, message_output):
+        mode = validate_read_mode(mode or self._read_execution_override or "full")
+        outputs, shared = self._decode_requests(prepared, query, (mode,), intervention=intervention,
+                                                message_output=message_output)
+        output = outputs[mode]
+        for key, value in shared.items():
+            output.work_counts[key] = output.work_counts.get(key, 0) + value
+        return output
+
+    def evaluate_head_inputs(self, inputs: ReceiverMessageHeadInputs, receiver_message: Tensor | None = None):
+        """Apply the joint field head using a message at the same physical query positions."""
+        message = inputs.receiver_message if receiver_message is None else receiver_message
+        if message.shape != inputs.module_context.shape:
+            raise ValueError("A substituted receiver message must match the baseline head inputs.")
+        fields = self._joint_field(inputs.encoded_query, inputs.module_context + message, inputs.environment_context)
+        return fields * inputs.query_mask[..., None].to(fields)
+
     def member_routing_intervention(self, probe_name, prepared, query, query_indices=None):
         if probe_name != "remove_contextual_message_recompute":
             raise ValueError("Legacy M-directory probes do not apply to anchored reads; use E-directory interventions.")
@@ -1268,6 +1782,10 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
 
 __all__ = [
     "AnchoredMemberRoutingCore",
+    "anchored_decoder_execution",
+    "anchored_training_execution",
+    "anchored_checkpoint_integer_plans",
+    "retained_decoder_tile_indices",
     "AnchoredRoleRead",
     "EAccessDirectory",
     "EAccessRow",

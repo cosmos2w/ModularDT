@@ -94,6 +94,11 @@ def _response_validation_ids(recipe, candidates):
         raise ValueError("Validation population must contain unique input IDs.")
     evaluation = recipe.get("evaluation", {})
     explicit = evaluation.get("validation_case_ids")
+    coverage = evaluation.get("validation_coverage")
+    if coverage is not None:
+        if coverage != "full" or explicit is not None or float(evaluation.get("sample_fraction", 1.0)) != 1.0:
+            raise ValueError("Full validation requires validation_coverage='full', sample_fraction=1 and no explicit panel.")
+        return candidates
     if explicit is None:
         fraction = float(evaluation.get("sample_fraction", .1))
         if not np.isfinite(fraction) or not 0 < fraction <= 1:
@@ -110,6 +115,21 @@ def _response_validation_ids(recipe, candidates):
     if not selected or len(set(selected)) != len(selected) or not set(selected).issubset(candidates):
         raise ValueError("Explicit validation IDs must be unique members of the declared validation population.")
     return selected
+
+
+def _response_validation_population(recipe, catalog, default):
+    """Optionally select the existing canonical VAL89 without changing TRAIN."""
+    population = recipe.get('evaluation', {}).get('validation_population')
+    if population is None:
+        return default
+    if (population != 'canonical_VAL89' or recipe.get('training', {}).get('membership') not in
+            ('fixed25_train150_dev22', 'full_train600', 'scratch_train600_exposed_val89')):
+        raise ValueError('Unsupported state-response validation population.')
+    candidates = tuple(str(row['case_id']) for row in catalog
+                       if row['split'] == 'test' and str(row['case_id']) != '0273')
+    if len(candidates) != 89:
+        raise ValueError('Expected the existing canonical VAL89 catalogue.')
+    return candidates
 
 
 def _response_catalog_binding(recipe):
@@ -183,7 +203,12 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
         catalog_source, catalog = read_case_catalog(data_path)
         train_ids, validation_ids = _training_membership(recipe, catalog, manifest)
         validation_split = "test"
+    validation_sampling_indices = None
     if recipe.get("training_profile") == "state_response":
+        validation_ids = _response_validation_population(recipe, catalog, validation_ids)
+        if (recipe.get('coupled_native_runtime') is True
+                or recipe.get('evaluation', {}).get('validation_coverage') == 'full'):
+            validation_sampling_indices = {case_id: index for index, case_id in enumerate(validation_ids)}
         validation_ids = _response_validation_ids(recipe, validation_ids)
     if saved_adapter_state is None:
         normalizer = fit_global_normalizer(data_path, train_ids)
@@ -234,6 +259,8 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
             "dataset_copy_created": False, "persistent_cache_created": False,
         },
     )
+    if validation_sampling_indices is not None:
+        provider.validation_sampling_indices = validation_sampling_indices
     if catalog_train:
         provider.protocol = "catalog_train"
     return model, provider

@@ -1,0 +1,124 @@
+{
+  "architecture": "relation_anchored",
+  "catalogue_cache_ram_bytes": 34359738368,
+  "dataset": "wind",
+  "effective_batch_size": 24,
+  "environment_shape": [
+    8,
+    4,
+    4
+  ],
+  "existing_role_scale_cache": "HONF_Proj/Case_WindFarm/diagnostics/generated/joint_regional_20261009/audit/train_role_scale_cache/wind_shared_fixed24_v1-60bbffdcd862c0a4b847.json",
+  "microbatch_size": 24,
+  "optimizer_bias_norm_exclusion": true,
+  "pilot_root": "HONF_Proj/Case_WindFarm/diagnostics/generated/shared_interaction_20261007/wind_pilot",
+  "precision": "fp32",
+  "primary_queries": 8192,
+  "protocol": "development",
+  "query_tile_size": 512,
+  "role_scale_cache_dir": "HONF_Proj/Case_WindFarm/diagnostics/generated/joint_regional_20261009/audit/train_role_scale_cache",
+  "schema": "wind_relation_anchored_v1",
+  "seed": 42,
+  "total_epochs": 2000,
+  "training_profile": "field_response",
+  "initialization_seed": 0,
+  "validation_queries": 4096,
+  "validation_microbatch_size": 4,
+  "gradient_accumulation": false,
+  "training": {
+    "parameter_averaging": {
+      "start_epoch": 1000,
+      "half_life_epochs": 50
+    }
+  },
+  "execution": {
+    "checkpoint_epochs": [
+      10,
+      100,
+      200,
+      300,
+      400,
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000
+    ],
+    "curve_every": 10,
+    "latest_every": 1,
+    "monitor_epochs": [
+      10,
+      50
+    ],
+    "monitor_every": 100,
+    "progress_enabled": true,
+    "write_initial_artifacts": true
+  },
+  "evaluation_train_rows": [
+    6,
+    7,
+    8,
+    30,
+    31,
+    32,
+    75,
+    76,
+    77
+  ],
+  "wind_field_response": {
+    "pair_seed": 0,
+    "validation_pairs": [
+      [
+        69,
+        126
+      ]
+    ],
+    "variant": "field_response",
+    "difference_contribution_multiplier": 0.0,
+    "calibration": {
+      "coefficients": {
+        "absolute": 0.7239677914966752,
+        "difference": 0.456413039906496
+      },
+      "epoch": 10,
+      "native_rows": [
+        6,
+        7,
+        8,
+        30,
+        31,
+        32,
+        75,
+        76,
+        77
+      ],
+      "norms": {
+        "absolute": 0.8172768781302596,
+        "difference": 0.518549721210838,
+        "native": 2.366728546005046
+      },
+      "pairs": [
+        [
+          "456",
+          "471"
+        ],
+        [
+          "256",
+          "271"
+        ]
+      ],
+      "source_checkpoint": "/data2/wanglz/ModularDT/relocated_workspace/HONF_Proj/diagnostics/generated/r17_17_fresh_cross_case/training/wind_development/Shared_Native_Prefix_Wind_Train72_R17_17/checkpoints/epoch_0010_model.pt"
+    }
+  },
+  "storage": {
+    "formal_forward_run_alias": false,
+    "max_output_bytes": 1073741824,
+    "max_peak_temporary_bytes": 1073741824,
+    "minimum_free_headroom_bytes": 214748364800,
+    "output_root": "/data2/wanglz/ModularDT/r17_18_receiver_message_reuse/training/wind_development"
+  },
+  "name": "Coefficient_Only_Reuse_Wind_Train72_R17_18",
+  "message_reuse": "coefficient_only",
+  "validation_membership": "full"
+}

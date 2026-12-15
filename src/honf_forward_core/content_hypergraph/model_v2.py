@@ -770,6 +770,8 @@ class ContentHypergraphCoreV2(nn.Module):
         module_reference, environment_reference = self._measure_references(scene, dtype)
         use_summary = self._uses_scene_summary()
         context_value_policy = self._context_value_policy()
+        capture_receiver_specific = self._captures_receiver_specific_message()
+        receiver_specific_message = None
         scene_summary = (self._scene_summary(
             scene, module_states, environment_states, operating_state, frame_scale,
             module_reference, environment_reference,
@@ -858,11 +860,15 @@ class ContentHypergraphCoreV2(nn.Module):
                 frame_scale,
                 return_attention=request_attention,
                 geometry_features=context_geometry_features,
+                **({"capture_receiver_specific_message": True}
+                   if capture_receiver_specific and cycle_index == self.context_depth - 1 else {}),
                 **({"value_policy": context_value_policy, "cycle_index": cycle_index}
                    if context_value_policy is not None and not native_capture else
                    {"value_policy": context_value_policy} if context_value_policy is not None else {}),
                 **native_options,
             )
+            if capture_receiver_specific and cycle_index == self.context_depth - 1:
+                receiver_specific_message = cycle_trace["receiver_specific_message"]
             if context_value_policy is not None:
                 from ..continuous_joint.preparation import compact_context_work, context_stage_manifest
                 context_work_summaries.append(compact_context_work(cycle_trace, getattr(self, "_joint_epoch", 3000)))
@@ -1147,6 +1153,12 @@ class ContentHypergraphCoreV2(nn.Module):
                 else ()
             ),
         )
+        if capture_receiver_specific:
+            if receiver_specific_message is None:
+                raise ValueError("Receiver-specific message reuse requires a final contextual E←M stage.")
+            prepared.receiver_specific_message = receiver_specific_message
+            prep_work["receiver_specific_coefficient_entries"] = receiver_specific_message.coefficients.numel()
+            prep_work["receiver_specific_receiver_mean_entries"] = receiver_specific_message.receiver_mean.numel()
         return self._finalize_native_preparation(prepared, native_cycle_trace)
 
     def _uses_scene_summary(self) -> bool:
@@ -1159,6 +1171,10 @@ class ContentHypergraphCoreV2(nn.Module):
 
     def _captures_native_routes(self) -> bool:
         """Narrow opt-in hook; historical families retain their exact path."""
+        return False
+
+    def _captures_receiver_specific_message(self) -> bool:
+        """Retain final executed E←M values only for an explicit reader mode."""
         return False
 
     def _native_capture_route_names(self):
@@ -1220,6 +1236,13 @@ class ContentHypergraphCoreV2(nn.Module):
             organization.scene.coordinate_frame_key,
         ):
             raise ValueError("Scene identity or preprocessing keys changed after preparation.")
+        if self._captures_receiver_specific_message():
+            from ..continuous_joint.preparation import ReceiverSpecificContextMessage
+            message = getattr(organization, "receiver_specific_message", None)
+            if not isinstance(message, ReceiverSpecificContextMessage):
+                raise ValueError("Prepared organization lacks its receiver-specific contextual message.")
+            message.assert_current(organization.scene, f"cycle{self.context_depth - 1}/em",
+                                   self.context_blocks[-1].em.output.weight)
         source_projections = (organization.source_read_source_projection,
                               organization.source_read_completion_source)
         if organization.source_read_projection_versions != tuple(
