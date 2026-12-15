@@ -127,5 +127,3 @@ def gradient_diagnostics(model, loss_fns, parameter_groups=None, *, require_nonz
             'cosines': {f'{a}:{b}': _cos(subset[a], subset[b]) for a, b in combinations(subset, 2)},
         }
     return result
-
-

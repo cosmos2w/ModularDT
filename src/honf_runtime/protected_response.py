@@ -17,7 +17,7 @@ from .supported_response_task import SupportedResponseSampler
 
 @dataclass(frozen=True)
 class ProtectedResponsePolicy:
-    reconstruction_epochs: int
+    reconstruction_epochs: int = 500
     enabled: bool = True
     seed: int = 19019
     sample_count: int = 128
@@ -50,6 +50,29 @@ class ProtectedResponsePolicy:
             slots[gaps[i * len(gaps) // self.extra_operating]] = "operating"
         return tuple(slots)
 
+    def draw_counts(self, active_updates: int) -> dict[str, int]:
+        """Count scheduled draws for populated streams, including any partial cycle."""
+        if type(active_updates) is not int or active_updates < 0:
+            raise ValueError("Expected a nonnegative number of response updates.")
+        cycle = self.cycle()
+        periods, tail = divmod(active_updates, len(cycle))
+        draws = {k: periods * cycle.count(k) + cycle[:tail].count(k) for k in BRANCHES}
+        draws["operating"] += active_updates
+        return draws
+
+
+def field_response_schedule(*, response_epochs: int = 1500, **settings) -> dict:
+    """Create the staged profile for a new flat recipe, leaving native settings to its reader.
+
+    An explicit reconstruction_epochs also distinguishes this policy from
+    historical recipes whose activation was controlled by validation scores.
+    """
+    if type(response_epochs) is not int or response_epochs <= 0:
+        raise ValueError("response_epochs must be a positive number of epochs.")
+    policy = ProtectedResponsePolicy(**settings)
+    return dict(training_profile="field_response", factual_pair_support="auto",
+                factual_response=asdict(policy), total_epochs=policy.reconstruction_epochs + response_epochs)
+
 
 BRANCHES = ("operating", "structural")
 LOSSES = {name: f"factual_response/{name}_change" for name in BRANCHES}
@@ -71,11 +94,13 @@ def declared_train_pairs(inputs, changes):
     values = {}
     for key in keys:
         row = inputs[key]
-        if row.get("source_partition") != "train" or set(row["conditions"]) != columns:
+        if (row.get("source_partition") != "train" or set(row["conditions"]) != columns
+                or any(v is None for v in row["conditions"].values())):
             raise ValueError("Declare the same complete physical conditions for every TRAIN scene.")
         values[key] = {k: json.dumps(v, sort_keys=True, allow_nan=False)
                        for k, v in row["conditions"].items()}
     pairs = []
+    declarations = set()
     for branch in BRANCHES:
         if branch not in changes:
             continue
@@ -83,6 +108,9 @@ def declared_train_pairs(inputs, changes):
         if (not isinstance(changed, (list, tuple)) or not changed or len(set(changed)) != len(changed)
                 or not set(changed) <= columns):
             raise ValueError(f"Invalid changed conditions for {branch}.")
+        if frozenset(changed) in declarations:
+            raise ValueError("Operating and structural changes require distinct sets of conditions.")
+        declarations.add(frozenset(changed))
         fixed = sorted(columns - set(changed))
         strata = {}
         for key in keys:
@@ -138,7 +166,8 @@ def _field_plan(binding):
         inferred = train_field_scales(binding.train_observations())
     for item in fields:
         name = item["name"]
-        if not name or name in definitions or not item.get("unit"):
+        if (not isinstance(name, str) or not name.strip() or name in definitions
+                or not isinstance(item.get("unit"), str) or not item["unit"].strip()):
             raise ValueError("Each physical field requires a unique name and a unit.")
         if "scale" in item or "train_std" in item:
             source = "scale" if "scale" in item else "train_std"
@@ -153,12 +182,16 @@ def _field_plan(binding):
             raise ValueError(f"Invalid TRAIN scale, weight or resolution for {name}.")
         definitions[name] = dict(unit=item["unit"], scale=scale, weight=weight,
                                  resolution_floor=floor, source=source)
+    if not any(d["weight"] > 0 for d in definitions.values()):
+        raise ValueError("Response pairs require at least one field with positive weight.")
     return definitions
 
 
 def _normalized_observations(example, fields):
     observations = []
     for observation in _fields(example):
+        if observation["name"] not in fields:
+            raise ValueError(f"Undeclared response field {observation['name']!r}.")
         spec = fields[observation["name"]]
         row = dict(observation)
         for key in ("unit", "scale", "weight", "resolution_floor"):
@@ -189,7 +222,7 @@ def _prepare_pools(binding, policy, config):
             branch = family
         elif family in getattr(binding, "structural_families", ()):
             branch = "structural"
-        elif family == inputs[left]["action_name"] == inputs[right]["action_name"]:
+        elif family and family == inputs[left].get("action_name") == inputs[right].get("action_name"):
             branch = "operating"
         else:
             raise ValueError(f"Undeclared physical change family {family!r}.")
@@ -200,15 +233,12 @@ def _prepare_pools(binding, policy, config):
     active_updates = (config.total_epochs - policy.reconstruction_epochs) * updates
     if active_updates <= 0:
         raise ValueError("The native prefix must leave time for factual training.")
-    periods, tail = divmod(active_updates, len(cycle))
+    draws = policy.draw_counts(active_updates)
     budget = {}
     for name, pool in pools.items():
         scenes = {pair[k] for pair in pool for k in ("left", "right")}
-        draws = periods * cycle.count(name) + cycle[:tail].count(name)
-        if name == "operating":
-            draws += active_updates
         budget[name] = dict(pairs=len(pool), groups=len({str(pair["group_id"]) for pair in pool}),
-                            scenes=len(scenes), draws=draws if pool else 0,
+                            scenes=len(scenes), draws=draws[name] if pool else 0,
                             families=sorted({pair["action_family"] for pair in pool}))
     return records, pools, dict(train_scenes=len(inputs), updates_per_epoch=updates,
         response_epochs=config.total_epochs - policy.reconstruction_epochs,
@@ -329,7 +359,17 @@ def attach_protected_response(model, provider, settings, *, engine_config):
             callable(getattr(provider, "auxiliary_update_terms", None))):
         raise ValueError("Use a native provider without other auxiliary losses.")
     binding = provider.factual_binding(sample_count=policy.sample_count, seed=policy.seed)
+    # Both automatic and explicit pair lists budget draws from the full input
+    # inventory, including scenes that have no partner. Check the same IDs as
+    # the native epoch before using any observation to fit a scale.
+    members = provider.epoch_cases(1, engine_config.seed)
+    keys = [str(row.get("native_key", key)) for key, row in binding.deck["inputs"].items()]
+    if len(keys) != len(set(keys)) or sorted(keys) != sorted(map(str, members)):
+        raise ValueError("Response inputs must cover exactly the original native TRAIN membership.")
     records, pools, plan = _prepare_pools(binding, policy, engine_config)
+    if records and (not binding.native_views or len(set(binding.native_views)) != len(binding.native_views)
+                    or any(type(i) is not int or i < 0 for i in binding.native_views)):
+        raise ValueError("Declare unique nonnegative native prediction view indices.")
     fields = _field_plan(binding) if records else {}
     cycle = plan["second_pair_cycle"]
     native_identity = provider.identity_payload
@@ -377,10 +417,9 @@ def attach_protected_response(model, provider, settings, *, engine_config):
                 or set(restored["recent_norm"]) != set(samplers)):
             raise ValueError("Invalid response stream state.")
         samplers = make_samplers(restored["samplers"])
-        periods, tail = divmod(count, len(cycle))
+        expected = policy.draw_counts(count)
         for k, stream in samplers.items():
-            expected = periods * cycle.count(k) + cycle[:tail].count(k) + (count if k == "operating" else 0)
-            if stream.draws != expected:
+            if stream.draws != expected[k]:
                 raise ValueError(f"Saved {k} draws do not match the continuous cycle.")
         if load_native:
             load_native(saved["native"])

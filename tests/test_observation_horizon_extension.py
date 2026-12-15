@@ -81,13 +81,46 @@ def test_observation_extension_rejects_other_identity_changes(path, value):
         _resume_identity_amendment(old, changed, allow_horizon_extension=True)
 
 
-def test_observation_cli_retains_extended_horizon_on_ordinary_resume(tmp_path, monkeypatch):
+def _staged_recipe(dataset):
     recipe = _recipe()
+    del recipe["observation_response"]
+    recipe.update(training_profile="field_response", factual_response={"reconstruction_epochs": 200})
+    if dataset == "thermal":
+        recipe["member_routing"] = {"arm": "joint"}
+    else:
+        training = recipe.pop("training")
+        recipe.update(dataset=dataset, architecture="joint", seed=3, total_epochs=500,
+                      effective_batch_size=48, microbatch_size=24,
+                      execution={"checkpoint_epochs": training["checkpoint_epochs"]})
+    return recipe
+
+
+@pytest.mark.parametrize("dataset", ["thermal", "wind", "another_case"])
+def test_staged_response_extension_preserves_original_activation_and_sampling(dataset):
+    old = _identity(_staged_recipe(dataset))
+    new = _extended(old, 1450)
+    assert new["engine_config"]["checkpoint_epochs"][-2:] == (1300, 1400)  # terminal saves are separate
+    change = _resume_identity_amendment(old, new, allow_horizon_extension=True)
+    assert change["execution_horizon"] == 1450 and change["optimizer_schedule_unchanged"]
+    assert change["kind"] == "explicit_field_response_formal_horizon_extension"
+    with pytest.raises(ValueError):
+        _resume_identity_amendment(old, new)
+    for section, key in (("provider_identity", "membership"), ("engine_config", "seed"),
+                         ("recipe", "factual_response"), ("engine_config", "checkpoint_epochs")):
+        changed = copy.deepcopy(new)
+        del changed[section][key]
+        with pytest.raises(ValueError):
+            _resume_identity_amendment(old, changed, allow_horizon_extension=True)
+
+
+@pytest.mark.parametrize("recipe", [_recipe(), _staged_recipe("thermal"), _staged_recipe("wind"),
+                                    _staged_recipe("another_case")])
+def test_cli_retains_extended_horizon_on_ordinary_resume(tmp_path, monkeypatch, recipe):
     old = _identity(recipe)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_text(json.dumps(recipe, sort_keys=True))
     checkpoint = {"epoch": 500, "experiment_identity": old}
-    provider = SimpleNamespace()
+    provider = SimpleNamespace(preparation_summary=lambda: {})
     model = SimpleNamespace(architecture="joint")
     calls = []
     monkeypatch.setattr(cli, "resolve_checkpoint", lambda output, selector: tmp_path / ("latest.pt" if selector == "latest" else "other.pt"))

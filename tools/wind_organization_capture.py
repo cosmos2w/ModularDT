@@ -31,12 +31,17 @@ from wind_field_response_evaluate import admitted_rows
 from windfarm.organization_capture import make_plotter_slice
 
 
-def _output_paths(output):
-    output = Path(output).expanduser().resolve(strict=False)
+def _capture_root():
+    """Resolve the managed evidence volume separately from the capture layout."""
     data2 = Path('/data2')
     if not data2.is_dir() or not os.path.ismount(data2):
         raise RuntimeError('The /data2 filesystem must be mounted for organization evidence.')
-    if not output.is_relative_to((data2 / 'wanglz/ModularDT').resolve()):
+    return (data2 / 'wanglz/ModularDT').resolve()
+
+
+def _output_paths(output):
+    output = Path(output).expanduser().resolve(strict=False)
+    if not output.is_relative_to(_capture_root()):
         raise ValueError('Wind organization evidence must remain under the ModularDT DATA2 storage root.')
     if output.suffix != '.json':
         raise ValueError('Use a new .json path for the 3D capture metadata.')

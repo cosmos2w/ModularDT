@@ -140,14 +140,21 @@ def _curve(output, history):
         figure.savefig(temporary)
         os.replace(temporary, output / 'loss_curve.pdf')
 
+
+def _training_volume() -> Path:
+    """The native field workflow owns its storage policy independently of the epoch loop."""
+    volume = Path('/data2')
+    if not os.path.ismount(volume):
+        raise RuntimeError('/data2 is not mounted')
+    return volume
+
+
 def fit(model, task, settings, *, output, device='cpu', resume=None, config=None):
     """Fit only the declared training membership, retaining a resumable state."""
     import fcntl
     output = Path(output).resolve()
-    if Path('/data2') not in output.parents:
+    if _training_volume() not in output.parents:
         raise ValueError('training outputs must be beneath mounted /data2')
-    if not os.path.ismount('/data2'):
-        raise RuntimeError('/data2 is not mounted')
     if output.exists() and any(output.iterdir()) and resume is None:
         raise FileExistsError('use a new output directory or explicitly resume latest.pt')
     output.mkdir(parents=True, exist_ok=True)

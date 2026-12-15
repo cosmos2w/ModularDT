@@ -7,8 +7,26 @@ import torch
 
 from honf_runtime.factual_response import attach_factual_response
 from honf_runtime.protected_response import (
-    ProtectedResponsePolicy, bounded_gradients, _branch_gradient, _field_plan, _BRANCH_STATS,
+    ProtectedResponsePolicy, bounded_gradients, field_response_schedule, _branch_gradient, _field_plan, _BRANCH_STATS,
 )
+
+
+def test_default_schedule_matches_template_and_custom_horizons():
+    import json
+    from pathlib import Path
+
+    template = Path(__file__).resolve().parents[1] / "configs/examples/protected_factual_response.json"
+    defaults = field_response_schedule()
+    assert defaults["total_epochs"] == 2000
+    assert defaults["factual_response"]["reconstruction_epochs"] == 500
+    assert ProtectedResponsePolicy(**json.loads(template.read_text())["factual_response"]) == ProtectedResponsePolicy()
+    changed = field_response_schedule(reconstruction_epochs=25, response_epochs=75, sample_count=8, structural=0)
+    assert changed["total_epochs"] == 100 and changed["factual_response"]["sample_count"] == 8
+    policy = ProtectedResponsePolicy(**changed["factual_response"])
+    assert policy.draw_counts(16) == dict(operating=21, structural=0)
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="response_epochs"):
+            field_response_schedule(response_epochs=invalid)
 
 
 def reader(*, scenes=6, structural=True, operating=True, unit_factor=1.):
@@ -33,12 +51,12 @@ def reader(*, scenes=6, structural=True, operating=True, unit_factor=1.):
                                             dict(name="solute", scale=1., weight=3., unit="mg/L")],
         identity_payload=lambda: {}, example=observe)
     provider = SimpleNamespace(factual_binding=lambda **kwargs: binding, training_history_columns=lambda: (),
-        identity_payload=lambda: {}, loss_metadata=lambda: {})
+        identity_payload=lambda: {}, loss_metadata=lambda: {}, epoch_cases=lambda epoch, seed: range(scenes))
     return provider, binding, observations
 
 
 def attach(provider, batch=3):
-    config = SimpleNamespace(effective_cases=batch, total_epochs=2000, gradient_clip=.25)
+    config = SimpleNamespace(seed=7, effective_cases=batch, total_epochs=2000, gradient_clip=.25)
     return attach_factual_response(None, provider, dict(reconstruction_epochs=500), engine_config=config)[1]
 
 
@@ -156,6 +174,18 @@ def test_reject_non_train_unmeasured_and_bad_scale():
             attach(provider)
 
 
+def test_reject_inactive_field_plan_and_invalid_units_before_training():
+    provider, binding, _ = reader()
+    binding.fields[0]["unit"] = 12
+    with pytest.raises(ValueError, match="unit"):
+        attach(provider)
+    binding.fields[0]["unit"] = "m"
+    for field in binding.fields:
+        field["weight"] = 0
+    with pytest.raises(ValueError, match="positive weight"):
+        attach(provider)
+
+
 
 def test_automatically_fit_valid_native_mass_and_reject_mixed_units_and_constant_scales():
     from honf_runtime.protected_response import train_field_scales
@@ -210,6 +240,7 @@ def test_new_reader_uses_public_entry_and_shared_template(tmp_path, capsys):
 
 def test_new_reader_declares_changes_and_alignment_without_a_pair_list():
     provider, binding, _ = reader()
+    provider.epoch_cases = lambda epoch, seed: range(4)
     rows = [(1, 20), (1, 40), (2, 20), (2, 40)]
     binding.deck = dict(inputs={str(i): dict(source_partition="train",
         conditions=dict(valve=valve, piping=piping, frame="laboratory")) for i, (piping, valve) in enumerate(rows)},
@@ -224,3 +255,40 @@ def test_new_reader_declares_changes_and_alignment_without_a_pair_list():
     assert all("frame" in pair["held_inputs"] for pair in pairs)
     with pytest.raises(ValueError, match="conditions"):
         declared_train_pairs(binding.deck["inputs"], {"structural": ["typo"]})
+    with pytest.raises(ValueError, match="distinct"):
+        declared_train_pairs(binding.deck["inputs"], {"operating": ["valve"], "structural": ["valve"]})
+
+
+def test_explicit_pairs_check_full_native_inventory_before_normalization():
+    provider, binding, _ = reader()
+    # The missing scene need not participate in any pair. Omitting it would
+    # silently change the planned number of native updates per epoch.
+    provider.epoch_cases = lambda epoch, seed: range(7)
+    with pytest.raises(ValueError, match="TRAIN membership"):
+        attach(provider)
+    binding.deck["inputs"]["unpaired"] = dict(native_key=6, source_partition="train")
+    assert attach(provider).identity_payload()["factual_response"]["updates_per_epoch"] == 3
+
+    provider, binding, _ = reader()
+    binding.deck["inputs"]["5"]["native_key"] = "unknown"
+    with pytest.raises(ValueError, match="TRAIN membership"):
+        attach(provider)
+
+
+def test_auto_pairing_checks_native_membership_and_missing_conditions_before_loading_fields():
+    provider, binding, _ = reader()
+    provider.epoch_cases = lambda epoch, seed: ["scene_1", "scene_2"]
+    inputs = {"measured": dict(source_partition="train", native_key="scene_1", conditions=dict(pressure=1)),
+              "other": dict(source_partition="train", native_key="validation", conditions=dict(pressure=2))}
+    binding.deck = dict(inputs=inputs, changes=dict(operating=["pressure"]))
+    with pytest.raises(ValueError, match="TRAIN membership"):
+        attach(provider)
+    inputs["other"].update(native_key="scene_2", conditions=dict(pressure=None))
+    with pytest.raises(ValueError, match="conditions"):
+        attach(provider)
+    inputs["other"]["conditions"]["pressure"] = 2
+    binding.native_views = (0, 0)
+    with pytest.raises(ValueError, match="view"):
+        attach(provider)
+    binding.native_views = (0,)
+    assert attach(provider).identity_payload()["factual_response"]["pairs"] == 1

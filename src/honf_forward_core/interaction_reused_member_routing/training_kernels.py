@@ -1,4 +1,4 @@
-"""CUDA FP32 operations for the opt-in anchored training reader.
+"""CUDA FP32 operations for the indexed anchored training reader.
 
 The public reader loads this module only for the optimized training path.
 The kernels combine memory accesses. PyTorch still performs all reductions

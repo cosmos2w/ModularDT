@@ -24,6 +24,9 @@ def test_template_and_public_fresh_default_agree(tmp_path):
         runtime = FieldExecution(**json.loads(path.with_name(f"{case}_field_runtime.json").read_text()))
         assert runtime.indexed_native and runtime.indexed_response
         assert runtime.retention > 0 and runtime.checkpoint_above_bytes > 0
+    adaptive = FieldExecution(**json.loads(path.with_name("memory_aware_field_runtime.json").read_text()))
+    assert adaptive.retention == 1.0 and adaptive.checkpoint_above_fraction == .6
+    assert adaptive.checkpoint_above_bytes is None
     assert "field_runtime" not in template["factual_response"]
 
 
@@ -73,7 +76,33 @@ def test_fit_records_execution_and_restores_explicit_opt_out(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("invalid", [{"indexed_native": 1}, {"indexed_response": "true"}, {"retention": 1.5},
-                                      {"checkpoint_above_bytes": 0}, {"retention": "retain"}])
+                                      {"checkpoint_above_bytes": 0}, {"retention": "retain"},
+                                      {"checkpoint_above_fraction": True}, {"checkpoint_above_fraction": 1},
+                                      {"checkpoint_above_fraction": 0}, {"checkpoint_above_fraction": float("nan")},
+                                      {"checkpoint_above_fraction": .6, "checkpoint_above_bytes": 2}])
 def test_invalid_execution_is_rejected(invalid):
     with pytest.raises(ValueError):
         FieldExecution(**invalid)
+
+
+def test_relative_cutoff_resolves_per_launch_and_respects_allocator_limit(tmp_path, monkeypatch):
+    # Resolve before entering a tile loop. A subsequent resume on a different
+    # device must use its current free memory, not the old resolved byte count.
+    policy = FieldExecution(retention=1.0, checkpoint_above_fraction=.6)
+    model = torch.nn.Linear(1, 1)
+    _, record = policy.bind(model, "cpu", 500)
+    assert record["resolved_retention"] == 0 and record["resolved_checkpoint_above_bytes"] is None
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (50, 100))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 10)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device: .8, raising=False)
+    execute, record = policy.bind(model, "cuda", 500)
+    assert record["resolved_checkpoint_above_bytes"] == 36
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (95, 100))
+    with execute(501):
+        assert anchored._retention_cutoff.get() == 36
+        assert anchored._decoder_execution.get() == 1.0
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/active_process.json").write_text(json.dumps(record))
+    resumed = FieldExecution.for_fit(None, tmp_path, resume=True)
+    assert resumed == policy
+    assert resumed.bind(model, "cuda", 500)[1]["resolved_checkpoint_above_bytes"] == 48

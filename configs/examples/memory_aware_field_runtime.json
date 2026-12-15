@@ -1,0 +1,6 @@
+{
+  "indexed_native": true,
+  "indexed_response": true,
+  "retention": 1.0,
+  "checkpoint_above_fraction": 0.6
+}

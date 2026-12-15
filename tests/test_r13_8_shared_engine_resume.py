@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import random
 import copy
 from collections.abc import Mapping
@@ -240,10 +239,10 @@ def _assert_nested_exact(left, right, path="root"):
 
 
 @pytest.mark.parametrize("architecture", (ARM_A, ARM_L))
-def test_r13_8_workflow_clean_stops_at_100_and_resumes_exactly_to_101(tmp_path, architecture):
-    temp_root = Path(os.environ.get("TMPDIR", "/tmp")).resolve()
-    assert tmp_path.resolve().is_relative_to(temp_root), "fixture outputs must stay under TMPDIR"
-    assert "wanglz" in str(temp_root) and "/data2/" in f"{temp_root}/", "TMPDIR must use DATA2"
+def test_r13_8_workflow_clean_stops_at_100_and_resumes_exactly_to_101(tmp_path, tmp_path_factory, architecture):
+    # Synthetic fits live entirely inside pytest's scratch space, including
+    # when the caller selects an explicit --basetemp on a different host.
+    assert tmp_path.resolve().is_relative_to(tmp_path_factory.getbasetemp().resolve())
 
     identity = _identity(architecture)
     config = _engine_config()

@@ -142,6 +142,9 @@ def test_capture_wires_selected_weights_and_target_free_scene(tmp_path, monkeypa
     monkeypatch.setattr(capture_tool, 'admitted_rows', lambda provider, recipe, split, rows: rows)
     monkeypatch.setattr(capture_tool, 'capture_applied_relationships', lambda core, prepared: relationships)
     monkeypatch.setattr(capture_tool, 'contextual_coefficients_trace_request', lambda core: {'actual': True})
+    monkeypatch.setattr(capture_tool, '_capture_root', lambda: tmp_path)
+    with pytest.raises(ValueError, match='storage root'):
+        capture_tool._output_paths(tmp_path.parent / 'outside.json')
     output = tmp_path / 'capture.json'
     result = capture_tool.capture({'dataset': 'wind'}, 'fixture-run', 'latest', device='cpu',
         weights='averaged', split='validation', row=7, queries=[[.5, .25, 1.]], z_layer=0, output=output)

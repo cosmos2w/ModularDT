@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from honf_runtime.compat import load_trusted_checkpoint
+from honf_runtime.field_execution import is_staged_field_response
 from honf_runtime.run_layout import resolve_checkpoint
 from honf_runtime.unified_training import (
     EngineConfig, SamplingKey, SelectionPolicy, TrainingEngine, _extend_observation_checkpoints,
@@ -474,12 +475,15 @@ def engine_for(recipe, *, device, execution_horizon=None):
                                     and policy.get("membership") == "full_train600"
                                     and horizon == 100 and policy.get("optimizer_schedule_horizon") == 2000
                                     and tuple(checkpoints) == (100,))
-        observation_extension = recipe.get("training_profile") == "observation_response"
-        if (not (wind_extension or thermal_extension or r16_10_extension or native_pair_extension or field_response_extension or local_response_extension or observation_extension)
+        shared_extension = (is_staged_field_response(recipe)
+                            or recipe.get("training_profile") == "observation_response")
+        flexible_stop = (shared_extension or native_pair_extension
+                         or field_response_extension or local_response_extension)
+        if (not (flexible_stop or wind_extension or thermal_extension or r16_10_extension)
                 or type(execution_horizon) is not int or execution_horizon <= horizon
-                or (not (native_pair_extension or field_response_extension or local_response_extension or observation_extension) and execution_horizon % 100)):
+                or (not flexible_stop and execution_horizon % 100)):
             raise ValueError("Unsupported explicit same-lineage horizon extension.")
-        if (observation_extension or (field_response_extension and horizon == 2000)
+        if (shared_extension or (field_response_extension and horizon == 2000)
                 or (wind_extension and recipe.get("training_profile") == "field_response")):
             checkpoints = _extend_observation_checkpoints(tuple(checkpoints), horizon, execution_horizon)
         else:
@@ -550,8 +554,7 @@ def main(argv=None, *, factual_readers=None):
             and (not 0 < args.cuda_memory_fraction <= 1 or torch.device(args.device).type != "cuda")):
         parser.error("--cuda-memory-fraction requires a CUDA device and a fraction in (0, 1]")
     recipe = json.loads(args.recipe.read_text())
-    protected = (recipe.get("training_profile") == "field_response"
-                 and "reconstruction_epochs" in (recipe.get("factual_response") or {}))
+    protected = is_staged_field_response(recipe)
     if args.field_runtime is not None and (args.command != "fit" or not protected):
         parser.error("--field-runtime requires a protected field-response fit")
     # Runtime hints in a launch template must never enter the scientific identity.
@@ -592,6 +595,7 @@ def main(argv=None, *, factual_readers=None):
     if args.cuda_memory_fraction is not None:
         torch.cuda.set_per_process_memory_fraction(args.cuda_memory_fraction, device=args.device)
     source_payload = None
+    saved_horizon_resume = False
     if ((recipe.get("thermal_state_response", {}).get("enabled")
          or recipe.get("r16_10_family") is not None
          or recipe.get("training_profile") in ("state_response", "native_pair", "field_response", "local_multisecant_response", "observation_response"))
@@ -612,7 +616,8 @@ def main(argv=None, *, factual_readers=None):
                 and source_payload["experiment_identity"]["engine_config"]["total_epochs"] == 2000
                 and int(source_payload["epoch"]) != 2000):
             raise ValueError("R16-10 extension requires a completed epoch 2000 state.")
-        if args.extend_horizon and recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response"):
+        if (args.extend_horizon and not protected
+                and recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")):
             training = recipe.get("training", {})
             completed = int(source_payload["epoch"])
             saved_horizon = source_payload["experiment_identity"]["engine_config"]["total_epochs"]
@@ -633,8 +638,9 @@ def main(argv=None, *, factual_readers=None):
                  or (isinstance(recipe.get("dataset"), dict) and recipe["dataset"].get("name") == "thermal"
                      and source_payload["experiment_identity"]["engine_config"]["total_epochs"]
                      > recipe.get("training", {}).get("local_horizon", 0))))
-        if args.command == "fit" and (recipe.get("training_profile") == "observation_response"
-                                       or saved_field_response_child):
+        saved_horizon_resume = args.command == "fit" and (
+            protected or recipe.get("training_profile") == "observation_response" or saved_field_response_child)
+        if saved_horizon_resume:
             completed = int(source_payload["epoch"])
             saved_horizon = source_payload["experiment_identity"]["engine_config"]["total_epochs"]
             if (type(saved_horizon) is not int or not 1 <= completed <= saved_horizon
@@ -671,10 +677,6 @@ def main(argv=None, *, factual_readers=None):
     if args.extend_horizon and recipe.get("training_profile") in ("native_pair", "field_response", "local_multisecant_response", "observation_response"):
         requested_horizon = max(args.stop_after, saved_horizon)
     engine = engine_for(recipe, device=args.device)
-    observation_resume = (args.command == "fit" and source_payload is not None
-                          and recipe.get("training_profile") == "observation_response")
-    saved_horizon_resume = observation_resume or (args.command == "fit" and source_payload is not None
-                                                    and saved_field_response_child)
     if args.extend_horizon or (saved_horizon_resume and saved_horizon > engine.config.total_epochs):
         if saved_horizon_resume and not args.extend_horizon:
             requested_horizon = saved_horizon

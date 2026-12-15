@@ -31,7 +31,7 @@ from torch import nn
 from tqdm.auto import tqdm
 
 from .paths import PROJECT_ROOT
-from .field_execution import FieldExecution
+from .field_execution import FieldExecution, is_staged_field_response
 from .parameter_averaging import ParameterAveraging, validate_parameter_averaging_config
 from .reproducibility import environment_snapshot, source_state_snapshot
 from .run_layout import RunLayout, resolve_checkpoint
@@ -406,7 +406,10 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
             after = new.get("engine_config", {}).get("total_epochs")
             schedules = old.get("optimizer_schedule_contract", [])
             native_training = recipe.get("training", {})
-            if recipe.get("training_profile") == "observation_response":
+            # The original recipe owns activation and both samplers. Extension
+            # changes only the stop epoch and future checkpoint milestones.
+            staged = is_staged_field_response(recipe)
+            if staged or recipe.get("training_profile") == "observation_response":
                 try:
                     checkpoints = _extend_observation_checkpoints(
                         old.get("engine_config", {}).get("checkpoint_epochs"), before, after)
@@ -420,7 +423,8 @@ def _resume_identity_amendment(saved: Mapping[str, Any], current: Mapping[str, A
                 amended["engine_config"]["checkpoint_epochs"] = checkpoints
                 if amended != new:
                     raise ValueError(message)
-                return {"kind": "explicit_observation_response_horizon_extension",
+                return {"kind": ("explicit_field_response_formal_horizon_extension" if staged else
+                                 "explicit_observation_response_horizon_extension"),
                         "previous_horizon": before, "execution_horizon": after,
                         "optimizer_schedule_unchanged": True,
                         "trajectory_note": "Only the execution horizon and future checkpoint milestones change; the saved recipe, optimizer schedule, data, sampling and objective remain unchanged."}
@@ -4169,9 +4173,10 @@ class TrainingEngine:
                 saved_identity = source_payload.get("experiment_identity", {})
                 provider_amendment = getattr(provider, "resume_identity_amendment", None)
                 if (allow_horizon_extension and saved_identity.get("recipe", {}).get("training_profile") in ("native_pair", "field_response", "local_multisecant_response")
-                        and (resume_checkpoint is None or int(source_payload["epoch"]) < 100
+                        and (resume_checkpoint is None
+                             or int(source_payload["epoch"]) < (1 if is_staged_field_response(saved_identity["recipe"]) else 100)
                              or not int(source_payload["epoch"]) < int(stop_after) <= self.config.total_epochs)):
-                    raise ValueError("Formal extension requires the same run's completed state at or after epoch 100 and a later declared stop.")
+                    raise ValueError("Formal extension requires a completed same-run checkpoint and a later declared stop.")
                 if (resume_checkpoint is not None and saved_identity != sealed_identity
                         and callable(provider_amendment) and not allow_microbatch_change
                         and not allow_horizon_extension and not allow_query_tile_change):

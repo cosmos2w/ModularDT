@@ -34,6 +34,7 @@ node_modules/
 /Case_WindFarm/Dataset/derived/
 
 # Training and numerical outputs
+/runs/
 Data_Saved/
 Saved_Model_LocalModule/
 cache/

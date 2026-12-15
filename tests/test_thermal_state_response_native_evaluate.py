@@ -67,7 +67,10 @@ def test_native_cli_selects_sample_or_preserved_validation_panel(monkeypatch, tm
     available = tuple(str(i) for i in range(available_count))
     provider = SimpleNamespace(training_case_ids=available, validation_case_ids=available)
     model = SimpleNamespace(core=SimpleNamespace(reader_capability='anchored'))
-    monkeypatch.setattr(entry, 'restore_model', lambda *args: (model, provider, {'epoch': 1}, tmp_path/'saved.pt'))
+    def restore(*args, weights):
+        assert weights == 'raw'
+        return model, provider, {'epoch': 1}, tmp_path/'saved.pt'
+    monkeypatch.setattr(entry, 'restore_model', restore)
     seen = []
     def evaluate(model_arg, provider_arg, **kwargs):
         seen.extend(kwargs['case_ids'])
@@ -92,8 +95,10 @@ def test_native_cli_writes_results_for_classic_and_detail_readers(
     model = SimpleNamespace(core=core)
     provider = SimpleNamespace(validation_case_ids=('case',))
     checkpoint = tmp_path / 'epoch_0100_model.pt'
-    monkeypatch.setattr(entry, 'restore_model',
-        lambda *args: (model, provider, {'epoch': 100}, checkpoint))
+    def restore(*args, weights):
+        assert weights == 'averaged'
+        return model, provider, {'epoch': 100}, checkpoint
+    monkeypatch.setattr(entry, 'restore_model', restore)
 
     def evaluate(model_arg, provider_arg, **kwargs):
         assert model_arg is model and provider_arg is provider
@@ -103,10 +108,11 @@ def test_native_cli_writes_results_for_classic_and_detail_readers(
     monkeypatch.setattr(entry, 'evaluate_native_panel', evaluate)
     output = tmp_path / 'nested' / 'result.json'
     entry.main(['--recipe', str(recipe_path), '--run', 'run', '--output', str(output),
-                '--read-mode', requested_mode])
+                '--read-mode', requested_mode, '--weights', 'averaged'])
     result = json.loads(output.read_text())
     assert result['read_mode'] == ('all_native' if capability == 'all_native' else requested_mode)
     assert result['checkpoint'] == str(checkpoint)
+    assert result['inference_weights'] == 'averaged'
     assert result['epoch'] == 100 and result['case_ids'] == ['case']
     assert result['nine_observables']['u']['mean'] == 1.
     assert not output.with_name(output.name + '.tmp').exists()

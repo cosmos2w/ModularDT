@@ -1,60 +1,20 @@
-# Hypergraph Organized Neural Fields: model definition and implementation
+# Hypergraph Organized Neural Fields
 
-**Core equation binding:** source commit [`ea03e54204dc5424ab315b71d526f2ae0d687e45`](https://github.com/cosmos2w/ModularDT/tree/ea03e54204dc5424ab315b71d526f2ae0d687e45), 31 October 2026. **Document revision:** `HONF-Core-Explain-1`. Current case interfaces are described in the maintained guides below. This document describes fresh public `relation_anchored` and `relation_anchored_active` configurations at that source version. Their shared mechanism is detail-preserving relation-anchored reading. Source paths refer to repository-root `src/` and `Case_*/src/`.
+To predict velocity at one point downstream of a wind farm, a model needs the turbine layout, the surrounding flow domain and the operating conditions. A second point in the same farm can depend on many of the same turbines in different proportions. HONF learns **which original records to read together** and **how their contributions change with the query location**.
 
-HONF constructs a conditional neural field from physical object records. The same learned relationships that regulate contextual exchange are reused to organize access to original members. A query combines accessible member messages according to its location, content and learned read strength. Case adapters supply physical records, units, coordinate conventions and observation operators.
+The same predictor also gives a physical response. Prepare the farm under each of two wind conditions, predict both fields and compare velocities at corresponding positions in the declared frame. The model has one set of weights. The two scenes can produce different relationships, different groups of records and different field values.
 
-This document establishes the project's mathematical notation. Part I specifies the shared core; Part II defines the structure for ThermalChannel, WindFarm and electro-thermal case chapters. Diagram sources are collected in the [model explanation resource library](docs/assets/model_explain/README.md).
-
-## Table of contents
-
-- [Part I. HONF core](#core)
-    - [1. Problem and information flow](#problem)
-    - [2. Notation standard](#notation)
-    - [3. Preparing M/E/C](#inputs)
-        - [3.1 Identity, support, attributes and measure](#record-contract)
-        - [3.2 Environment discretization and patch encoding](#environment-encoding)
-        - [3.3 Conditions and owning records](#conditions)
-    - [4. Contextual exchange](#exchange)
-        - [4.1 One ordered block, stacked in depth](#exchange-block)
-        - [4.2 Raw score, softmax preference and applied relation](#contextual-scores)
-        - [4.3 Gate calibration and reuse](#gate-calibration)
-        - [4.4 E←E and scalability](#ee-scalability)
-    - [5. Forming the global organization](#organization)
-        - [5.1 A scorer produces a scene's tables](#scene-tables)
-        - [5.2 E-address rows and access measures](#directory-measures)
-        - [5.3 Joint P95 access](#p95-access)
-        - [5.4 End-to-end learning and reuse](#relation-reuse)
-    - [6. Query reading and neural-field formation](#query-reading)
-        - [6.1 Continuous address coverage](#address-coverage)
-        - [6.2 Query preference and role strength](#query-preference)
-        - [6.3 Coalescing shared original members](#member-coalescence)
-        - [6.4 Detail-preserving selected-member messages](#detail-messages)
-    - [7. Mapping visualization to the model](#visualization-mapping)
-    - [8. Learning and computational meaning](#learning-work)
-    - [9. Public interface and implementation map](#implementation)
-- [Part II. Case formulations](#cases)
-    - [10. Case chapter contract](#case-contract)
-
-<a id="core"></a>
-
-## Part I. HONF core
+[The forward pass](#problem) · [Inputs](#inputs) · [Contextual exchange](#exchange) · [Hypergraph](#organization) · [Query reading](#query-reading) · [Physical observations](#cases) · [Training](#learning-work) · [Implementation](#implementation)
 
 <a id="problem"></a>
 
-### 1. Problem and information flow
+## 1. The forward pass
 
-For one scene, let $\Omega\subset\mathbb{R}^d$ be the physical domain. The input is $(\mathcal{M},\mathcal{E},\mathbf c)$: module/object records, environment records and prescribed global conditions. At a valid query $q\in\Omega$, the model predicts $\widehat{\mathbf y}(q)\in\mathbb{R}^{d_y}$. A record's role identifies its input ownership; both roles contribute to every configured output channel.
+Think of a scene as two inventories and a set of conditions. **M** holds individual objects, such as turbines or heat sources. **E** holds regions of the environment. **C** holds prescribed scene-wide conditions. An environment region plays two roles. It contributes its own information and serves as a spatial address for looking up related objects and regions.
 
-$$
-\begin{aligned}
-(\mathcal{M},\mathcal{E},\mathbf c)&\longmapsto
-(\{z_i\}_{i\in\mathcal{V}},G,\Pi,D),\\
-(q,\{z_i\},D)&\longmapsto(h_M(q),h_E(q))
-\longmapsto\widehat{\mathbf y}(q),\qquad
-\mathcal{V}=\mathcal{M}\sqcup\mathcal{E}.
-\end{aligned}
-$$
+1. **Prepare the scene.** Exchange information among the records. The final exchange gives each E address a weighted list of original members. These overlapping lists form a hypergraph.
+2. **Read the field.** Locate a query among nearby addresses, combine their lists and read the individual members. A joint decoder predicts all configured channels at the query.
+3. **Observe the prediction.** The case adapter restores physical units and applies the same sampling or measurement rule used for the reference.
 
 ```mermaid
 flowchart TB
@@ -70,101 +30,62 @@ flowchart TB
     READ --> OUT["Joint physical field"]
 ```
 
-Figure 1. Scene preparation produces both access organization and individual member values. C enters the record encodings. Queries reuse these prepared quantities.
+*Figure 1. One preparation supplies both the learned organization and the individual values that queries read. The arrows show information flow.*
+
+For fixed weights in inference mode, reuse the preparation across query batches for the same scene. Prepare again after changing the layout, prescribed sources or operating conditions. A change to the model weights also invalidates the preparation.
 
 <a id="notation"></a>
 
-### 2. Notation standard
+### Notation
 
-Equations suppress batch and padding axes. Sets contain present records; positive donor measure determines information eligibility. Matrix rows are receivers and columns are donors unless stated otherwise. A route $r\leftarrow s$ means a receiver of role $r$ reads a donor of role $s$; physical arrows point donor to receiver.
+The equations describe one scene and omit padding. A matrix row is a receiver and a column is a donor. For example, EM means $E\leftarrow M$. Products, roots and divisions of coordinate vectors act componentwise. Square brackets around a list of vectors denote concatenation.
 
-| Symbol | Definition |
+| Symbol | Meaning |
 | --- | --- |
-| $d,d_z,d_y$ | Coordinate dimension, contextual width and output-channel count. |
-| $\mathcal{M},\mathcal{E},\mathcal{V}$ | M inventory, E inventory and their disjoint union. |
-| $N_M,N_E,N_h,L$ | Present M/E counts, attention-head count and contextual-block count. |
-| $i,j,a,q$ | Original member, donor, E address and query coordinate; $a\in\mathcal{E}$. |
-| $r,s$ | Roles in $\{M,E\}$; $\mathcal{V}_M=\mathcal{M}$ and $\mathcal{V}_E=\mathcal{E}$; $r(i)$ is member $i$'s role. |
-| $x_i,f_i,\boldsymbol\ell_i$ | Member coordinate, prescribed features and positive per-axis characteristic lengths. |
-| $\omega_i,\mu_i,\nu_{ai}$ | Input donor measure, role-normalized inventory measure and address-specific access measure. |
-| $o,\mathbf L$ | Frame origin and positive per-axis scene scale. |
-| $\mathbf c,z_C$ | Global condition vector and its encoded state. C is reserved for conditions. |
-| $z_i^{(t)},z_q$ | Member state at block boundary $t$ and query state. |
-| $s_{ij}^h,A_{ij}^h,G_{ij},B_{ij}^h$ | Raw contextual score, donor-softmax coefficient, applied gate and actual message coefficient. |
-| $\Pi_{ai},D_{ai},\mathcal{S}_a,\mathcal{H}_a$ | Full directory, retained directory, selected member set and native hyperedge. |
-| $\eta,\lambda_a(q)$ | Retained mass target and continuous address-cover weight. |
-| $t_{ri}(q),\xi_{ari}(q),p_{ari}(q)$ | Raw query/member score, address-calibrated score and within-role read distribution. |
-| $\rho_{ar}(q),\beta_{ri}(q),h_r(q)$ | Role read strength, coalesced original-member coefficient and role context. |
-| $v_{ri},m_{ri}(q)$ | Prepared member value and query-relative selected-member message. |
-| $\mathbf u_\theta(q),\widehat{\mathbf y}(q)$ | Normalized joint core output and physical field after case unit conversion. |
-| $\mathcal{D}_{\mathrm{case}},\mathcal{O}_{\mathrm{case}}$ | Case unit conversion and native observation operator. |
-
-Use $\mathbf c$ for conditions, $h_r$ for read contexts and $\mathcal{H}_a$ for hyperedges. $\boldsymbol\ell_i$ is a length vector, $L$ counts blocks and $\mathbf L$ is scene scale. Route/block labels are restored when needed. Code and earlier visualization guides call $\Pi$ `R` or full access weights, and $D$ `C` or restricted access weights; these map to the same arrays, not additional model objects.
+| $\mathcal M,\mathcal E,\mathcal V$ | Present objects, environment regions and their disjoint union |
+| $r(i),\mathcal V_r$ | Role of member $i$ and the inventory for role $r\in\{M,E\}$ |
+| $i,j,a,q$ | Member, donor, E address and query coordinate |
+| $d,d_z,d_y$ | Spatial dimension, contextual width and number of core output channels |
+| $N_M,N_E,N_h,L$ | Object count, region count, attention heads and exchange blocks |
+| $x_i,f_i,\boldsymbol\ell_i$ | Position, features and positive characteristic lengths of a member |
+| $o,\mathbf L,\mathbf c$ | Frame origin, positive per-axis scene scale and global conditions |
+| $\omega_i,\mu_i,\nu_{ai}$ | Donor measure, role-normalized inventory measure and access measure |
+| $z_C,z_i^{(t)},z_q$ | Encoded conditions, state after block $t$ and encoded query |
+| $s_{ij}^h,A_{ij}^h,G_{ij},B_{ij}^h$ | Raw score, donor preference, applied gate and actual message coefficient |
+| $\Pi_{ai},D_{ai},\mathcal S_a,\mathcal H_a$ | Full access, retained access, selected set and hyperedge |
+| $\eta,\lambda_a(q)$ | Retained mass target and spatial cover weight |
+| $t_{ri},\xi_{ari},p_{ari},\rho_{ar}$ | Query score, calibrated score, member preference and role strength |
+| $\kappa_{ari},\beta_{ri},v_{ri},m_{ri},h_r$ | Address contribution, combined coefficient, prepared value, local message and role context |
+| $\mathbf u_\theta,\widehat{\mathbf y},\mathcal D_{\mathrm{case}},\mathcal O_{\mathrm{case}}$ | Joint core output, physical field, unit conversion and observation operator |
 
 <a id="inputs"></a>
 
-### 3. Preparing M/E/C
+## 2. What belongs in a scene?
 
-<a id="record-contract"></a>
+The [scene and query contracts](src/honf_forward_core/content_hypergraph/contracts.py) keep identity, geometry and features separate. A member has an original ID, presence mask, position, support lengths, a nonnegative measure and prescribed attributes. IDs keep repeated reads aligned. The features must carry the physical distinctions the predictor needs. For example, two regions with equal centers and widths can still differ in boundary conditions or material composition.
 
-#### 3.1 Identity, support, attributes and measure
+A case adapter chooses the E discretization and summarizes each region. Averaging a material field over a cell discards its internal pattern. An adapter can preserve more detail by supplying additional features. The E discretization also defines how queries locate addresses. Query locations need not coincide with E centers.
 
-An original member is $(\mathrm{id}_i,r(i),x_i,f_i,\boldsymbol\ell_i,\omega_i)$. M records usually represent physical objects. E records represent selected parts of the surrounding domain: cells, sampled regions or boundary patches. IDs preserve correspondence through padding, sorting, preparation and visualization; they are identifiers, not learned numerical embeddings.
-
-`SceneBatch` carries coordinates, features, masks, measures, IDs, characteristic lengths and the coordinate frame. Geometry describes where and at what scale a record acts; measure controls its donor weighting. A centroid does not specify represented size, and a flattened index does not specify physical position. See [the input contracts](src/honf_forward_core/content_hypergraph/contracts.py).
-
-| E information | Current core use | Adapter meaning |
-| --- | --- | --- |
-| $x_i,o,\mathbf L$ | Position encoding and relative geometry. | Native position and declared physical frame. |
-| $\boldsymbol\ell_i$ | Encoded normalized size and local pair distance. | Cell widths or another declared per-axis support scale. |
-| $\omega_i$ | Measure-aware exchange and E inventory normalization. | Area, volume or appropriate positive quadrature measure. |
-| $f_i$ | Role encoding and repeated raw-record injection. | Prescribed material fields, boundaries, sources and case attributes. |
-| ID and mask | Alignment and eligibility. | Original identity and present/padded status. |
-
-These are the operational geometric fields of the current core. A case can additionally require orientation, boundary normals, connectivity or higher-order shape descriptors to distinguish physically different supports with the same centroid and widths. Such information belongs in adapter-defined features or a corresponding geometry contract; IDs do not encode it.
-
-<a id="environment-encoding"></a>
-
-#### 3.2 Environment discretization and patch encoding
-
-The adapter chooses regions $\{\Omega_a\}$ and encodes a prescribed field $b(x)$ through a regional operator $\mathcal{P}_a$, such as a weighted average, sampled patch encoder or basis coefficients:
+The initial state of each present member combines its role-specific encoding with a broadcast condition vector. With $\gamma$ denoting the coordinate features,
 
 $$
-f_a^E=\mathcal{P}_a[b,\mathrm{geometry},\mathrm{boundaries}],\qquad
-x_a=\operatorname{centroid}(\Omega_a),\qquad
-\omega_a=\operatorname{measure}(\Omega_a).
+\begin{aligned}
+\gamma(u)&=[u,\{\sin(2\pi f u),\cos(2\pi f u)\}_{f\in\{1,2,4\}}],\\
+z_C&=\operatorname{Enc}_C(\mathbf c),\\
+z_i^{(0)}&=\operatorname{Enc}_{r(i)}
+\left([f_i,\gamma((x_i-o)/\mathbf L),\boldsymbol\ell_i/\mathbf L]\right)+z_C .
+\end{aligned}
 $$
 
-This is the patchification analogy: each region becomes a feature-bearing record, augmented with position, support scale and measure. The adapter decides which within-region distinctions survive encoding. A mean conductivity and a resolved conductivity pattern are different input representations. The core receives the chosen features rather than reconstructing the original patch automatically.
+If the case omits global conditions, $z_C=0$. A spatially varying source belongs to its owning record. Each block reinjects learned projections of the initial record encodings. In the relation-anchored core, the query encoder receives coordinates and any declared query features, with zero direct operating state. A change of condition reaches the field through the conditioned members and their interactions.
 
-Structured grids make centers, lengths and measures easy to define. Thermal currently uses $24\times8$ E records; Wind uses a configurable three-dimensional grid. The shared scorer consumes records and geometry. The maintained continuous locators additionally require the case's structured grid-to-original-ID map. An unstructured tessellation needs its own coverage/locator implementation.
-
-<a id="conditions"></a>
-
-#### 3.3 Conditions and owning records
-
-M/E/C is the general problem definition. Examples of $\mathbf c$ include inlet Reynolds number, reference velocity, wind direction and prescribed global operating parameters. In the current implementation, C is encoded once and broadcast into both roles, rather than instantiated as a third inventory of attention vertices:
-
-$$
-z_C=\operatorname{Enc}_C(\mathbf c),\qquad
-z_i^{(0)}=\operatorname{Enc}_{r(i)}
-\!\left([f_i,\gamma_x((x_i-o)\oslash\mathbf L),
-\boldsymbol\ell_i\oslash\mathbf L]\right)+z_C.
-$$
-
-$\oslash$ denotes componentwise division; $\gamma_x$ is the configured coordinate feature map. Encoders are role-specific. If no condition encoder is configured, $z_C=0$. Changing conditions can therefore change member states and organization at a fixed layout. Spatially varying conditions belong in their owning M/E features; C carries prescribed scene-wide quantities.
-
-Relation-anchored preparation reinjects learned projections of the individual initial encodings at every block and uses no extra pooled scene-summary value path. The query encoder receives a zero direct operating-state argument, so controls reach predictions through conditioned records and interactions. The query still has positional and declared query features. See [`_initial_states`](src/honf_forward_core/content_hypergraph/model_v2.py), [unified preparation](src/honf_forward_core/continuous_joint/unified.py) and [`_query_states`](src/honf_forward_core/interaction_reused_member_routing/core.py).
+See [initial states and block construction](src/honf_forward_core/content_hypergraph/model_v2.py), [coordinate features](src/honf_forward_core/content_hypergraph/spatial_features_v2.py) and [query encoding](src/honf_forward_core/interaction_reused_member_routing/core.py).
 
 <a id="exchange"></a>
 
-### 4. Contextual exchange
+## 3. How members exchange information
 
-<a id="exchange-block"></a>
-
-#### 4.1 One ordered block, stacked in depth
-
-One block executes M←M, E←M, E←E and M←E, reading the states produced by preceding stages. E's feed-forward update follows E←E; M's follows M←E. M←M excludes self, while E←E includes self. Updates are pre-normalized, residual and masked.
+Each block updates M from other objects, E from the updated objects, E from regions and finally M from the updated regions. This order lets the environment receive an object's message and send contextual information back within one block. The two directions use separately learned projections and different intermediate states.
 
 ```mermaid
 flowchart TB
@@ -180,101 +101,57 @@ flowchart TB
     EE --> NEXT
 ```
 
-Figure 2. One reusable block with sequential state updates. Its four relation matrices belong to different stages. `context_depth` stacks separately parameterized blocks; current public recipes commonly use two.
+*Figure 2. M←M excludes the receiving object. E←E includes the receiving region. Each attention and feed-forward update uses layer normalization, a residual connection and the presence mask.*
 
-Before block $t$, gated raw-record projections are added to the current states. Each attention update and each role's feed-forward update have the forms
+### Two uses of an interaction score
 
-$$
-z_i\leftarrow z_i+\operatorname{Dropout}
-\left(\operatorname{Attn}_{r\leftarrow s}
-(\operatorname{LN}_r(z_i),\{\operatorname{LN}_s(z_j)\}_{j\in\mathcal{V}_s})\right),
-$$
+One score supplies a **relative preference** among donors and a **gate** that can suppress an interaction completely. Keeping these distinct matters. A softmax over a nonempty row always distributes a unit of preference, even when every interaction is weak.
+
+For one head $h$ in one route, let $d_{ij}=x_i-x_j$. Each projected query and key comes from a layer-normalized state and is normalized to unit length. A learned geometric bias augments their similarity.
 
 $$
-z_i\leftarrow z_i+\operatorname{Dropout}
-\left(W_2\operatorname{SiLU}(W_1\operatorname{LN}(z_i)+b_1)+b_2\right).
+\begin{aligned}
+\zeta_{ij}&=\left[d_{ij}/\mathbf L,\ \|d_{ij}/\mathbf L\|_2,\
+\operatorname{asinh}\left(d_{ij}/\sqrt{\boldsymbol\ell_i\odot\boldsymbol\ell_j}\right)\right],\\
+s_{ij}^h&=\tau_h\langle\widehat Q_i^h,\widehat K_j^h\rangle+b_h(\zeta_{ij}),
+\qquad \tau_h=1+31\operatorname{sigmoid}(\theta_h),\\
+A_{ij}^h&=\frac{\omega_j\exp s_{ij}^h}{\sum_{k\in\mathcal A(i)}\omega_k\exp s_{ik}^h}.
+\end{aligned}
 $$
 
-The feed-forward hidden width is $4d_z$. Each route owns query/key/value/output projections and normalization. See [staged attention](src/honf_forward_core/content_hypergraph/staged_attention_v2.py) and [block construction and raw reinjection](src/honf_forward_core/content_hypergraph/model_v2.py).
+The eligible set $\mathcal A(i)$ respects role, presence, positive donor measure and the route's self-interaction rule. All donor maxima and sums below use eligible entries. Ineligible entries and empty rows contribute zero.
 
-<a id="contextual-scores"></a>
+### How a gate becomes a message
 
-#### 4.2 Raw score, softmax preference and applied relation
-
-For one route and block, the raw score in head $h$ is
+Define $\psi(u)=[u]_+^2/(1+[u]_+^2)$ with $[u]_+=\max(u,0)$. For MM, EM and ME the gate pools headwise differences from each head's strongest donor. Each route learns head weights $\pi=\operatorname{softmax}(\mathbf u)$, a scale $\alpha=0.25+3.75\operatorname{sigmoid}(v)$ and a bias $b$.
 
 $$
-s_{ij}^h=\tau_h\langle\widehat Q_i^h,\widehat K_j^h\rangle+b_h(\zeta_{ij}),\qquad
-\zeta_{ij}=\left[
-\frac{x_i-x_j}{\mathbf L},
-\left\|\frac{x_i-x_j}{\mathbf L}\right\|_2,
-\operatorname{asinh}\!\left(
-\frac{x_i-x_j}{\sqrt{\boldsymbol\ell_i\odot\boldsymbol\ell_j}}
-\right)\right].
+G_{ij}=\psi\left(b+\alpha\sum_h\pi_h(s_{ij}^h-\max_k s_{ik}^h)\right).
 $$
 
-Each $Q/K$ is projected from a separately layer-normalized state and then L2-normalized, giving $\widehat Q,\widehat K$; $b_h$ is learned geometric bias. Temperature is $\tau_h=1+31\operatorname{sigmoid}(\theta_h)$. Products, roots and fractions of vectors are componentwise. Geometry can support nearby and distant preferences.
-
-The donor-softmax coefficient includes positive input measure:
+For EE, let $v_i^h$ be the variance of donor scores in the row, weighted by normalized donor measures. A positive learned width $\tau_E$ sets the scale of the gap before the head results are pooled.
 
 $$
-A_{ij}^h=\frac{\exp(s_{ij}^h)\omega_j}
-{\sum_{k\in\mathcal{A}(i)}\exp(s_{ik}^h)\omega_k}.
+G_{ij}=\sum_h\pi_h\,2\psi\left(1-
+\frac{\max_k s_{ik}^h-s_{ij}^h}{\tau_E\sqrt{1+v_i^h}}\right).
 $$
 
-$\mathcal{A}(i)$ is the route's eligible donor set, including its mask/self rules. A calibration of the same raw scores produces a shared-head gate $G_{ij}$. The actual contextual coefficient is
+Each route shares its gate calibration across blocks. The attention projections differ by block. To send messages, the model multiplies the preference by the gate and normalizes with a guard for weak rows.
 
 $$
-Z_i^h=\sum_jA_{ij}^hG_{ij},\qquad
-B_{ij}^h=\frac{A_{ij}^hG_{ij}}
-{Z_i^h+\epsilon(1-Z_i^h)^2},\qquad\epsilon=10^{-3}.
+Z_i^h=\sum_j A_{ij}^hG_{ij},\qquad
+B_{ij}^h=\frac{A_{ij}^hG_{ij}}{Z_i^h+10^{-3}(1-Z_i^h)^2}.
 $$
 
-Each head contracts $B$ with projected donor values. The output projection's bias is scaled by mean head message mass $Z/[Z+\epsilon(1-Z)^2]$. A zero gate row produces zero contextual message, while the residual state survives. Common measure references cancel within a softmax row; empty eligible rows contribute zero. See [contextual value reduction](src/honf_forward_core/continuous_joint/preparation.py).
+Each head sends $\sum_j B_{ij}^h V_j^h$ to the output projection, where $V_j^h$ is the projected donor value at this stage. The projection bias scales with the mean over heads of $\sum_j B_{ij}^h$. If all gates close, the message vanishes and the residual state survives.
 
-<a id="gate-calibration"></a>
-
-#### 4.3 Gate calibration and reuse
-
-Define $\psi(u)=[u]_+^2/(1+[u]_+^2)$, where $[u]_+=\max(u,0)$. For MM, EM and ME,
-
-$$
-G_{ij}=\psi\!\left(a\sum_h\pi_h[s_{ij}^h-\max_ks_{ik}^h]+b\right),
-\qquad\pi=\operatorname{softmax}(\mathbf u),\qquad
-a=0.25+3.75\operatorname{sigmoid}(v).
-$$
-
-Head weights, scale and bias are learned per route; the active implementation initializes $b=1.5$. This calibration reuses the contextual scorer. Its gate first acts during exchange, then is reused by organization. Directory construction does not fit another grouping network. Gate calibration, query scoring and query-message projections still have learned parameters. The computational benefit of reuse is measured with preparation and query work included. One core-owned set of four route calibrators is shared across contextual blocks. The three non-EE routes each use $N_h+2$ scalars, and EE uses $N_h+1$, totaling $4N_h+7$: 23 for four heads. Directory compilation adds no learned parameters; block attention scorers remain separately parameterized.
-
-The public E←E gate instead uses per-head receiver-relative gaps. Normalize positive donor measures within each eligible row and compute the score variance $v_i^h$. Then
-
-$$
-\delta_{ij}^h=\frac{\max_ks_{ik}^h-s_{ij}^h}{\sqrt{1+v_i^h}},\qquad
-G_{ij}^{E\leftarrow E}=\sum_h\pi_h\,2\psi\!\left(1-\frac{\delta_{ij}^h}{\tau_E}\right),
-\qquad\tau_E=\operatorname{softplus}(u_E).
-$$
-
-A head's peak gate is one; it becomes zero at $\delta_{ij}^h\geq\tau_E$. The mixture remains positive if any positively mixed head supports the donor. The unit variance term stabilizes gap scale. See [`RelativeEECalibration`, `AppliedInteractionIncidence`](src/honf_forward_core/interaction_reused_member_routing/core.py) and [`ScoreCalibration`](src/honf_forward_core/joint_native/routing.py).
-
-<a id="ee-scalability"></a>
-
-#### 4.4 E←E and scalability
-
-E←M distributes object information into environmental receivers. E←E lets those records exchange their attributes and received object information before M reads the updated environment. Its dense score/geometry evaluation has quadratic dependence on $N_E$; zeroing messages alone does not avoid computing their scores.
-
-The bound implementation executes EE in every block and requires positive `context_depth`. It has no EE-only off switch that removes this pair scoring. Removing EE is a distinct architecture/execution choice to evaluate against matched field fidelity, responses and complete work. P95 query access does not remove contextual preparation cost.
+See [ordered attention](src/honf_forward_core/content_hypergraph/staged_attention_v2.py), [gate calibration](src/honf_forward_core/interaction_reused_member_routing/core.py) and [contextual value updates](src/honf_forward_core/continuous_joint/preparation.py).
 
 <a id="organization"></a>
 
-### 5. Forming the global organization
+## 4. How exchange produces a hypergraph
 
-<a id="scene-tables"></a>
-
-#### 5.1 A scorer produces a scene's tables
-
-The learned objects are projections, geometry networks and calibrations. For each scene and contextual stage they evaluate an actual receiver-by-donor score tensor with a head axis. The table is an execution result, not a persistent learned adjacency parameter. Layout, attributes and conditions determine its current values.
-
-The final block's captured E←M and E←E gates supply E-address directory rows. Earlier blocks have already influenced final member states. MM and ME act during contextualization, but their matrices do not create M-receiver rows in this directory. The captured object retains block, route and original-ID provenance.
+In the final block, each environment region has already decided which objects and regions can send it information. HONF reuses the **applied gates** from those two receiving stages to build a directory. No additional grouping network is needed.
 
 ```mermaid
 flowchart TB
@@ -287,101 +164,44 @@ flowchart TB
     PI --> D["Full directory Pi → retained directory D"]
 ```
 
-Figure 3. The contextual scorer supports both actual value exchange and access preparation. The directory reuses the applied gate, rather than copying one head's softmax coefficients.
+*Figure 3. The gate $G$ controls access. The head-specific coefficient $B$ carries values during exchange and also supplies the receiver-specific term in the query reader.*
 
-<a id="directory-measures"></a>
+### A weighted list at each address
 
-#### 5.2 E-address rows and access measures
-
-For final-block E receiver $a$, combine the applied gates with structural own-E access:
+For a valid address $a$, concatenate its EM and EE gate rows and add unit access to the region itself. This keeps the region's own record available even if its learned self-interaction is weak.
 
 $$
-g_{ai}=\begin{cases}
-G_{ai}^{E\leftarrow M},&i\in\mathcal{M},\\
-G_{ai}^{E\leftarrow E}+\mathbf1[i=\operatorname{own}(a)],&i\in\mathcal{E}.
+g_{ai}=
+\begin{cases}
+G^{EM}_{ai} & i\in\mathcal M,\\
+G^{EE}_{ai}+\mathbf 1[i=a] & i\in\mathcal E .
 \end{cases}
+\qquad
+\Pi_{ai}=\frac{g_{ai}\nu_{ai}}{\sum_{j\in\mathcal V}g_{aj}\nu_{aj}}.
 $$
 
-Structural own E is added to the actual contextual EE diagonal. It supplies the address's original environmental record when other relations vanish, with its own recorded provenance.
+In `relation_anchored`, $\nu_{ai}=\mu_i$. Each object receives mass $1/N_M$ and each region receives $\omega_i/\sum_{j\in\mathcal E}\omega_j$. Thus the number of objects and the number of environment cells can differ greatly while each nonempty role starts with one unit of mass. In `relation_anchored_active`, each address first renormalizes $\mu_i$ within each role over its positive support. Both variants normalize the final row jointly over M and E. Invalid or empty rows are zero.
 
-The inventory access measure is normalized separately within each role:
+### Full and restricted access
 
-$$
-\mu_i=\begin{cases}
-1/N_M,&i\in\mathcal{M},\\
-\omega_i/\sum_{j\in\mathcal{E}}\omega_j,&i\in\mathcal{E}.
-\end{cases}
-$$
-
-Only present M and present positive-measure E records participate; empty roles have zero mass. Uniform M weighting is this directory's access convention, distinct from contextual attention's input donor measure.
-
-For `relation_anchored`, $\nu_{ai}=\mu_i$. For `relation_anchored_active`, define $\mathcal{A}_r(a)=\{i\in\mathcal{V}_r:g_{ai}>0,\mu_i>0\}$ and use
+The **full** reader uses every positive entry of $\Pi$. The **restricted** reader sorts that row by descending mass across both roles and takes the shortest prefix reaching the target $\eta$. Ties use role then original ID. It adds the region's own positive entry if absent. With $\mathcal S_a$ denoting that selection,
 
 $$
-\nu_{ai}=\begin{cases}
-\displaystyle\frac{\mu_i}{\sum_{j\in\mathcal{A}_{r(i)}(a)}\mu_j},
-&i\in\mathcal{A}_{r(i)}(a),\\
-0,&\text{otherwise}.
-\end{cases}
+D_{ai}=\Pi_{ai}\mathbf 1[i\in\mathcal S_a],\qquad
+\mathcal H_a=\{i\in\mathcal V:D_{ai}>0\}.
 $$
 
-Both variants normalize jointly across M and E:
+**Synthetic example.** Suppose a row has masses $0.60,0.36,0.03,0.01$ with the address's own region last. For $\eta=0.95$, two entries reach $0.96$. Adding the region gives three entries totaling $0.97$. The retained weights keep their original values. The target controls cumulative mass, so a different row may require many more members.
 
-$$
-\Pi_{ai}=\frac{g_{ai}\nu_{ai}}{\sum_{j\in\mathcal{V}}g_{aj}\nu_{aj}}.
-$$
+Each $\mathcal H_a$ is a hyperedge. A turbine can appear in many such groups, including groups centered far from it. The adapter sets the number of addresses. The learned relationships determine the membership and weights at each address. Field losses differentiate through the selected weights and through contextual exchange. The sorting and index choices are discrete.
 
-A zero-total row stays zero. Active-domain normalization changes each role's available-support measure; it creates no missing relationship and leaves the contextual scorer shared. See [`compile_e_access_directory`](src/honf_forward_core/interaction_reused_member_routing/anchored.py) and [`build_joint_member_measure`](src/honf_forward_core/interaction_reused_member_routing/primitives.py).
-
-<a id="p95-access"></a>
-
-#### 5.3 Joint P95 access
-
-Sort positive $\Pi_{ai}$ jointly across both roles, descending with stable role-then-original-ID ties. Let $\sigma_a$ denote this order. With $\eta=0.95$, take the shortest cumulative-mass prefix and append positive own E if absent:
-
-$$
-k_a=\min\left\{k:\sum_{j=1}^k\Pi_{a,\sigma_a(j)}\geq\eta\right\},\qquad
-\mathcal{S}_a=\{\sigma_a(1),\ldots,\sigma_a(k_a)\}
-\cup\{\operatorname{own}(a)\},
-$$
-
-$$
-D_{ai}=\Pi_{ai}\mathbf1[i\in\mathcal{S}_a],\qquad
-\mathcal{H}_a=\{i:D_{ai}>0\},\qquad\sum_iD_{ai}\geq\eta.
-$$
-
-These expressions apply to a valid normalized row; own E is appended only if its stored weight is positive. Truncation preserves original weights without renormalizing. P95 means 95% cumulative directory mass, not a member fraction or score percentile. Selected counts vary by address and scene.
-
-| Illustrative descending row | Cumulative mass | Selection |
-| --- | ---: | --- |
-| $M_2:0.50$ | $0.50$ | Retained. |
-| $E_7\ \text{(own)}:0.30$ | $0.80$ | Retained. |
-| $M_1:0.16$ | $0.96$ | Retained; mass target reached. |
-| $E_4:0.04$ | $1.00$ | Omitted from restricted access. |
-
-This synthetic example retains three members and 96% of row mass. Appending an own-E entry outside the prefix can increase retained mass further.
-
-There is no distance cutoff: a remote member with sufficient relation mass remains accessible, and coverage blends several address rows. The rule imposes no minimum spatial spread, minimum M count or fixed hyperedge count; a concentrated learned row can remain concentrated. Numerical behavior is controlled by gate calibration, physical measures, guarded exchange and query normalization. P95 specifies a retained-access mass target with a row- and scene-dependent member count.
-
-<a id="relation-reuse"></a>
-
-#### 5.4 End-to-end learning and reuse
-
-Directory weights are computed from live applied gates and remain attached to autograd. Field loss can train the scorer and gate calibration through retained access and contextual exchange. Sorting, prefix length and selected indices are detached discrete decisions. Training is joint with piecewise-selected support, rather than differentiation through a combinatorial sort.
-
-Preparation builds one fine-grained scene-wide library of E-address rows. Queries reuse it. Native rows can overlap extensively; a compact picture of representative rows does not replace the library with a fixed number of pooled groups.
+See [member measures](src/honf_forward_core/interaction_reused_member_routing/primitives.py) and [`compile_e_access_directory`](src/honf_forward_core/interaction_reused_member_routing/anchored.py).
 
 <a id="query-reading"></a>
 
-### 6. Query reading and neural-field formation
+## 5. How one query reads the scene
 
-<a id="address-coverage"></a>
-
-#### 6.1 Continuous address coverage
-
-The adapter supplies E-address indices and nonnegative cover weights $\lambda_a(q)$ satisfying $\sum_a\lambda_a(q)=1$ on valid queries. Thermal uses tensor-product cubic smoothstep over at most four neighboring E centers; the maintained three-dimensional case locator supplies at most eight. The core validates a maximum of eight slots in three dimensions and four otherwise. Boundary queries clamp to edge centers. Neighbor lookup and coordinate-to-ID mapping belong to the adapter.
-
-For normalized position $u$ between neighboring centers, Thermal uses $s(u)=3u^2-2u^3$ on $[0,1]$; tensor products of $s$ and $1-s$ give its two-dimensional cover. Wind uses tensor products of $u$ and $1-u$ for trilinear coverage in three dimensions. The candidate set is the union of members in covered rows. Restricted mode uses $D$, full mode uses $\Pi$. The equations below use restricted $D$.
+The adapter supplies nearby addresses with nonnegative weights $\lambda_a(q)$ summing to one. ThermalChannel uses a tensor product of cubic smoothstep weights over at most four centers. WindFarm uses trilinear weights over at most eight. This step depends on geometry. Which members those addresses expose depends on the scene and learned model.
 
 ```mermaid
 flowchart TB
@@ -397,200 +217,187 @@ flowchart TB
     Q --> Y
 ```
 
-Figure 4. Access selection precedes expensive query/member scoring and messages. Shared members receive one coalesced coefficient and one reusable message for that query.
+*Figure 4. A query can reach the same member through several addresses. The reader shares the score and local message while preserving the distinct contribution of each address.*
 
-<a id="query-preference"></a>
+### Which members matter at this location?
 
-#### 6.2 Query preference and role strength
+Write $P=\Pi$ for full access or $P=D$ for restricted access. For each distinct member reached by a query, a role-specific network scores the normalized query state, normalized member key and geometry. With $\Delta_i=q-x_i$, the geometry comprises $\Delta_i/\mathbf L$, its norm and $\operatorname{asinh}(\Delta_i/\boldsymbol\ell_i)$. Call the score $t_{ri}(q)$.
 
-The role-specific score $t_{ri}(q)$ is learned from the layer-normalized query state, layer-normalized prepared member key and geometry: $(q-x_i)\oslash\mathbf L$, its norm and $\operatorname{asinh}((q-x_i)\oslash\boldsymbol\ell_i)$. Each unique query/member score is evaluated once for the requested union and reused across rows.
-
-Within role $r$ and address $a$, normalize the directory prior and compute query-dependent moments. All sums here run over $\mathcal{S}_a\cap\mathcal{V}_r$:
+Within address $a$ and role $r$, use the positive entries of $P$ as weights for a mean $\bar t_{ar}$ and variance $v_{ar}$, dividing by that role's total weight. The query then adjusts the existing access weights.
 
 $$
-w_{ari}=\frac{D_{ai}}{\sum_{j\in\mathcal{S}_a\cap\mathcal{V}_r}D_{aj}},\qquad
-\bar t_{ar}=\sum_iw_{ari}t_{ri},\qquad
-v_{ar}=\sum_iw_{ari}(t_{ri}-\bar t_{ar})^2.
+\begin{aligned}
+\xi_{ari}&=4\tanh\left(\frac{t_{ri}-\bar t_{ar}}{4\sqrt{1+v_{ar}}}\right),\\
+p_{ari}&=\frac{P_{ai}\exp\xi_{ari}}
+{\sum_{j\in\mathcal V_r}P_{aj}\exp\xi_{arj}} .
+\end{aligned}
 $$
 
-Inherited calibration and within-role preference are
+The same score can therefore lead to different preferences in two neighborhoods. A role-specific network also decides how strongly to read this role. The standard reader uses the normalized query state, $\sum_i p_{ari}\xi_{ari}$ and the entropy of $p_{ar}$ divided by the log of the eligible scene-wide role count. Entropy contributes zero for a single eligible member. For the difference $d_{ar}$ between the network's two logits,
 
 $$
-\xi_{ari}(q)=4\tanh\!\left(
-\frac{t_{ri}(q)-\bar t_{ar}(q)}{4\sqrt{1+v_{ar}(q)}}\right),\qquad
-p_{ari}(q)=\frac{D_{ai}\exp\xi_{ari}(q)}
-{\sum_{j\in\mathcal{S}_a\cap\mathcal{V}_r}D_{aj}\exp\xi_{arj}(q)}.
+\rho_{ar}=\tfrac12\left(1+\frac{d_{ar}}{\sqrt{1+d_{ar}^2}}\right),\qquad
+\kappa_{ari}=\lambda_a(q)\rho_{ar}p_{ari},\qquad
+\beta_{ri}=\sum_a\kappa_{ari}.
 $$
 
-Set $p_{ari}=0$ outside $\mathcal{S}_a\cap\mathcal{V}_r$. This is prior-times-evidence reading. Query evidence reweights accessible members while retaining their relation prior. Tiny-prior members have small influence on calibration statistics. The unit variance floor and bounded score control raw-score amplification; shifted log weights stabilize implementation. Empty roles contribute zero.
+An empty role contributes zero. M and E have independent strengths, so both can be strong at one location. The coefficients $\beta_{ri}$ combine repeated appearances of a member.
 
-A role-specific network consumes normalized query state, $\sum_i p_{ari}\xi_{ari}$ and entropy normalized by the logarithm of the full scene's eligible count for that role. Single-member support has zero entropy. If its two output logits have contrast $d_{ar}$, the read strength is
+**Synthetic example.** Two addresses give the same turbine triples $(\lambda,\rho,p)$ of $(0.6,0.5,0.4)$ and $(0.4,0.75,0.2)$. Its combined coefficient is $0.6\times0.5\times0.4+0.4\times0.75\times0.2=0.18$.
 
-$$
-\rho_{ar}(q)=\frac12\left(1+\frac{d_{ar}(q)}{\sqrt{1+d_{ar}(q)^2}}\right).
-$$
+### What does each member contribute?
 
-Empty support sets $\rho_{ar}=0$. M/E strengths are not a two-role softmax; both can be strong or weak. See [packed reading](src/honf_forward_core/interaction_reused_member_routing/anchored.py) and [reader primitives](src/honf_forward_core/interaction_reused_member_routing/primitives.py).
-
-<a id="member-coalescence"></a>
-
-#### 6.3 Coalescing shared original members
-
-Combine address cover, role strength and within-role preference:
+The local message uses the member's prepared value $v_{ri}$, the query state and offsets at both scene and member scales. The two roles have separate learned maps.
 
 $$
-\beta_{ri}(q)=\sum_a\lambda_a(q)\rho_{ar}(q)p_{ari}(q).
+\begin{aligned}
+m_{ri}(q)&=\operatorname{SiLU}\left(v_{ri}+W_r^qz_q+b_r^q
++W_r^g\gamma(\Delta_i/\mathbf L)
++W_r^\ell\operatorname{asinh}(\Delta_i/\boldsymbol\ell_i)\right),\\
+h_r(q)&=\sum_{i\in\mathcal V_r}\beta_{ri}(q)m_{ri}(q).
+\end{aligned}
 $$
 
-Repeated appearances refer to one original member, so their coefficients add before contraction. For two hypothetical addresses, $(\lambda_1,\rho_{1M},p_{1Mi})=(0.6,0.5,0.4)$ and $(\lambda_2,\rho_{2M},p_{2Mi})=(0.4,0.75,0.2)$ give $\beta_{Mi}=0.18$. This is one weighted contribution, not duplicate member identities. The joint coefficient sum over M and E is not constrained to one.
+### What was distinctive about this receiver?
 
-<a id="detail-messages"></a>
-
-#### 6.4 Detail-preserving selected-member messages
-
-For prepared original-member value $v_{ri}$, the current shared Detail core constructs
+Two regions may both expose the same turbine, yet one received a stronger message from it during exchange. The `receiver_specific` option preserves that difference. For each turbine and head, compare the actual final EM coefficient with its measure-weighted average over valid E receivers.
 
 $$
-\Delta_i(q)=q-x_i,\qquad
-m_{ri}(q)=\operatorname{SiLU}\!\left[
-v_{ri}+W_r^qz_q+b_r^q
-+W_r^g\gamma\!\left(\Delta_i(q)\oslash\mathbf L\right)
-+W_r^\ell\operatorname{asinh}\!\left(\Delta_i(q)\oslash\boldsymbol\ell_i\right)
-\right],
+\bar B_i^h=\frac{\sum_{a\in\mathcal E}\omega_a B_{ai}^{h,EM}}{\sum_{a\in\mathcal E}\omega_a},\qquad
+c_i^h(q)=\sum_a\kappa_{aMi}(q)(B_{ai}^{h,EM}-\bar B_i^h).
 $$
 
-$$
-\gamma(u)=\left[u,\{\sin(2\pi f u),\cos(2\pi f u)\}_{f\in\{1,2,4\}}\right],\qquad
-h_r(q)=\sum_{i\in\mathcal{V}_r}\beta_{ri}(q)m_{ri}(q),
-$$
+The reader combines these signed differences with the **donor values captured at that EM stage** and reuses its output projection, applying no additional bias.
 
 $$
-\mathbf u_\theta(q)=F_\theta([z_q,h_M(q),h_E(q)]),\qquad
-\widehat{\mathbf y}(q)=\mathcal{D}_{\mathrm{case}}(\mathbf u_\theta(q)),\qquad
-\widehat{\mathbf y}_{\mathrm{obs}}=\mathcal{O}_{\mathrm{case}}[\widehat{\mathbf y}].
+\delta h_M(q)=W_o^{EM}\operatorname{concat}_h
+\left[\sum_{i\in\mathcal M}c_i^h(q)V_i^{h,EM}\right],\qquad
+\mathbf u_\theta(q)=F_\theta([z_q,h_M(q)+\delta h_M(q),h_E(q)]) .
 $$
 
-The core predicts a normalized joint field. The adapter converts units and observes that field on native receivers. An observation can involve several query positions, for example an interpolation or a vorticity stencil; it is not generally a pointwise decoder operation.
+This term introduces no trainable tensors. It vanishes when the donor coefficients are constant across receivers. In `coefficient_only` mode, $\delta h_M=0$. In both modes the [joint head](src/honf_forward_core/interaction_reused_member_routing/core.py) applies layer normalization, two linear layers with SiLU activations and a final linear projection. Every channel can use both roles.
 
-The message uses learned role-specific maps $W_r^q\in\mathbb{R}^{d_z\times d_z}$, $W_r^g\in\mathbb{R}^{d_z\times7d}$, $W_r^\ell\in\mathbb{R}^{d_z\times d}$ and bias $b_r^q\in\mathbb{R}^{d_z}$. The Fourier-relative feature has $7d$ components.
+The distinction matters for interpretation. $\Pi$ describes possible access, $\kappa$ describes a query's weighting and the message vectors describe what reaches the head. To estimate the effect of moving a turbine, change the scene and recompute the field. A large access weight alone cannot supply the sign or size of that change.
 
-Detail preservation means that original members remain individually addressable, address access varies through continuous coverage, and selected values become query-relative messages rather than a single broadcast value for a region. Finite encodings and mass truncation still determine which distinctions reach the output.
+See [local messages](src/honf_forward_core/interaction_reused_member_routing/detail.py), [packed reading and receiver reuse](src/honf_forward_core/interaction_reused_member_routing/anchored.py) and the [direct edge-by-edge check](tests/test_receiver_specific_message_read.py).
 
-The query controls member preference $p$, role strength $\rho$ and message content $m$. Near a heated object and farther downstream, it can use the same object with different weights and different relative messages. These are learned dependencies; a physical transfer interpretation requires corresponding response or conservation evidence.
+<a id="cases"></a>
 
-Prepared keys and values are shared across queries. Paired reads reuse raw query scores; messages for positive selected pairs appearing in both paths are computed once, and missing pairs are computed when needed. Each path retains its own priors, calibrations and coefficients. See [the Detail implementation](src/honf_forward_core/interaction_reused_member_routing/detail.py) and [`_decode_requests`](src/honf_forward_core/interaction_reused_member_routing/anchored.py).
+## 6. From decoder channels to physical observations
 
-<a id="visualization-mapping"></a>
-
-### 7. Mapping visualization to the model
-
-The primary organization views are whole-layout access regions, original-member service maps and native overlapping hyperedges. Their source quantities remain distinct from contextual attention and final query use.
-
-| View | Mathematical source | Meaning |
-| --- | --- | --- |
-| Contextual M receiver | Row of $[G^{M\leftarrow M}\ \ G^{M\leftarrow E}]$. | Incoming actual relations from both roles, with their separate stages. |
-| Contextual E receiver | Row of $[G^{E\leftarrow M}\ \ G^{E\leftarrow E}]$. | Incoming actual relations; structural directory self access is separate. |
-| Contextual donor | Column of captured $G^{r\leftarrow s}$. | Receivers reached by that directed relation. |
-| Prepared receiver | Row $D_{a,:}$. | One E address's retained native hyperedge. |
-| Prepared donor | Column $D_{:,i}$. | E addresses that can read original donor $i$. |
-| Query contribution | $\beta_{ri}(q)$ and $m_{ri}(q)$. | Actual organized weighting and message at one query. |
-| Native set diagram | Supports $\mathcal{H}_a$ of selected actual rows. | Exact displayed intersections of original members. |
-
-Concatenating MM and ME receiver rows requires their sequential-stage labels. Transposing EM gives a reverse lookup, not evidence that ME ran. The E-address directory has E receiver rows only; it does not invent an M-row directory.
-
-The region map removes own E in a display copy and assigns each address its leading positive nonself donor $g(a)$; an empty nonself row is neutral. Original M donor participation in the resulting categorical regions is
+A measurement may require several queries. Let $\mathcal D_{\mathrm{case}}$ restore physical units, including a spatial reference profile when needed. Let $\mathcal O_{\mathrm{case}}$ collect the values a measurement needs, apply its interpolation or derivative stencil and identify valid observations.
 
 $$
-W_{mg}=\frac{\sum_{a:g(a)=g}D_{am}}{\sum_aD_{am}}.
+\widehat{\mathbf y}(q)=\mathcal D_{\mathrm{case}}(\mathbf u_\theta(q),q),\qquad
+\widehat{\mathbf y}_{\mathrm{obs}}=\mathcal O_{\mathrm{case}}[\widehat{\mathbf y}].
 $$
 
-Ring sectors display $W_{mg}$; cell colors display $g(a)$. These summarize incidence without changing soft membership. Donor service maps show directory columns across physical E receiver coordinates; the standard nonself display hides the E supplier's own-E entry while preserving it in the saved directory.
+### ThermalChannel
 
-Native set diagrams select one to four actual rows with the common profile-coverage rule. Own E is removed only in the selection copy; nonzero profiles are L2-normalized, medoids/farthest profiles are selected, and selection stops at 90th-percentile distance at most 0.5 or four rows. Displayed membership comes from the original retained rows. Positive M and own E are preserved; other E vertices can be omitted by a declared display threshold with retained/omitted mass recorded. Ellipse area and abstract distance have no physical scale.
+The joint decoder predicts four normalized channels for two velocity components, pressure and temperature. The [ThermalChannel adapter](Case_ThermalChannel/src/channelthermal/content_hypergraph.py) recovers physical flow and computes vorticity from a native-grid curl stencil. A shared temperature field supplies fluid, material and surface temperatures. Sampling at the surface and an offset point also gives a normal heat-flux proxy $-k(T_{\mathrm{outside}}-T_{\mathrm{surface}})/\delta$ for conductivity $k$ and offset $\delta$.
 
-Set-diagram arrows use a separately declared captured contextual gate, normally MM from a named block, with donor-to-receiver direction and common strength bins. Profile coverage, displayed directory mass and arrow gate mass are recorded separately. See [the visualization specification](docs/guides/Global_Hypergraph_Organization_Visualization.md) and [plotting entry point](tools/plot_honf_organization.py).
+The [ThermalChannel response reader](Case_ThermalChannel/src/channelthermal/training/thermal_field_response.py) averages the full and restricted losses. At fixed layout and heat, the Reynolds number and associated kinematic viscosity change together. The reader compares corresponding fluid and member observations. For a joint change of layout and heat at fixed controls and member count, it compares only common fluid observations. Equal counts alone cannot establish correspondence between two members' surfaces.
+
+### WindFarm
+
+The [WindFarm adapter](Case_WindFarm/src/windfarm/content_hypergraph.py) converts three normalized residual channels to velocities in metres per second and adds a height-dependent profile fitted on TRAIN. The [WindFarm response reader](Case_WindFarm/src/windfarm/training/field_response.py) uses the full view and physical scales for the three volume velocity components. Positions come from both native center grids within their common bounds. Each endpoint interpolates at the same supplied positions in its saved downstream, crosswind and vertical frame.
+
+This supports direction-category changes for one layout and whole-layout changes at a common direction. The former compares wind-relative coordinates. The latter can involve multiple turbines or a different turbine count. Neither comparison isolates the effect of moving a single turbine. Likewise, a joint layout-and-heat change in ThermalChannel does not identify an effect of geometry alone.
 
 <a id="learning-work"></a>
 
-### 8. Learning and computational meaning
+## 7. Training one predictor for fields and responses
 
-Field loss jointly trains encoders, contextual scores, gate calibration, query scores, role strengths, messages and the joint decoder. Discrete masks, neighbor indices and P95 choices select the current execution path. Coordinate derivatives flow through positional features, relative scoring/messages and cover weights on that path. Case observation operators add their declared interpolation or derivative stencils.
+A good reconstruction can still miss a small change between operating points. Conversely, a predictor with the same additive bias in both scenes can predict their difference exactly. The staged recipe therefore keeps absolute reconstruction active throughout training and adds measured field differences once the model has learned an initial field.
 
-| Normalization | Axis and purpose |
+| Stage in the standard 2,000-epoch recipe | Evidence used at a native optimizer update |
 | --- | --- |
-| Contextual $A$ | Eligible donors per receiver/head: measure-aware preference. |
-| Guarded $B$ | Gate-weighted message mass: permits a zero contextual message. |
-| Inventory/active measure | Within role, globally or on a receiver's support: comparable access mass. |
-| Directory $\Pi$ | Joint M+E row: the address's original-member prior. |
-| Query score moments | Directory prior within role/address: bounded relative evidence scale. |
-| Query $p$ | Accessible members within role/address: prior-times-evidence distribution. |
-| Cover $\lambda$ | Neighboring addresses for one query: spatial blending. |
+| Epochs 1–500 | Native TRAIN scenes and the case's absolute reconstruction objective |
+| Epochs 501–2,000 | The same reconstruction objective plus supported operating and structural comparisons |
 
-These operations specify numerical behavior and access semantics. They do not impose a group count or diverse learned relations. Relation structure is measured from directories, contributions and field responses.
+Use [`field_response_schedule()`](src/honf_runtime/protected_response.py) to generate the default 500 + 1,500 schedule for a fresh native recipe. The [example policy](configs/examples/protected_factual_response.json) sets `factual_response.reconstruction_epochs`. The training horizon sets the endpoint. The prefix, quotas, ramp and gradient budget are configurable. Extending an existing training horizon continues the current stage and sampler state.
 
-| Work | Executed operation |
-| --- | --- |
-| Contextual preparation | Dense route scores/geometry, including quadratic EE scoring. |
-| Directory preparation | E receiver rows, normalization, joint sorting and packed supports. |
-| Query scores | Unique accessible query/member pairs for requested mode(s). |
-| Address reading | Per-role/per-address calibration, distribution and strength. |
-| Detail messages | Positive selected query/member pairs, coalesced across addresses and shared across paired modes. |
-| Case work | Input preparation, interpolation/stencils, native losses and optional local operators. |
+### Which changes can the data support?
 
-Restricted access can reduce query pairs while dense context preparation remains. Paired full/restricted training can score the full union while sharing work. Report score pairs, selected message pairs, preparation cost, peak memory and complete runtime separately. Query tiling changes execution chunks rather than receiver population or equations. See [query tiling](docs/guides/Query_Tiling.md).
+The reader declares which conditions must change and which observations are comparable. The shared pair builder groups TRAIN records by the remaining conditions and requires every declared change to occur. A case with a more specialized comparison rule can supply explicit measured pairs. The training plan records pair counts, covered scenes, groups, physical field definitions and the draw budget. An empty pool contributes no signal.
+
+Operating and structural pools have separate samplers. With both available, each native update draws one operating pair. Across every 15 active updates, four also draw a second operating pair and five others draw a structural pair. This gives **19 operating and 5 structural draws per 15 updates**, with at most two pairs on one update. The cycle continues across epoch boundaries.
+
+### What is the response loss?
+
+A *factual pair* consists of two observed TRAIN scenes. For pair $p$, field $f$ and common physical observation $k$, subtract the first endpoint from the second. Use this same sign for the predicted change $\Delta\widehat y_{pfk}^{(v)}$ in each requested read view $v$ and for the reference change $\Delta y_{pfk}$. The two endpoints share model parameters and each has its own preparation.
+
+Let $\mathcal I_b$ contain the supported pair-field draws in branch $b$. Write $\mathcal W$ for the requested views, $m_{pfk}$ for the supplied physical mass, $\alpha_f$ for the field weight and $\sigma_f$ for its positive TRAIN scale. The [signed-change calculation](src/honf_runtime/factual_response.py) and [branch aggregation](src/honf_runtime/protected_response.py) give
+
+$$
+\begin{aligned}
+E_{pf}&=\frac{1}{|\mathcal W|}
+\sum_{v\in\mathcal W}\sum_{k\ {\mathrm{valid}}}m_{pfk}
+\left(\frac{\Delta\widehat y_{pfk}^{(v)}-\Delta y_{pfk}}{\sigma_f}\right)^2,\\
+\mathcal L_b&=\frac{\sum_{(p,f)\in\mathcal I_b}\alpha_f E_{pf}}
+{\sum_{(p,f)\in\mathcal I_b}\alpha_f}.
+\end{aligned}
+$$
+
+The reader supplies the physical quadrature or sampling weights. Only positive common mass enters the sum. The branch denominator counts supported field weights across all draws, so a second operating draw does not double the branch weight. A measured zero change is useful evidence against a spurious response. A missing observation supplies no target.
+
+The trainer accepts native scales or computes weighted population standard deviations from valid TRAIN observations. A constant field needs an explicit positive scale. Dividing by a field scale keeps the comparison well defined even when the measured change is zero. The resolution floor counts detectable changes for diagnostics without discarding invariant targets.
+
+### How much can the response change an update?
+
+Let $g_0$ be the native gradient and $g_b=\nabla_\theta\mathcal L_b$ for each available branch. The default budget grows over the first 40 joint epochs. At epoch $e$ after a prefix of $e_0$ epochs, the limit is
+
+$$
+R=0.2\,\min\left(1,\frac{e-e_0}{40}\right)\|g_0\|_2,\qquad e>e_0.
+$$
+
+1. Track a moving average $n_b$ of each branch norm with decay $0.95$. For a nonzero branch, start with coefficient $a_b=R[1+\min(0,\cos(g_0,g_b))]/\max(\|g_b\|_2,n_b)$. A zero gradient contributes zero.
+2. When both branches contribute, cap the scaled structural norm at the scaled operating norm. Reduce it further by the factor $1+\min(0,\cos(g_{\mathrm{operating}},g_{\mathrm{structural}}))$.
+3. Sum the scaled branch gradients and limit the norm of this **combined** vector to $R$. Add it to $g_0$, apply the configured global gradient clipping and take one AdamW step.
+
+This bounds the gradient entering the optimizer. Momentum and adaptive scaling still affect the actual parameter displacement. The trainer records branch norms, alignments and projections on that displacement. For a small step $\Delta\theta$, a positive $g_b^\top\Delta\theta$ indicates a first-order increase in the sampled branch loss. Held-out physical errors remain necessary to judge predictive quality.
 
 <a id="implementation"></a>
 
-### 9. Public interface and implementation map
+## 8. Following the code
+
+### Prepare and decode
+
+For a new model, the case supplies `base_core_config`, a `SceneBatch` and a `QueryBatch` with address indices and cover weights. This example selects receiver-specific reuse explicitly. The low-level factory defaults to `coefficient_only`. For an existing model, reconstruct the saved configuration and load its weights and adapter transforms before prediction.
 
 ```python
 from honf_forward_core.models import build_model, relation_anchored_config
 
 config = relation_anchored_config(
-    "relation_anchored", base_core_config,
-    input_dataset="my_case", query_tile_size=256,
+    "relation_anchored",
+    base_core_config,
+    message_reuse="receiver_specific",
+    retained_mass=0.95,
 )
-model = build_model("relation_anchored", config)
-# The case adapter supplies SceneBatch and QueryBatch, including address cover.
-prepared = model.prepare(scene)
-restricted = model.decode(
-    prepared, queries, intervention={"read_mode": "restricted"},
-)
-full, restricted, shared_work = model.decode_paired(prepared, queries)
-fields = restricted.joint_fields
+core = build_model("relation_anchored", config).eval()
+prepared = core.prepare(scene)
+full = core.decode(prepared, queries)
+normalized_channels = full.joint_fields
+
+# To compare both access modes in one pass over the same scene
+full, restricted, shared_work = core.decode_paired(prepared, queries)
 ```
 
-The adapter supplies `base_core_config`, `scene` and `queries`. Bare `decode()` defaults to full access unless explicitly overridden. Retained-mass configuration prepares restricted access but does not itself select restricted inference. Save `get_config()`, model state and adapter transforms together. Saved schemas reconstruct their own implementation; the public name does not rewrite checkpoint semantics.
+Bare `decode` uses full access unless a read override is active. To request restricted access alone, pass `intervention={"read_mode": "restricted"}`. The `decode_paired` call compares **two views of one scene**. A physical response compares **two scenes** using the same view or the same set of views at each endpoint.
 
-| Concept | Maintained source |
+| Follow this operation | Source and call |
 | --- | --- |
-| Public construction | [`relation_anchored_config`, `build_model`](src/honf_forward_core/models.py). |
-| Input contracts | [`SceneBatch`, `QueryBatch`](src/honf_forward_core/content_hypergraph/contracts.py). |
-| Encoding and block stack | [`ContentHypergraphCoreV2`](src/honf_forward_core/content_hypergraph/model_v2.py). |
-| Ordered scorer/exchange | [Staged attention](src/honf_forward_core/content_hypergraph/staged_attention_v2.py). |
-| Applied contextual coefficients | [`contextual_value_update`](src/honf_forward_core/continuous_joint/preparation.py). |
-| Applied gates/query scorer | [`RelativeEECalibration`, `AppliedInteractionIncidence`, `InteractionMemberRouter`](src/honf_forward_core/interaction_reused_member_routing/core.py). |
-| Directory/P95/reader | [`compile_e_access_directory`, `AnchoredMemberRoutingCore`](src/honf_forward_core/interaction_reused_member_routing/anchored.py). |
-| Access measures/calibration | [Reader primitives](src/honf_forward_core/interaction_reused_member_routing/primitives.py). |
-| Detail messages | [`DetailAnchoredMemberRoutingCore`](src/honf_forward_core/interaction_reused_member_routing/detail.py). |
-| Organization visualization | [Plotting tool](tools/plot_honf_organization.py) and [specification](docs/guides/Global_Hypergraph_Organization_Visualization.md). |
+| Construct a fresh core | [Model factory](src/honf_forward_core/models.py) → `relation_anchored_config` → `build_model` |
+| Prepare members and directory | [Anchored core](src/honf_forward_core/interaction_reused_member_routing/anchored.py) → `prepare` → `_finalize_native_preparation` → `compile_e_access_directory` |
+| Read one tile of queries | [Anchored core](src/honf_forward_core/interaction_reused_member_routing/anchored.py) → `_decode_tile` → `_packed_memberships`, `_raw_union_scores` and `_read_packed` |
+| Inspect the joint head | `decode_head_inputs` and `evaluate_head_inputs` expose the receiver contribution and the other head inputs |
+| Build a training task | [Training entry](tools/relation_anchored_train.py) → `build` → case factory → [`attach_factual_response`](src/honf_runtime/factual_response.py) |
+| Apply the staged policy | [`attach_protected_response`](src/honf_runtime/protected_response.py) registers hooks around the optimizer step in [`TrainingEngine.fit`](src/honf_runtime/unified_training.py) |
 
-<a id="cases"></a>
+### Where the computation goes
 
-## Part II. Case formulations
+The contextual scores include dense region-to-region comparisons, with quadratic cost in the number of regions. The query reader, by contrast, works on the union of accessible members from the covered rows. A sparse directory can reduce query cost while leaving scene preparation expensive. The number of active query–member pairs can also change as training progresses.
 
-<a id="case-contract"></a>
+Shared indexing lets several address reads or two access modes reuse the same query–member work. Each mode still computes its own probabilities. On eligible FP32 CUDA training paths, [fused kernels](src/honf_forward_core/interaction_reused_member_routing/training_kernels.py) combine indexed gathers with arithmetic to reduce temporary tensors and memory traffic. [Execution settings](src/honf_runtime/field_execution.py) control indexing separately for the native and joint stages. Decoder tiles can retain activations for backward or recompute them to save memory. A live-allocation threshold can switch subsequent tiles to recomputation. Set it in bytes or as a fraction of available device memory at launch. It cannot guarantee a peak memory bound for the entire update.
 
-### 10. Case chapter contract
-
-Each case chapter will define its physical problem and units, M/E/C contents, E discretization/support, prescribed-versus-target separation, query cover, observation operators, training objective and outputs. Case-owned additions specify their exact inputs, trainable/frozen components and gradient path. Field fidelity, organized work and physical responses use their own measured quantities.
-
-| Case | Formulation to develop | Current integration |
-| --- | --- | --- |
-| ThermalChannel | Heated modules, geometric E records, operating conditions, fluid/material/interface observations and optional frozen-local port readout. | [Case guide](docs/guides/Case_Relation_Anchored_Training.md), [port integration](Case_ThermalChannel/src/channelthermal/training/thermal_port_response_task.py). |
-| WindFarm | Turbines, three-dimensional E support, inflow/direction conditions and velocity observation roles. | [Case guide](docs/guides/Case_Relation_Anchored_Training.md), [Wind adapter](Case_WindFarm/src/windfarm/content_hypergraph.py). |
-| Electro-thermal | Material/source/boundary patches, operating conditions and coupled output/observation definitions. | [Integration walkthrough](Case_ElectroThermal/docs/COWORKER_HANDOFF.md). |
-
-This revision establishes the core and the case chapter structure. Case-specific laws and results belong in their chapters; a Thermal-only port law or Wind-only background prescription remains case-owned.
-
-The [legacy six-hyperedge definition](docs/architecture/Legacy_Six_Hyperedge_Model.md) preserves the predecessor model mathematics and loading context.
+Compare complete epochs at comparable model ages, including response work, with identical sampling and optimizer settings. Check peak allocated and reserved memory, loss components and actual updates. For a new dataset, start with [the integration and testing guide](SUPPORT.md). The [project overview](README.md) shows example fields, responses and learned organizations. The four [diagram sources](docs/assets/model_explain/README.md) follow the order of this article.

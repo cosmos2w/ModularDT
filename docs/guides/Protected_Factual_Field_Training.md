@@ -2,16 +2,20 @@
 
 One model predicts the physical fields of one scene. To measure a response, call that model on each of two real scenes and subtract corresponding predictions in physical units. For example, two scenes may have the same pipes at two valve settings. Compare head and concentration at shared receivers. Two scenes with different pipes can also be compared at fixed valve setting wherever the physical observations have a common meaning. A missing comparison supplies no target. A measured zero change constrains spurious responses.
 
+For the full path from raw arrays to a resumed fit, see [dataset setup and testing](../../SUPPORT.md). The [executable example](../../tools/example_field_response.py) uses synthetic measurements and needs no case dataset.
+
 ## Start with a native case
 
-Use the case's fresh native HONF recipe, its original training membership, normalization, optimizer, physical objectives, fixed evaluation panels, storage and a new run name. Merge [the shared template](../../configs/examples/protected_factual_response.json) at the top level. Remove historical response objectives. Device choice belongs to the runtime command.
+Use the case's fresh native HONF recipe, training membership, normalization, optimizer, physical objectives, fixed evaluation panels, storage and a new run name. For a flat recipe, merge `field_response_schedule()` at the top level. An existing case schema can merge [the shared fragment](../../configs/examples/protected_factual_response.json) instead and supply the total horizon in its native location. Remove historical response objectives. Device choice belongs to the runtime command.
 
 ```python
 import json
 from pathlib import Path
 
+from honf_runtime.protected_response import field_response_schedule
+
 recipe = json.loads(Path("native_recipe.json").read_text())
-recipe.update(json.loads(Path("configs/examples/protected_factual_response.json").read_text()))
+recipe.update(field_response_schedule(reconstruction_epochs=500, response_epochs=1500))
 Path("field_training.json").write_text(json.dumps(recipe, indent=2))
 ```
 
@@ -21,7 +25,7 @@ python tools/relation_anchored_train.py fit --device "$DEVICE" --recipe field_tr
 python tools/relation_anchored_train.py fit --device "$DEVICE" --recipe "$RUN/configs/resolved_config.json" --output "$RUN" --resume latest --stop-after 2000
 ```
 
-Before fitting, inspect `provider.factual_response`. It lists eligible scenes, pairs and sampling groups, physical field scales and units, effective observations per branch, native membership and planned exposure. Verify the model and labels represent the same physical variables. During fitting the resolved recipe and provider identity travel with the run. Resume restores named AdamW moments, RNG, native and response samplers, averaging, the response cycle position and recent norms. The saved metric definitions own column and loss accumulation order.
+Before fitting, inspect `provider.factual_response`. It lists eligible scenes, pairs and sampling groups, physical field scales and units, effective observations per branch, native membership and planned exposure. Verify the model and labels represent the same physical variables. During fitting the resolved recipe and provider identity travel with the run. To continue beyond the saved horizon, use the same fit command with `--resume latest --extend-horizon --stop-after 5000`. The active response cycle continues, the original learning-rate schedule remains in force and future checkpoint milestones occur every 100 epochs. Later ordinary resumes use the new horizon without the extension flag. Resume restores named AdamW moments, RNG, native and response samplers, averaging, the response cycle position and recent norms. The saved metric definitions own column and loss accumulation order.
 
 ## Add a case without changing the trainer
 
@@ -76,20 +80,20 @@ Thermal compares unchanged geometry and heating under changed operating conditio
 
 The learned organization determines how many members each physical query can read. Measure actual query–member counts and costs at comparable training ages. A later model can read a smaller set even with identical scenes, sampling and decoder code.
 
-Fresh protected fits use shared indexing and fused kernels by default on eligible readers, for both the native prefix and response-active epochs. The public fit command accepts a separate JSON file for training execution. Use the [Wind configuration](../../configs/examples/wind_field_runtime.json) or [Thermal configuration](../../configs/examples/thermal_field_runtime.json) for the measured memory profiles. For example, the following control disables the optimized reader in both stages while keeping Wind's 50% activation retention and 24 GiB live allocation cutoff.
+Fresh protected fits use shared indexing and fused kernels by default on eligible readers, for both the native prefix and response-active epochs. The public fit command accepts a separate JSON file for training execution. Use the [memory-aware configuration](../../configs/examples/memory_aware_field_runtime.json) on either case to base the cutoff on available memory. The [Wind](../../configs/examples/wind_field_runtime.json) and [Thermal](../../configs/examples/thermal_field_runtime.json) files reproduce earlier fixed settings. The following configuration makes every tile eligible below the threshold.
 
 ```json
 {
-  "indexed_native": false,
-  "indexed_response": false,
-  "retention": 0.5,
-  "checkpoint_above_bytes": 25769803776
+  "indexed_native": true,
+  "indexed_response": true,
+  "retention": 1.0,
+  "checkpoint_above_fraction": 0.6
 }
 ```
 
 ```bash
 python tools/relation_anchored_train.py fit --recipe field_training.json --output "$RUN" \
-  --device "$DEVICE" --field-runtime runtime.json --stop-after 100
+  --device "$DEVICE" --field-runtime configs/examples/memory_aware_field_runtime.json --stop-after 100
 python tools/relation_anchored_train.py fit --recipe "$RUN/configs/resolved_config.json" \
   --output "$RUN" --device "$DEVICE" --resume latest --stop-after 2000
 ```
@@ -98,6 +102,8 @@ A fresh launch can also take these hints from `field_runtime` at the top of the 
 
 The [runtime](../../src/honf_runtime/field_execution.py) covers one optimizer update, including the paired work and backward pass. Validation and inference use the ordinary reader. A true indexing flag enables reuse of the sorted query–member addresses across views, single-axis scalar gathers and fused additions and context reads. Automatic eligibility requires a CUDA FP32 anchored reader with width 128 and Triton. Each view retains its own member set, normalization, gate and context. The [paired execution tests](../../tests/test_anchored_training_execution.py) compare both views, gradients, counts, repeated addresses and actual optimizer displacement.
 
-The portable retention default is zero. A value of 1 makes all tiles eligible for retention. At or above the live allocation threshold the next eligible tile uses backward recomputation. Allow room for a complete tile and its backward workspace above this threshold. Peak reserved memory can be substantially higher.
+The portable default recomputes decoder tiles during backward. With the example above, the launcher counts free CUDA memory plus this process's reserved blocks, capped at its allocator allowance. It resolves 60% of that budget to a byte threshold once per launch, including on resume after a device change. CPU uses recomputation for a fractional cutoff. Set either `checkpoint_above_fraction` or `checkpoint_above_bytes`. The launch record contains both the requested policy and the resolved values.
+
+At or above the threshold of live allocations, the next eligible tile switches to backward recomputation. A tile can cross the threshold. Leave room for its workspace, allocator reservations and validation. Set either indexing flag to false to disable the optimized read in that stage.
 
 For a new workload, replay the same state with the same sampled observations on one device. Verify FP32 component losses and optimizer displacement, complete-epoch time, peak reservation, then save and resume in a new process. Compare early dense and mature sparse work separately. Record changes to execution in segment runtime files and preserve prior segment records.

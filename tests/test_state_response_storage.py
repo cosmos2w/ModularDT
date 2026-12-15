@@ -12,6 +12,42 @@ from honf_runtime import state_response_storage as storage
 MIB = 1024 ** 2
 
 
+def test_portable_field_storage_checks_placement_and_limits_without_workspace(tmp_path, monkeypatch):
+    def forbid_workspace():
+        pytest.fail("Portable preflight attempted to change the managed workspace.")
+
+    monkeypatch.setattr(storage.storage_policy, '_ensure_workspace_storage_bindings', forbid_workspace)
+    root = tmp_path / "experiments"
+    target = root / "new_run"
+    limits = dict(mode="portable", output_root=str(root), max_output_bytes=256 * MIB,
+                  max_peak_temporary_bytes=64 * MIB, minimum_free_headroom_bytes=0)
+    model = torch.nn.Linear(1, 1)
+
+    def check(output=target, **overrides):
+        recipe = dict(training_profile="field_response", storage={**limits, **overrides})
+        return storage.prepare_state_response_storage(recipe, output, model, completed_epoch=0,
+                                                      stop_after=2, checkpoint_epochs=(1, 2))
+
+    result = check()
+    assert result["workspace_bindings"] == {} and result["output_volume_path"] == str(tmp_path)
+    assert not root.exists()
+    with pytest.raises(RuntimeError, match="output budget"):
+        check(max_output_bytes=1)
+    with pytest.raises(RuntimeError, match="temporary space"):
+        check(max_peak_temporary_bytes=1)
+    with pytest.raises(RuntimeError, match="headroom"):
+        check(minimum_free_headroom_bytes=2**63)
+    with pytest.raises(ValueError, match="alias"):
+        check(formal_forward_run_alias=True)
+    with pytest.raises(ValueError, match="storage.mode"):
+        check(mode="unsupported")
+    root.mkdir()
+    target.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="inside"):
+        check(target / "outside")
+    assert not (tmp_path / "outside").exists()
+
+
 @pytest.fixture
 def preflight(tmp_path, monkeypatch):
     data2 = tmp_path / 'data2'

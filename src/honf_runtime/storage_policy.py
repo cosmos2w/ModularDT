@@ -1,4 +1,4 @@
-"""Case-neutral DATA2 binding, byte budgets and checkpoint storage estimates."""
+"""Output volumes, byte budgets and checkpoint storage estimates."""
 from __future__ import annotations
 
 import os
@@ -101,37 +101,42 @@ def _tree_bytes(root: Path) -> int:
 
 def verify_storage(config: Mapping[str, Any], *, output: str | Path | None = None,
                    estimated_bytes: int = 0, peak_temporary_bytes: int = 0,
-                   tree_bytes=None) -> dict[str, Any]:
-    """Verify configurable /data2 output, total budget and free-space headroom."""
-    data2 = Path("/data2")
-    if not data2.is_dir() or not os.path.ismount(data2):
+                   tree_bytes=None, portable_volume: Path | None = None) -> dict[str, Any]:
+    """Account for output and atomic-save space on the requested filesystem.
+
+    Managed runs keep their mounted DATA2 contract. A portable caller supplies
+    the existing ancestor of its configured output root after verifying placement.
+    """
+    volume = portable_volume or Path("/data2")
+    if portable_volume is None and (not volume.is_dir() or not os.path.ismount(volume)):
         raise RuntimeError("/data2 is not mounted; refusing to write research artifacts.")
     storage = config["storage"]
     root = Path(storage["output_root"]).expanduser().resolve(strict=False)
-    data2_stat = data2.stat()
+    device = volume.stat().st_dev
     parent = root
     while not parent.exists() and parent != parent.parent:
         parent = parent.parent
-    if parent.stat().st_dev != data2_stat.st_dev:
-        raise RuntimeError("Configured research root does not resolve to the mounted /data2 filesystem.")
+    if parent.stat().st_dev != device:
+        raise RuntimeError(f"Configured output root does not resolve to the filesystem at {volume}.")
     if output is not None:
         resolved_output = Path(output).expanduser().resolve(strict=False)
         try:
             resolved_output.relative_to(root)
         except ValueError as error:
             raise ValueError(f"Run output must be inside {root}.") from error
-    usage = os.statvfs(data2)
+    usage = os.statvfs(volume)
     free_bytes = int(usage.f_bavail * usage.f_frsize)
     headroom = int(storage["minimum_free_headroom_bytes"])
     if free_bytes - int(estimated_bytes) < headroom:
-        raise RuntimeError("The requested run would breach configured /data2 free-space headroom.")
+        raise RuntimeError(f"The requested run would breach configured free-space headroom at {volume}.")
     tree_bytes = tree_bytes or _tree_bytes
     current_bytes = tree_bytes(root) if root.exists() else 0
     related_bytes = 0
     for raw in storage.get("related_output_roots", ()):
         related = Path(raw).expanduser().resolve(strict=True)
-        if not related.is_relative_to(data2.resolve()) or related.stat().st_dev != data2_stat.st_dev:
-            raise RuntimeError("Related research evidence must remain on the mounted /data2 filesystem.")
+        if (related.stat().st_dev != device
+                or (portable_volume is None and not related.is_relative_to(volume.resolve()))):
+            raise RuntimeError(f"Related evidence must remain on the filesystem at {volume}.")
         if related == root or related.is_relative_to(root) or root.is_relative_to(related):
             raise ValueError("Related evidence roots must not overlap the scientific run root.")
         related_bytes += tree_bytes(related)
@@ -146,9 +151,9 @@ def verify_storage(config: Mapping[str, Any], *, output: str | Path | None = Non
     if int(peak_temporary_bytes) > peak_limit:
         raise RuntimeError("Estimated peak temporary space exceeds the configured maximum.")
     return {
-        "data2_mount": str(data2.resolve()),
+        ("data2_mount" if portable_volume is None else "output_volume_path"): str(volume.resolve()),
         "output_root": str(root),
-        "filesystem_device": int(data2_stat.st_dev),
+        "filesystem_device": int(device),
         "free_bytes_before": free_bytes,
         "output_bytes_before": current_bytes,
         "related_evidence_bytes_before": related_bytes,
@@ -168,6 +173,6 @@ def _prepare_storage(config: Mapping[str, Any], output: Path, *, estimated_bytes
     )
     if snapshot["free_bytes_before"] - estimated_bytes - peak_temporary_bytes < snapshot[
             "minimum_free_headroom_bytes"]:
-        raise RuntimeError("Contextual-frontier output plus atomic-save space would breach DATA2 headroom.")
+        raise RuntimeError("Output plus atomic-save space would breach free-space headroom.")
     snapshot["workspace_bindings"] = dict(bindings or {})
     return snapshot
