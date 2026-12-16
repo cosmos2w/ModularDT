@@ -90,6 +90,9 @@ def score_paths(paths, groups, references, horizon, *, training):
         terminal=np.mean([p.task for p in paths]),
     )
     if not training:
+        if pairs:
+            raise ValueError("Held validation must contain independent, unpaired public keys")
+        del terms["pair"]
         return terms, None, {}
     baseline = _baselines(paths, references, pairs, horizon)
     advantages = credit.reshape(-1, 1) - baseline

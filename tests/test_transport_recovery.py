@@ -112,3 +112,20 @@ def qualify(root, source_flags, device):
 def test_transport_public_recovery():
     config = json.loads(Path(os.environ["HONF_TRANSPORT_QUALIFICATION"]).read_text())
     qualify(Path(config["root"]), config["source_flags"], config["device"])
+
+
+def test_validation_has_only_the_realized_and_distribution_costs():
+    from types import SimpleNamespace
+
+    from channelthermal.inverse.transport_training import score_paths
+    from honf_inverse_core.assembly.transport_objective import Reference
+    from honf_inverse_core.assembly.transport_recording import total
+
+    paths = [SimpleNamespace(cost=4., task=4., passed=False, initial_pass=False, failure="failed",
+                             states=[], motion=lambda _: 0.)] * 2
+    terms, _, _ = score_paths(paths, [SimpleNamespace(pair_id=None)],
+                              [Reference((), np.array([]), 0, 1., 1.)], 4, training=False)
+    definition = definitions()
+    terms.update(epoch=100, age=100, total=total(terms, definition, validation=True))
+    assert terms["total"] == 4.
+    assert set(terms) == {col["name"] for col in definition["validation_columns"]}
