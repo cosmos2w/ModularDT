@@ -149,6 +149,7 @@ class PreparedThermalContentHypergraph:
     ntheta: int
     scene_key: Any
     affine_query: PreparedAffineQuery | None = None
+    centered_field_only: bool = False
 
 
 class ThermalContentHypergraphAdapter(nn.Module):
@@ -405,6 +406,7 @@ class ThermalContentHypergraphAdapter(nn.Module):
         local_query_points: torch.Tensor | None,
         ntheta: int,
         field_only: bool = False,
+        centered_field_only: bool = False,
     ) -> tuple[QueryBatch, NativeGridUnion, dict[str, NativeStencil], torch.Tensor, NativeCurlReadStencil,
                torch.Tensor, torch.Tensor, torch.Tensor, dict[str, tuple[int, ...]]]:
         if type(ntheta) is not int or ntheta not in (THERMAL_CONTENT_SURFACE_POINTS, THERMAL_CONTENT_NATIVE_THETA_COUNT):
@@ -451,7 +453,12 @@ class ThermalContentHypergraphAdapter(nn.Module):
             centers, present, radius, lengths, nx=self.nx, ny=self.ny
         )
         curl_xy = fluid_xy
-        if field_only:
+        if centered_field_only:
+            fluid_stencil = stencils["fluid"]
+            if (not field_only or fluid_xy.requires_grad or not bool(fluid_stencil.valid.all())
+                    or not bool((fluid_stencil.weights[..., 0] == 1).all())):
+                raise ValueError("Centered field extraction needs fixed, valid native cell centres.")
+        elif field_only:
             # Compute curl at each interpolation corner, then interpolate the
             # physical field back to the original (possibly off-centre) point.
             corners = stencils['fluid'].indices
@@ -590,6 +597,7 @@ class ThermalContentHypergraphAdapter(nn.Module):
         context_message_removal: Mapping[str, Any] | None = None,
         capture_context_trace: bool = False,
         field_only: bool = False,
+        centered_field_only: bool = False,
     ) -> PreparedThermalContentHypergraph:
         """Prepare one shared edge bank and union for all native output roles."""
         scene_batch = self.scene_batch(structure, scene_key=scene_key)
@@ -609,7 +617,9 @@ class ThermalContentHypergraphAdapter(nn.Module):
             organization = (self.core.prepare(scene_batch, **options) if forced_frontier is None else
                             self.core.prepare(scene_batch, forced_frontier=forced_frontier, **options))
         (query, union, stencils, solid_mask, curl_stencil, lengths, delta,
-         conductivity, role_shapes) = self._query_union(scene_batch, fluid_xy, local_query_points, ntheta, field_only)
+         conductivity, role_shapes) = self._query_union(
+            scene_batch, fluid_xy, local_query_points, ntheta, field_only, centered_field_only,
+        )
         if getattr(self.core, "locator_mode", None) is not None:
             if query.anchor_indices is None or query.anchor_weights is None:
                 raise ValueError("Anchored Thermal preparation omitted its E coverage carrier.")
@@ -649,6 +659,7 @@ class ThermalContentHypergraphAdapter(nn.Module):
             role_shapes=role_shapes,
             ntheta=ntheta,
             scene_key=scene_key,
+            centered_field_only=centered_field_only,
         )
 
     def validate_prepared(
@@ -710,7 +721,7 @@ class ThermalContentHypergraphAdapter(nn.Module):
             mean = self.field_mean.to(device=flow_normalized.device, dtype=flow_normalized.dtype)
             std = self.field_std.to(device=flow_normalized.device, dtype=flow_normalized.dtype)
             fluid_flow = physical_uvp_native_curl(flow_normalized, prepared.curl_stencil, mean, std)
-            if "surface" not in prepared.stencils:
+            if "surface" not in prepared.stencils and not prepared.centered_field_only:
                 stencil = prepared.stencils['fluid']
                 fluid_flow = (fluid_flow.reshape(*stencil.weights.shape, 4)
                               * stencil.weights.to(fluid_flow)[..., None]).sum(-2)

@@ -44,17 +44,8 @@ class NativeThermalDesign:
     ny: int
 
 
-def build_native_design(config: Mapping[str, Any], case_id: str, *,
-                        member_ids: Sequence[str] | None = None,
-                        device: torch.device | str = "cpu") -> NativeThermalDesign:
-    """Build from physical configuration alone, without opening field values.
-
-    Raster ownership follows the source generator's FP64 grid, inclusive disk
-    boundary and last-member-wins ordering. Neural coordinates are cast only
-    afterwards. Attached receiver coordinates follow each current member.
-    """
+def _native_layout(config):
     domain, layout = config["domain"], config["layout"]
-    flow, thermal, local = config["flow"], config["thermal"], config["local_module"]
     nx, ny = int(domain["nx"]), int(domain["ny"])
     lx, ly, radius = (float(domain[k]) for k in ("lx", "ly", "module_radius"))
     centers = np.asarray(layout["centers"], dtype=np.float64)
@@ -64,6 +55,62 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
             or heat.shape != (len(centers),) or not np.isfinite(centers).all() or not np.isfinite(heat).all()
             or int(layout["num_modules"]) != len(centers)):
         raise ValueError("Invalid prescribed Thermal grid, original-member geometry, or controls.")
+    return nx, ny, lx, ly, radius, centers
+
+
+def _native_input_arrays(config, centers, lengths, radius, *, slots):
+    flow, thermal = config["flow"], config["thermal"]
+    nu = flow.get("nu")
+    if nu is None:
+        nu = float(flow.get("viscosity_scale", 1.0)) * float(flow["u_in"]) * 2.0 * radius / max(float(flow["re"]), 1e-12)
+    material_params = [nu, *(thermal[k] for k in ("solid_alpha", "fluid_alpha", "solid_k", "fluid_k")), radius]
+    if not np.isfinite(np.asarray(material_params, dtype=np.float64)).all() or min(map(float, material_params)) <= 0:
+        raise ValueError("Native Thermal material coefficients must be positive and finite.")
+    if slots < len(centers):
+        raise ValueError("Native Thermal inputs need one slot for every prescribed member.")
+    present = np.zeros(slots, dtype=np.float32)
+    present[:len(centers)] = 1
+    raster = prescribed_patch_inputs(config, present)
+    structure = {
+        "module_centers": raster["raster_module_centers"].astype(np.float32),
+        "module_present": present,
+        "material_params": np.asarray(material_params, dtype=np.float32),
+        "re": np.asarray([flow["re"]], dtype=np.float32),
+        "u_in": np.asarray([flow["u_in"]], dtype=np.float32),
+        "domain_length_x": np.asarray([lengths[0]], dtype=np.float32),
+        "domain_length_y": np.asarray([lengths[1]], dtype=np.float32),
+        "t_in": np.asarray([thermal["t_in"]], dtype=np.float32),
+        "t_wall": np.asarray([thermal["t_wall"]], dtype=np.float32),
+        **raster,
+    }
+    return structure, raster["raster_heat_powers"].astype(np.float32)
+
+
+def _disk_contains(x, y, cx, cy, radius):
+    return np.hypot(x - cx, y - cy) <= radius
+
+
+def build_native_field_inputs(config: Mapping[str, Any], fluid_xy_source: np.ndarray, *, slots: int):
+    """Build the same prescribed inputs for a fixed subset of fluid receivers."""
+    _, _, lx, ly, radius, centers = _native_layout(config)
+    x, y = np.asarray(fluid_xy_source, dtype=np.float64).T
+    cx, cy = centers.T
+    fluid = ~_disk_contains(x[:, None], y[:, None], cx, cy, radius).any(-1)
+    structure, thermal_input = _native_input_arrays(config, centers, (lx, ly), radius, slots=slots)
+    return structure, thermal_input, fluid
+
+
+def build_native_design(config: Mapping[str, Any], case_id: str, *,
+                        member_ids: Sequence[str] | None = None,
+                        device: torch.device | str = "cpu") -> NativeThermalDesign:
+    """Build from physical configuration alone, without opening field values.
+
+    Raster ownership follows the source generator's FP64 grid, inclusive disk
+    boundary and last-member-wins ordering. Neural coordinates are cast only
+    afterwards. Attached receiver coordinates follow each current member.
+    """
+    nx, ny, lx, ly, radius, centers = _native_layout(config)
+    local = config["local_module"]
     case_id = str(case_id)
     if not case_id:
         raise ValueError("A case ID is required to preserve attached receiver identities.")
@@ -82,7 +129,7 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
     xx, yy = np.meshgrid(x, y)
     owner = np.full((ny, nx), -1, dtype=np.int32)
     for slot, (cx, cy) in enumerate(centers):
-        owner[np.hypot(xx - cx, yy - cy) <= radius] = slot
+        owner[_disk_contains(xx, yy, cx, cy, radius)] = slot
     fluid_xy = np.stack((xx.ravel(), yy.ravel()), axis=-1)
 
     axis = np.linspace(-1.0, 1.0, local_size, dtype=np.float64)
@@ -102,26 +149,12 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
         return ((xy[..., 0] >= 0.5 * lx / nx) & (xy[..., 0] <= lx - 0.5 * lx / nx)
                 & (xy[..., 1] >= 0.5 * ly / ny) & (xy[..., 1] <= ly - 0.5 * ly / ny))
 
-    nu = flow.get("nu")
-    if nu is None:
-        nu = float(flow.get("viscosity_scale", 1.0)) * float(flow["u_in"]) * 2.0 * radius / max(float(flow["re"]), 1e-12)
-    material_params = [nu, *(thermal[k] for k in ("solid_alpha", "fluid_alpha", "solid_k", "fluid_k")), radius]
-    if not np.isfinite(np.asarray(material_params, dtype=np.float64)).all() or min(map(float, material_params)) <= 0:
-        raise ValueError("Native Thermal material coefficients must be positive and finite.")
-    present = np.ones(len(centers), dtype=np.float32)
-    tensor = lambda v: torch.as_tensor(v, dtype=torch.float32, device=device)[None]
-    structure = {
-        "module_centers": tensor(centers), "module_present": tensor(present),
-        "material_params": tensor(material_params), "re": tensor([flow["re"]]),
-        "u_in": tensor([flow["u_in"]]), "domain_length_x": tensor([lx]),
-        "domain_length_y": tensor([ly]), "t_in": tensor([thermal["t_in"]]),
-        "t_wall": tensor([thermal["t_wall"]]),
-        **{key: torch.as_tensor(value, device=device)[None]
-           for key, value in prescribed_patch_inputs(config, present).items()},
-    }
+    arrays, thermal_input = _native_input_arrays(config, centers, (lx, ly), radius, slots=len(centers))
+    tensor = lambda v: torch.as_tensor(v, device=device)[None]
+    structure = {key: tensor(array) for key, array in arrays.items()}
     return NativeThermalDesign(
-        case_id=case_id, member_ids=ids, structure=structure, heat=tensor(heat),
-        fluid_xy=tensor(fluid_xy), local_query_points=tensor(_local_disk_query_points(disk)),
+        case_id=case_id, member_ids=ids, structure=structure, heat=tensor(thermal_input),
+        fluid_xy=tensor(fluid_xy.astype(np.float32)), local_query_points=tensor(_local_disk_query_points(disk)),
         module_id_grid=owner, fluid_xy_source=fluid_xy, surface_xy_source=surface,
         outside_xy_source=outside, material_xy_source=material,
         fluid_ids=tuple(f"grid:{j}:{i}" for j in range(ny) for i in range(nx)),
@@ -201,5 +234,5 @@ def _score_native_roles(design, prepared, native, tau):
             "native": native, "prepared": prepared}
 
 
-__all__ = ["NativeThermalDesign", "build_native_design", "prepare_native_design",
+__all__ = ["NativeThermalDesign", "build_native_design", "build_native_field_inputs", "prepare_native_design",
            "score_native_design", "score_native_design_field"]
