@@ -279,7 +279,7 @@ class TransportProvider:
     def save_actions(self, run, epoch):
         """Retain all sampled decisions separately from checkpoints and scalar histories."""
         target = run / "metrics/actions" / f"epoch_{epoch:04d}.npz"
-        target.parent.mkdir(exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         paths = [p for _, p in self.examples]
         shape = len(paths), len(paths[0].noise), max(p.request.count for p in paths), len(SPAN)
         arrays = {key: np.full(shape, np.nan, np.float32) for key in ("mean", "sample")}

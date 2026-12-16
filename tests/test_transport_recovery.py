@@ -134,3 +134,22 @@ def test_validation_has_only_the_realized_and_distribution_costs():
     terms.update(epoch=100, age=100, total=total(terms, definition, validation=True))
     assert terms["total"] == 4.0
     assert set(terms) == {col["name"] for col in definition["validation_columns"]}
+
+
+def test_actions_on_first_record_before_scalar_history(tmp_path):
+    from types import SimpleNamespace
+
+    from channelthermal.inverse.transport_training import TransportProvider
+
+    members = np.arange(6).reshape(2, 3)
+    action = SimpleNamespace(mean=members, sample=members + 1)
+    state = SimpleNamespace(members=members, stage=0, observation=SimpleNamespace(work={"native_union_rows": 160}))
+    path = SimpleNamespace(request=SimpleNamespace(count=2), states=[state], actions=[action], noise=np.zeros((4, 2, 3)),
+                           failure="failed_at_next_read")
+    provider = SimpleNamespace(examples=[("pair_key", path)])
+    TransportProvider.save_actions(provider, tmp_path, 1)
+    with np.load(tmp_path / "metrics/actions/epoch_0001.npz") as history:
+        np.testing.assert_array_equal(history["states"][0, 0], members)
+        np.testing.assert_array_equal(history["sample"][0, 0], action.sample)
+        assert np.isnan(history["states"][0, 1]).all()
+        assert history["native_union_rows"].sum() == 160
