@@ -6,6 +6,7 @@ import json
 import numpy as np
 import pytest
 from channelthermal.inverse.transport_metrics import (
+    _cluster_intervals,
     compare_assessment,
     load_assessment_records,
     summarize_assessment,
@@ -182,3 +183,16 @@ def test_operational_summary_uses_only_scheduled_directions(panels):
     assert budget["primary"]["scheduled_requests"] == budget["primary"]["hits"] == 39
     assert budget["magnitude"]["scheduled_requests"] == 132
     assert "ensembles" not in method
+
+
+def test_equal_geometry_means_keep_linked_owners_together_in_bootstrap():
+    rows = [
+        {"cluster": "0138", "held_groups": ("0138", "0140"), "candidate_passed": True, "reference_passed": False},
+        {"cluster": "0138", "held_groups": ("0138",), "candidate_passed": False, "reference_passed": True},
+        {"cluster": "0048", "held_groups": ("0048",), "candidate_passed": False, "reference_passed": False},
+    ]
+    result = _cluster_intervals(rows)
+    assert result["clusters"] == 2 and result["weighting_units"] == 3
+    assert result["request_weighted_rate_difference"] == 0
+    assert result["geometry_weighted_rate_difference"] == pytest.approx(1 / 3)
+    assert result["geometry_weighted_95_percentile_interval"] == pytest.approx([0, 0.5])

@@ -232,6 +232,7 @@ def _pairs_summary(panels, indexed, pairs, sides):
             {
                 "unit_id": f"{left_id}/{right_id}",
                 "cluster": pair["cluster"],
+                "held_groups": pair["held_groups"],
                 "stencil": pair["stencil"],
                 "fit_stratum": fit_stratum,
                 "complete": left["complete"] and right["complete"],
@@ -679,14 +680,26 @@ def _cluster_intervals(details):
         return None
     sizes = np.array([len(rows) for rows in groups.values()], dtype=float)
     differences = np.array([_flips(rows)["net"] for rows in groups.values()], dtype=float)
-    means = differences / sizes
+    # Shared reversal labels connect geometries for resampling. Within each
+    # component give each represented geometry one vote, even if it has fewer labels.
+    geometry_totals, geometry_counts = [], []
+    for cluster, rows in groups.items():
+        by_owner = defaultdict(list)
+        for row in rows:
+            for owner in row.get("held_groups") or (cluster,):
+                by_owner[owner].append(row)
+        geometry_totals.append(sum(_flips(items)["net"] / len(items) for items in by_owner.values()))
+        geometry_counts.append(len(by_owner))
+    totals = np.array(geometry_totals)
+    counts = np.array(geometry_counts)
     request_weighted = differences.sum() / sizes.sum()
-    geometry_weighted = means.mean()
+    geometry_weighted = totals.sum() / counts.sum()
     take = np.random.default_rng(EVALUATION_SEED).integers(len(sizes), size=(2000, len(sizes)))
     request_samples = differences[take].sum(axis=1) / sizes[take].sum(axis=1)
-    geometry_samples = means[take].mean(axis=1)
+    geometry_samples = totals[take].sum(axis=1) / counts[take].sum(axis=1)
     return {
         "clusters": len(groups),
+        "weighting_units": int(counts.sum()),
         "public_request_or_pair_clusters": sum(key.startswith("public_") for key in groups),
         "replicates": len(take),
         "seed": EVALUATION_SEED,
@@ -730,6 +743,7 @@ def compare_assessment(
             {
                 "unit_id": left["unit_id"],
                 "cluster": cluster,
+                "held_groups": left.get("held_groups"),
                 "fit_stratum": left.get("fit_stratum"),
                 "stencil": left.get("stencil"),
                 "candidate_passed": left["passed"],
