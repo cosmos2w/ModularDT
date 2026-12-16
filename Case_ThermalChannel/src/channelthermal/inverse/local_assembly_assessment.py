@@ -15,10 +15,9 @@ from scipy.optimize import linear_sum_assignment
 from honf_inverse_core.assembly.local_sampling import sample_local
 
 from ..native_design import build_native_design, score_native_design
-from .assembly_bank import FIELD_CHANNELS, MEMBER_HIGH, MEMBER_LOW
-from .assembly_evaluation import Evaluator, _PUBLIC_FIELDS
-from .local_assembly import BaseSamplingError, SUPPORT_REDUCTIONS, thermal_geometry
-
+from .assembly_bank import FIELD_CHANNELS, MEMBER_HIGH, MEMBER_LOW, MIN_CENTER_DISTANCE
+from .assembly_evaluation import _PUBLIC_FIELDS, Evaluator
+from .local_assembly import SUPPORT_REDUCTIONS, BaseSamplingError, thermal_geometry
 
 EVALUATION_SEED = 20261220
 FIELD_UNITS = ("dataset velocity", "dataset velocity", "dataset pressure", "dataset vorticity", "dataset temperature")
@@ -58,7 +57,7 @@ def _physical_state(compiler, members, fields, request) -> dict:
             observed[location, channel] = True
             values[location, channel] = term.value
     return {
-        "members": _numbers(_cpu(compiler.scales.decode_members(members[:request.count]))),
+        "members": _numbers(_cpu(compiler.scales.decode_members(members[: request.count]))),
         "field_hypothesis": _numbers(values),
         "free_field_hypothesis": _numbers(np.where(observed, np.nan, values)),
         "observed_values": _numbers(np.where(observed, values, np.nan)),
@@ -66,7 +65,10 @@ def _physical_state(compiler, members, fields, request) -> dict:
 
 
 def _exchange_frame(frame, count, *, full_vectors: bool = False) -> dict:
-    result = {"time": float(frame.time[0]), "member_velocity": _numbers(_cpu(frame.prediction.member_velocity[0, :count]))}
+    result = {
+        "time": float(frame.time[0]),
+        "member_velocity": _numbers(_cpu(frame.prediction.member_velocity[0, :count])),
+    }
     result["blocks"] = []
     for block in frame.prediction.blocks:
         contribution = _cpu(block.signed_contribution[0, :, :count])
@@ -85,8 +87,9 @@ def _exchange_frame(frame, count, *, full_vectors: bool = False) -> dict:
 
 
 @torch.inference_mode()
-def record_public_draw(compiler, request, model, seed, *, device="cpu", intervene=False,
-                       capture_trajectory=False, capture_mechanism=False):
+def record_public_draw(
+    compiler, request, model, seed, *, device="cpu", intervene=False, capture_trajectory=False, capture_mechanism=False
+):
     """Sample one parsed public request without a provider, reference or evaluator."""
     device = torch.device(device)
     public = compiler.compile([request])
@@ -96,33 +99,52 @@ def record_public_draw(compiler, request, model, seed, *, device="cpu", interven
     try:
         initial, (trials,) = compiler.draw_initial([request], [generator], public=public)
     except BaseSamplingError as exc:
-        return {**result, "status": "base_exhausted", "base_trials": asdict(exc.trials),
-                "base_seconds": perf_counter() - base_seconds}
+        return {
+            **result,
+            "status": "base_exhausted",
+            "base_trials": asdict(exc.trials),
+            "base_seconds": perf_counter() - base_seconds,
+        }
     base_seconds = perf_counter() - base_seconds
     base = _physical_state(compiler, initial.members[0], initial.fields[0], request)
-    rounded = {"base_members_encoded": _numbers(_cpu(initial.members[0, :request.count])),
-               "base_fields_encoded": _numbers(_cpu(initial.fields[0]))}
-    result.update(**rounded, status="recorded", base=base, base_trials=asdict(trials), base_seconds=base_seconds,
-                  observed=_cpu(public.observed[0]).tolist())
+    rounded = {
+        "base_members_encoded": _numbers(_cpu(initial.members[0, : request.count])),
+        "base_fields_encoded": _numbers(_cpu(initial.fields[0])),
+    }
+    result.update(
+        **rounded,
+        status="recorded",
+        base=base,
+        base_trials=asdict(trials),
+        base_seconds=base_seconds,
+        observed=_cpu(public.observed[0]).tolist(),
+    )
     if model is None:
         return {**result, **base}
 
     started = perf_counter()
-    sample = sample_local(model, public.to(device), initial.to(device), intervene=intervene,
-                          capture=capture_trajectory or capture_mechanism)
+    sample = sample_local(
+        model,
+        public.to(device),
+        initial.to(device),
+        intervene=intervene,
+        capture=capture_trajectory or capture_mechanism,
+    )
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     result["generation_seconds"] = perf_counter() - started
     result.update(_physical_state(compiler, sample.members[0], sample.fields[0], request))
     if capture_trajectory:
         middle = sample.frames[len(sample.frames) // 2]
-        result["middle"] = {"time": float(middle.time[0]),
-                            **_physical_state(compiler, middle.members[0], middle.fields[0], request)}
+        result["middle"] = {
+            "time": float(middle.time[0]),
+            **_physical_state(compiler, middle.members[0], middle.fields[0], request),
+        }
         result["first_exchange"] = _exchange_frame(sample.frames[0], request.count, full_vectors=True)
     if capture_mechanism:
         intervention = sample.frames[-2]
         result["intervention_exchange"] = _exchange_frame(intervention, request.count)
-        result["pre_intervention_members"] = _numbers(_cpu(intervention.members[0, :request.count]))
+        result["pre_intervention_members"] = _numbers(_cpu(intervention.members[0, : request.count]))
         result["pre_intervention_fields"] = _numbers(_cpu(intervention.fields[0]))
     return result
 
@@ -132,10 +154,16 @@ def generate_public_draws(source: Path, compiler, model, *, device="cpu"):
     for prompt in read_records(source):
         request = compiler.parse(prompt["request"])
         seed = np.random.SeedSequence(prompt["seed_entropy"])
-        recorded = record_public_draw(compiler, request, model, seed, device=device,
-                                      intervene=prompt["variant"] == "mixed_assignment",
-                                      capture_trajectory=prompt["capture_trajectory"],
-                                      capture_mechanism=prompt["capture_mechanism"])
+        recorded = record_public_draw(
+            compiler,
+            request,
+            model,
+            seed,
+            device=device,
+            intervene=prompt["variant"] == "mixed_assignment",
+            capture_trajectory=prompt["capture_trajectory"],
+            capture_mechanism=prompt["capture_mechanism"],
+        )
         yield {**prompt, **recorded}
 
 
@@ -161,8 +189,11 @@ def design_distance(left, right) -> dict | None:
 
 def nearest_factual(request, members, fit_states) -> dict:
     compatible = [state for state in fit_states if state.re == request.re and len(state.members) == request.count]
-    comparisons = [dict(case_id=state.case_id, **distance) for state in compatible
-                   if (distance := design_distance(members, state.members)) is not None]
+    comparisons = [
+        dict(case_id=state.case_id, **distance)
+        for state in compatible
+        if (distance := design_distance(members, state.members)) is not None
+    ]
     nearest_position = min(comparisons, key=lambda row: row["position_rms"], default=None)
     nearest_joint = min(comparisons, key=lambda row: np.hypot(row["position_rms"], row["attribute_rms"]), default=None)
     return {
@@ -172,10 +203,12 @@ def nearest_factual(request, members, fit_states) -> dict:
         "exact_layout_case_ids": [row["case_id"] for row in comparisons if row["position_exact"]],
         "exact_state_case_ids": [row["case_id"] for row in comparisons if row["state_exact"]],
         "fp32_state_case_ids": [row["case_id"] for row in comparisons if row["equal_at_fp32"]],
-        "near_1pct_case_ids": [row["case_id"] for row in comparisons
-                              if max(row["position_rms"], row["attribute_rms"]) <= .01],
-        "near_5pct_case_ids": [row["case_id"] for row in comparisons
-                              if max(row["position_rms"], row["attribute_rms"]) <= .05],
+        "near_1pct_case_ids": [
+            row["case_id"] for row in comparisons if max(row["position_rms"], row["attribute_rms"]) <= 0.01
+        ],
+        "near_5pct_case_ids": [
+            row["case_id"] for row in comparisons if max(row["position_rms"], row["attribute_rms"]) <= 0.05
+        ],
     }
 
 
@@ -187,7 +220,9 @@ def _errors(prediction, truth, valid, names=FIELD_CHANNELS) -> dict:
         squared_error = float(np.square(observed.astype(np.float64) - target).sum())
         squared_truth = float(np.square(target.astype(np.float64)).sum())
         result[name] = {
-            "valid": int(usable.sum()), "sum_squared_error": squared_error, "sum_squared_reference": squared_truth,
+            "valid": int(usable.sum()),
+            "sum_squared_error": squared_error,
+            "sum_squared_reference": squared_truth,
             "rmse": float(np.sqrt(squared_error / usable.sum())) if usable.any() else None,
             "relative_l2": float(np.sqrt(squared_error / squared_truth)) if squared_truth else None,
         }
@@ -196,8 +231,13 @@ def _errors(prediction, truth, valid, names=FIELD_CHANNELS) -> dict:
 
 def _term_scores(provider, request, fields, valid, reductions) -> list[dict]:
     compiler = provider.compiler
-    scores = compiler.score_terms(request, np.asarray(fields, dtype=np.float64), np.asarray(valid, dtype=bool), reductions,
-                                  iqrs=[provider.term_iqr(term) for term in request.terms])
+    scores = compiler.score_terms(
+        request,
+        np.asarray(fields, dtype=np.float64),
+        np.asarray(valid, dtype=bool),
+        reductions,
+        iqrs=[provider.term_iqr(term) for term in request.terms],
+    )
     for term, score in zip(request.terms, scores, strict=True):
         score["channel"] = term.channel
         score["reducer"] = term.reducer
@@ -226,8 +266,9 @@ def _geometry_support(native, compiler) -> tuple[dict, dict]:
 def _reduction_values(coverage, minimum, masks, fluid_fields, material_values, material_mask):
     results = {}
     for key, (reducer, channel, supports) in SUPPORT_REDUCTIONS.items():
-        if any(support.kind == "fluid_rectangle" and coverage[support.name]["fraction"] < minimum
-               for support in supports):
+        if any(
+            support.kind == "fluid_rectangle" and coverage[support.name]["fraction"] < minimum for support in supports
+        ):
             results[key] = None
             continue
         if any(support.kind == "material" for support in supports):
@@ -267,13 +308,22 @@ class LocalNativeAssessment:
         cells = compiler.cell_indices
         eligible = np.broadcast_to(design.fluid_valid[cells, None], (len(cells), len(FIELD_CHANNELS)))
         minimum = compiler.metadata["minimum_requested_rectangle_fluid_fraction"]
-        missing = sorted({
-            support.name for request in requests for term in request.terms for support in term.supports
-            if not coverage[support.name]["valid"]
-            or (support.kind == "fluid_rectangle" and coverage[support.name]["fraction"] < minimum)
-        })
-        times = {"native_build_and_support": perf_counter() - started, "native_replay": 0.0,
-                 "measurements": 0.0, "restore": 0.0}
+        missing = sorted(
+            {
+                support.name
+                for request in requests
+                for term in request.terms
+                for support in term.supports
+                if not coverage[support.name]["valid"]
+                or (support.kind == "fluid_rectangle" and coverage[support.name]["fraction"] < minimum)
+            }
+        )
+        times = {
+            "native_build_and_support": perf_counter() - started,
+            "native_replay": 0.0,
+            "measurements": 0.0,
+            "restore": 0.0,
+        }
         if missing:
             return {"coverage": coverage, "missing_support": missing, "timing_seconds": times, "work": {}}, None
 
@@ -298,11 +348,20 @@ class LocalNativeAssessment:
         reductions = _reduction_values(coverage, minimum, rectangles, fluid_values, material_values, material_mask)
         public_fields = fluid_values[cells]
         public_valid = eligible & replay_valid[cells, None] & np.isfinite(public_fields)
-        arrays = {"fields": fluid_values.reshape(design.ny, design.nx, -1),
-                  "mask": replay_valid.reshape(design.ny, design.nx), "locations": compiler.positions}
-        receipt = {"coverage": coverage, "missing_support": [], "fields": _numbers(public_fields),
-                   "valid": public_valid.tolist(), "reductions": reductions, "work": replay["work"],
-                   "timing_seconds": times}
+        arrays = {
+            "fields": fluid_values.reshape(design.ny, design.nx, -1),
+            "mask": replay_valid.reshape(design.ny, design.nx),
+            "locations": compiler.positions,
+        }
+        receipt = {
+            "coverage": coverage,
+            "missing_support": [],
+            "fields": _numbers(public_fields),
+            "valid": public_valid.tolist(),
+            "reductions": reductions,
+            "work": replay["work"],
+            "timing_seconds": times,
+        }
         if reference is not None:
             receipt["physical_error"] = self._compare_reference(arrays, reference, material_values, material_mask)
         times["measurements"] = perf_counter() - phase
@@ -322,22 +381,43 @@ class LocalNativeAssessment:
         arrays["truth_mask"] = solved_mask
         agreement = np.broadcast_to((arrays["mask"] & solved_mask)[..., None], truth.shape)
         errors = _errors(arrays["fields"], truth, agreement)
-        errors.update(_errors(material_values[0, ..., None], material_truth[..., None], material_mask[0, ..., None],
-                              names=("material_temperature",)))
+        errors.update(
+            _errors(
+                material_values[0, ..., None],
+                material_truth[..., None],
+                material_mask[0, ..., None],
+                names=("material_temperature",),
+            )
+        )
         return errors
 
     def score_draw(self, record: dict):
         """Return the recorded proposal's tiered score and optional dense replay."""
         request = self.provider.compiler.parse(record["request"])
         if record["status"] == "base_exhausted":
-            return {"success": False, "measurable": False, "valid_geometry": False,
-                    "first_failure": "base_exhausted", "failures": ["base_exhausted"], "work": {}}, None
+            return {
+                "success": False,
+                "measurable": False,
+                "valid_geometry": False,
+                "first_failure": "base_exhausted",
+                "failures": ["base_exhausted"],
+                "work": {},
+            }, None
         members = np.asarray(record["members"], dtype=np.float64)
         margins, geometry_failures = thermal_geometry(members, request.count)
+        denominators = np.asarray(MEMBER_HIGH) - MEMBER_LOW
+        scales = (*denominators, *denominators, request.count / 2, request.count / 2, MIN_CENTER_DISTANCE)
+        scaled_margins = [
+            value / scale for value, scale in zip(margins.values(), scales, strict=True) if value is not None
+        ]
         initial = record["base"]["members"]
         result = {
-            "success": False, "measurable": False, "valid_geometry": not geometry_failures,
-            "geometry_margins": margins, "minimum_clearance_margin": margins.get("pair_clearance"),
+            "success": False,
+            "measurable": False,
+            "valid_geometry": not geometry_failures,
+            "geometry_margins": margins,
+            "minimum_clearance_margin": margins.get("pair_clearance"),
+            "minimum_scaled_structure_margin": min(scaled_margins) if scaled_margins else None,
             "from_base": design_distance(members, initial),
             "fit_proximity": nearest_factual(request, members, self.provider.fit_states),
         }
@@ -359,16 +439,24 @@ def score_terms(terms: list[dict]) -> dict:
     measurable = all(term["value"] is not None for term in terms)
     success = measurable and all(term["met"] for term in terms)
     failure = None if success else "native_requirement" if measurable else "native_support"
-    return {"terms": terms, "success": success, "measurable": measurable, "first_failure": failure,
-            "failures": [f"term_{index}_{'missing' if term['value'] is None else 'outside'}"
-                         for index, term in enumerate(terms) if not term["met"]]}
+    return {
+        "terms": terms,
+        "success": success,
+        "measurable": measurable,
+        "first_failure": failure,
+        "failures": [
+            f"term_{index}_{'missing' if term['value'] is None else 'outside'}"
+            for index, term in enumerate(terms)
+            if not term["met"]
+        ],
+    }
 
 
 def score_reference(provider, request, fields, valid, reductions) -> dict:
     return score_terms(_term_scores(provider, request, fields, valid, reductions))
 
 
-def same_layout_field_gap(left: dict, right: dict) -> dict:
+def field_difference_on_common_fluid(left: dict, right: dict) -> dict:
     valid = np.broadcast_to((left["mask"] & right["mask"])[..., None], left["fields"].shape)
     return _errors(left["fields"], right["fields"], valid)
 

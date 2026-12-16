@@ -25,11 +25,8 @@ from .assembly_bank import (
     MIN_CENTER_DISTANCE,
 )
 
-
 LOCAL_COUNTS = tuple(count for count in COUNTS if count > 1)
-FIELD_UNITS = (
-    "dataset velocity", "dataset velocity", "dataset pressure", "dataset vorticity", "dataset temperature"
-)
+FIELD_UNITS = ("dataset velocity", "dataset velocity", "dataset pressure", "dataset vorticity", "dataset temperature")
 AXIS_LENGTHS = (DOMAIN["lx"], DOMAIN["ly"])
 REDUCERS = ("point", "difference", "area_mean", "maximum")
 SUPPORT_KINDS = ("point", "fluid_rectangle", "material")
@@ -46,9 +43,11 @@ class ThermalSupport:
 SUPPORT_REDUCTIONS = {
     "middle_mean_T": ("area_mean", "temperature", (ThermalSupport("fluid_rectangle", "middle_fluid"),)),
     "upper_peak_T": ("maximum", "temperature", (ThermalSupport("fluid_rectangle", "upper_fluid"),)),
-    "pressure_drop": ("difference", "p", (
-        ThermalSupport("fluid_rectangle", "inlet_strip"), ThermalSupport("fluid_rectangle", "outlet_strip")
-    )),
+    "pressure_drop": (
+        "difference",
+        "p",
+        (ThermalSupport("fluid_rectangle", "inlet_strip"), ThermalSupport("fluid_rectangle", "outlet_strip")),
+    ),
     "material_peak_T": ("maximum", "temperature", (ThermalSupport("material", MATERIAL_SAMPLES),)),
 }
 _NATIVE_REDUCTION_IDS = {spec: name for name, spec in SUPPORT_REDUCTIONS.items()}
@@ -107,9 +106,13 @@ class ThermalLocalRequest:
                 "native_cell_area": math.prod(AXIS_LENGTHS) / (DOMAIN["nx"] * DOMAIN["ny"]),
             },
             "inventory": {
-                "type": "disk", "radius": DOMAIN["module_radius"], "count": self.count,
-                "variables": ["x", "y", "power"], "free": [True, True, True],
-                "lower": list(MEMBER_LOW), "upper": list(MEMBER_HIGH),
+                "type": "disk",
+                "radius": DOMAIN["module_radius"],
+                "count": self.count,
+                "variables": ["x", "y", "power"],
+                "free": [True, True, True],
+                "lower": list(MEMBER_LOW),
+                "upper": list(MEMBER_HIGH),
                 "minimum_center_distance": MIN_CENTER_DISTANCE,
             },
             "budget": {"variable": "power", "unit": "dataset power", "sum_interval": list(self.budget)},
@@ -131,8 +134,10 @@ class ThermalLocalScales:
 
     def __post_init__(self):
         if (
-            len(self.field_mean) != len(FIELD_CHANNELS) or len(self.field_std) != len(FIELD_CHANNELS)
-            or not np.isfinite(self.field_mean).all() or not np.isfinite(self.field_std).all()
+            len(self.field_mean) != len(FIELD_CHANNELS)
+            or len(self.field_std) != len(FIELD_CHANNELS)
+            or not np.isfinite(self.field_mean).all()
+            or not np.isfinite(self.field_std).all()
             or min(self.field_std) <= 0
         ):
             raise ValueError("Thermal physical normalization has invalid channel statistics")
@@ -184,7 +189,9 @@ class BaseTrials:
 
 class BaseSamplingError(RuntimeError):
     def __init__(self, message: str, trials: BaseTrials):
-        super().__init__(f"{message}. Consumed {sum(trials.center_trials)} center and {trials.power_trials} power trials")
+        super().__init__(
+            f"{message}. Consumed {sum(trials.center_trials)} center and {trials.power_trials} power trials"
+        )
         self.trials = trials
 
 
@@ -199,7 +206,7 @@ def sample_legal_base(count: int, rng: np.random.Generator) -> tuple[np.ndarray,
         for trial in range(1, 129):
             position = rng.uniform(lower[:2], upper[:2])
             delta = centers[:row] - position
-            if (np.einsum("ij,ij->i", delta, delta) >= MIN_CENTER_DISTANCE ** 2).all():
+            if (np.einsum("ij,ij->i", delta, delta) >= MIN_CENTER_DISTANCE**2).all():
                 centers[row] = position
                 attempts.append(trial)
                 break
@@ -216,8 +223,15 @@ def sample_legal_base(count: int, rng: np.random.Generator) -> tuple[np.ndarray,
 def thermal_geometry(members: np.ndarray, count: int) -> tuple[dict[str, float | None], list[str]]:
     """Signed native feasibility margins for the realized records."""
     names = (
-        "x_lower", "y_lower", "power_lower", "x_upper", "y_upper", "power_upper",
-        "budget_lower", "budget_upper", "pair_clearance",
+        "x_lower",
+        "y_lower",
+        "power_lower",
+        "x_upper",
+        "y_upper",
+        "power_upper",
+        "budget_lower",
+        "budget_upper",
+        "pair_clearance",
     )
     margins = dict.fromkeys(names)
     members = np.asarray(members, dtype=np.float64)
@@ -276,7 +290,10 @@ class ThermalLocalCompiler:
         grid = np.asarray([(row["ix"], row["iy"]) for row in rows])
         shape = np.asarray([DOMAIN["nx"], DOMAIN["ny"]])
         if (
-            self.query_ids != QUERY_IDS or grid.dtype.kind not in "iu" or (grid < 0).any() or (grid >= shape).any()
+            self.query_ids != QUERY_IDS
+            or grid.dtype.kind not in "iu"
+            or (grid < 0).any()
+            or (grid >= shape).any()
             or len(np.unique(grid, axis=0)) != len(grid)
             or not np.array_equal(self.positions, (grid + 0.5) * np.asarray(AXIS_LENGTHS) / shape)
         ):
@@ -286,7 +303,11 @@ class ThermalLocalCompiler:
         self.rectangles = native_support["rectangles"]
         self.rectangle_cells = native_support["grid_cells_by_support"]
         self.minimum_rectangle_coverage = native_support["minimum_requested_rectangle_fluid_fraction"]
-        self.scales = normalization if isinstance(normalization, ThermalLocalScales) else ThermalLocalScales.from_record(normalization)
+        self.scales = (
+            normalization
+            if isinstance(normalization, ThermalLocalScales)
+            else ThermalLocalScales.from_record(normalization)
+        )
         self.domain = DOMAIN.copy()
         self.fixed_conditions = FIXED_CONDITIONS.copy()
         self._support_data = {}
@@ -313,27 +334,43 @@ class ThermalLocalCompiler:
         return incidence, feature
 
     def _parse_term(self, payload: Mapping) -> ThermalTerm:
-        allowed = {"reducer", "channel", "supports", "lower", "upper", "lower_closed", "upper_closed", "value", "tolerance"}
+        allowed = {
+            "reducer",
+            "channel",
+            "supports",
+            "lower",
+            "upper",
+            "lower_closed",
+            "upper_closed",
+            "value",
+            "tolerance",
+        }
         if not isinstance(payload, Mapping) or set(payload) - allowed:
             raise ValueError("A Thermal term must use the typed support and bound vocabulary")
         support_rows = payload.get("supports", ())
         if not isinstance(support_rows, (list, tuple)) or any(
-            not isinstance(item, Mapping) or set(item) != {"kind", "name"}
-            or not all(isinstance(value, str) for value in item.values()) for item in support_rows
+            not isinstance(item, Mapping)
+            or set(item) != {"kind", "name"}
+            or not all(isinstance(value, str) for value in item.values())
+            for item in support_rows
         ):
             raise ValueError("Thermal term supports require a kind and public support name")
         supports = tuple(ThermalSupport(**item) for item in support_rows)
         reducer, channel = payload.get("reducer"), payload.get("channel")
         if (
-            channel not in FIELD_CHANNELS or reducer not in REDUCERS
+            channel not in FIELD_CHANNELS
+            or reducer not in REDUCERS
             or any(support not in self._support_data for support in supports)
             or len(supports) != (2 if reducer == "difference" else 1)
         ):
             raise ValueError("Unsupported Thermal reducer, field or support")
         kinds = tuple(support.kind for support in supports)
         if not (
-            reducer == "point" and kinds == ("point",)
-            or reducer == "difference" and kinds == ("point", "point") and supports[0] != supports[1]
+            reducer == "point"
+            and kinds == ("point",)
+            or reducer == "difference"
+            and kinds == ("point", "point")
+            and supports[0] != supports[1]
             or (reducer, channel, supports) in _NATIVE_REDUCTION_IDS
         ):
             raise ValueError("No native measurement is available for the requested Thermal reduction")
@@ -350,11 +387,22 @@ class ThermalLocalCompiler:
                 raise ValueError("Exact point observations require a positive tolerance and no interval sides")
         elif tolerance is not None or (lower is None and upper is None):
             raise ValueError("A Thermal demand requires at least one interval side")
-        elif lower is not None and upper is not None and (lower > upper or (lower == upper and not (lower_closed and upper_closed))):
+        elif (
+            lower is not None
+            and upper is not None
+            and (lower > upper or (lower == upper and not (lower_closed and upper_closed)))
+        ):
             raise ValueError("Contradictory Thermal interval sides")
         return ThermalTerm(
-            reducer, channel, supports, lower, upper,
-            lower is None or lower_closed, upper is None or upper_closed, value, tolerance,
+            reducer,
+            channel,
+            supports,
+            lower,
+            upper,
+            lower is None or lower_closed,
+            upper is None or upper_closed,
+            value,
+            tolerance,
         )
 
     def parse(self, payload: Mapping) -> ThermalLocalRequest:
@@ -367,8 +415,8 @@ class ThermalLocalCompiler:
             raise ValueError("Unsupported Thermal inventory count or Reynolds number")
         rows = payload.get("terms", ())
         if not isinstance(rows, (list, tuple)):
-            raise ValueError("Thermal terms must be an ordered list of typed records")
-        terms = tuple(sorted(set(self._parse_term(row) for row in rows), key=_term_key))
+            raise TypeError("Thermal terms must be an ordered list of typed records")
+        terms = tuple(sorted({self._parse_term(row) for row in rows}, key=_term_key))
         request = ThermalLocalRequest(int(count), re, terms)
         fixed = request.to_record()
         for key in set(payload) - {"terms"}:
@@ -389,15 +437,19 @@ class ThermalLocalCompiler:
             if term.upper is not None:
                 # At a coincident upper limit the open side is stricter.
                 upper = min(upper, (term.upper, term.upper_closed))
-            if term.value is not None:
-                if exact.setdefault(key, term.value) != term.value:
-                    raise ValueError("Conflicting exact values for the same Thermal point and channel")
+            if term.value is not None and exact.setdefault(key, term.value) != term.value:
+                raise ValueError("Conflicting exact values for the same Thermal point and channel")
             if lower[0] > upper[0] or (lower[0] == upper[0] and (lower[1] or not upper[1])):
                 raise ValueError("Conflicting Thermal bounds for the same reduction")
             intervals[key] = lower, upper
         for key, value in exact.items():
             (lower, open_lower), (upper, closed_upper) = intervals[key]
-            if value < lower or value > upper or (value == lower and open_lower) or (value == upper and not closed_upper):
+            if (
+                value < lower
+                or value > upper
+                or (value == lower and open_lower)
+                or (value == upper and not closed_upper)
+            ):
                 raise ValueError("Exact Thermal value falls outside the corresponding interval")
 
     def compile(self, requests: Sequence[ThermalLocalRequest]) -> LocalPublic:
@@ -423,8 +475,10 @@ class ThermalLocalCompiler:
         for row, request in enumerate(requests):
             numeric = conditions(request.re)
             condition[row] = (
-                request.re / max(CONTROLS), numeric["nu"] / (0.9 / min(CONTROLS)),
-                *FIXED_CONDITIONS.values(), *(side / (max_members * MEMBER_HIGH[2]) for side in request.budget),
+                request.re / max(CONTROLS),
+                numeric["nu"] / (0.9 / min(CONTROLS)),
+                *FIXED_CONDITIONS.values(),
+                *(side / (max_members * MEMBER_HIGH[2]) for side in request.budget),
             )
             for index, term in enumerate(request.terms):
                 field = FIELD_CHANNELS.index(term.channel)
@@ -433,18 +487,23 @@ class ThermalLocalCompiler:
                 token[len(REDUCERS) + field] = 1.0
                 mean = 0.0 if term.reducer == "difference" else self.scales.field_mean[field]
                 std = self.scales.field_std[field]
-                token[param_start:param_start + 9] = (
-                    *[(value - mean) / std if value is not None else 0.0 for value in (term.lower, term.upper, term.value)],
+                token[param_start : param_start + 9] = (
+                    *[
+                        (value - mean) / std if value is not None else 0.0
+                        for value in (term.lower, term.upper, term.value)
+                    ],
                     term.tolerance / std if term.tolerance is not None else 0.0,
-                    term.lower is not None, term.upper is not None,
-                    term.lower is not None and term.lower_closed, term.upper is not None and term.upper_closed,
+                    term.lower is not None,
+                    term.upper is not None,
+                    term.lower is not None and term.lower_closed,
+                    term.upper is not None and term.upper_closed,
                     term.value is not None,
                 )
                 for role, item in enumerate(term.supports):
                     incidence, feature = self._support_data[item]
                     support[row, :, index, role] = incidence
                     start = param_start + 9 + role * role_width
-                    token[start:start + role_width] = feature
+                    token[start : start + role_width] = feature
                 term_mask[row, index] = True
                 global_terms[row, index] = term.is_global
                 if term.value is not None:
@@ -454,11 +513,16 @@ class ThermalLocalCompiler:
 
         positions = torch.as_tensor(self.positions / AXIS_LENGTHS, dtype=torch.float32)
         return LocalPublic(
-            terms=torch.from_numpy(terms), term_mask=torch.from_numpy(term_mask), support=torch.from_numpy(support),
-            global_terms=torch.from_numpy(global_terms), positions=positions.expand(batch, -1, -1),
+            terms=torch.from_numpy(terms),
+            term_mask=torch.from_numpy(term_mask),
+            support=torch.from_numpy(support),
+            global_terms=torch.from_numpy(global_terms),
+            positions=positions.expand(batch, -1, -1),
             measure=torch.full((batch, queries), math.prod(AXIS_LENGTHS) / queries, dtype=torch.float32),
-            observed=torch.from_numpy(observed), values=torch.from_numpy(values),
-            member_types=torch.zeros((batch, max_members), dtype=torch.long), active=torch.from_numpy(active),
+            observed=torch.from_numpy(observed),
+            values=torch.from_numpy(values),
+            member_types=torch.zeros((batch, max_members), dtype=torch.long),
+            active=torch.from_numpy(active),
             fixed=torch.zeros((batch, max_members, len(MEMBER_LOW)), dtype=torch.float32),
             free=torch.from_numpy(np.broadcast_to(active[..., None], (batch, max_members, len(MEMBER_LOW))).copy()),
             condition=torch.from_numpy(condition),
@@ -471,7 +535,11 @@ class ThermalLocalCompiler:
         return LocalInitial(encoded, fields)
 
     def draw_initial(
-        self, requests: Sequence[ThermalLocalRequest], rngs: Sequence[np.random.Generator], *, public: LocalPublic | None = None,
+        self,
+        requests: Sequence[ThermalLocalRequest],
+        rngs: Sequence[np.random.Generator],
+        *,
+        public: LocalPublic | None = None,
     ) -> tuple[LocalInitial, tuple[BaseTrials, ...]]:
         """Draw each base on its own RNG stream, independent of demands and batch shape."""
         public = self.compile(requests) if public is None else public
@@ -479,7 +547,7 @@ class ThermalLocalCompiler:
         fields = np.empty(tuple(public.values.shape), dtype=np.float32)
         trials = []
         for index, (request, rng) in enumerate(zip(requests, rngs, strict=True)):
-            members[index, :request.count], setup = sample_legal_base(request.count, rng)
+            members[index, : request.count], setup = sample_legal_base(request.count, rng)
             fields[index] = rng.standard_normal(fields.shape[1:], dtype=np.float32)
             trials.append(setup)
         return self.encode_initial(public, members, fields), tuple(trials)
@@ -501,12 +569,20 @@ class ThermalLocalCompiler:
         return values[0] - values[1] if term.reducer == "difference" else values[0]
 
     def score_terms(
-        self, request: ThermalLocalRequest, fields: np.ndarray, valid: np.ndarray, reductions: Mapping,
-        *, iqrs: Sequence[float | None] | None = None,
+        self,
+        request: ThermalLocalRequest,
+        fields: np.ndarray,
+        valid: np.ndarray,
+        reductions: Mapping,
+        *,
+        iqrs: Sequence[float | None] | None = None,
     ) -> list[dict]:
         """Score native-unit values with their exact inclusive or strict sides."""
         fields, valid = np.asarray(fields), np.asarray(valid)
-        if fields.shape != (len(self.query_ids), len(FIELD_CHANNELS)) or valid.shape not in {fields.shape, fields.shape[:1]}:
+        if fields.shape != (len(self.query_ids), len(FIELD_CHANNELS)) or valid.shape not in {
+            fields.shape,
+            fields.shape[:1],
+        }:
             raise ValueError("Thermal measurements must follow public query and channel order")
         if iqrs is None:
             iqrs = (None,) * len(request.terms)
@@ -525,11 +601,18 @@ class ThermalLocalCompiler:
                     margin = min(lower, upper)
                     open_failure = (lower == 0 and not term.lower_closed) or (upper == 0 and not term.upper_closed)
                 violation = max(-margin, 0.0)
-            result.append({
-                "value": value, "margin": margin, "error": error,
-                "met": margin is not None and margin >= 0 and not open_failure,
-                "native_violation": violation, "open_boundary_failure": open_failure,
-                "zero_iqr": None if iqr is None else iqr == 0.0,
-                "normalized_violation": violation / iqr if violation is not None and iqr is not None and iqr > 0 else None,
-            })
+            result.append(
+                {
+                    "value": value,
+                    "margin": margin,
+                    "error": error,
+                    "met": margin is not None and margin >= 0 and not open_failure,
+                    "native_violation": violation,
+                    "open_boundary_failure": open_failure,
+                    "zero_iqr": None if iqr is None else iqr == 0.0,
+                    "normalized_violation": violation / iqr
+                    if violation is not None and iqr is not None and iqr > 0
+                    else None,
+                }
+            )
         return result

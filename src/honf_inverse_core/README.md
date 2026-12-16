@@ -2,6 +2,12 @@
 
 The [query-guided assembly guide](../../docs/guides/Query_Guided_Assembly.md) covers the joint flow and explicit query proposals in `assembly/`. Each generates one uncorrected inventory from a public request.
 
+## Local physical-field assembly
+
+`LocalAssemblyNetwork` in `assembly/local_network.py` evolves the free variables of a prescribed inventory and the unknown physical values at public queries. The same applied shares weight signed messages to components and the return of provisional component records. Case adapters supply the public tensor encoding, affine scales, legal initial design law, geometry margins and native field scoring.
+
+The Thermal entry point is `tools/thermal_local_assembly.py`. Use `fit --help` for the saved-split training inputs and `draw --help` for an age-specific checkpoint and a serialized public request. A public draw needs the checkpoint, public query and support definitions, and the request. It records the raw component records and sparse field hypothesis. The `tools/thermal_local_assembly_assess.py` command scores recorded proposals with the preserved native reader.
+
 ## Historical hierarchical generator
 
 The inverse core is case-neutral. It models the one-to-many hierarchy

@@ -19,10 +19,10 @@ from honf_inverse_core.normalization import MIN_STD
 
 from .assembly_bank import CONTROLS, FIELD_CHANNELS, MEMBER_LOW, TEACHER_CONTEXTS, _physical_targets, read_train_designs
 from .local_assembly import (
-    BaseSamplingError,
     LOCAL_COUNTS,
     QUERY_IDS,
     SUPPORT_REDUCTIONS,
+    BaseSamplingError,
     ThermalLocalCompiler,
     ThermalLocalRequest,
     ThermalLocalScales,
@@ -33,7 +33,6 @@ from .local_assembly import (
     sample_legal_base,
     thermal_geometry,
 )
-
 
 VIEW_FAMILIES = ("four_values", "one_value", "point_band", "contrast", "aggregate")
 TEACHER_EPOCH = 2138
@@ -123,7 +122,10 @@ def _split_designs(designs: list[dict], memberships: list[dict]) -> tuple[tuple[
             continue
         centers = tuple(sorted(map(tuple, design["centers"])))
         group = design["geometry_group"]
-        if geometry_by_centers.setdefault(centers, group) != group or centers_by_group.setdefault(group, centers) != centers:
+        if (
+            geometry_by_centers.setdefault(centers, group) != group
+            or centers_by_group.setdefault(group, centers) != centers
+        ):
             raise ValueError("Thermal geometry groups disagree with unordered source positions")
         state = (
             tuple(sorted(zip(map(tuple, design["centers"]), design["heat_powers"], strict=True))),
@@ -179,11 +181,16 @@ def _factual_states(round1_root, compiler, designs, fit_designs, dev_designs, fi
         ids = np.asarray(design["member_ids"])
         expected_conditions = conditions(re)
         if (
-            ids.shape != (count,) or ids.dtype.kind not in "iu" or (ids < 0).any() or len(set(ids)) != count
+            ids.shape != (count,)
+            or ids.dtype.kind not in "iu"
+            or (ids < 0).any()
+            or len(set(ids)) != count
             or re not in CONTROLS
             or set(design["condition"]) != set(expected_conditions)
-            or any(not np.isclose(expected, design["condition"][name], rtol=1e-12, atol=0.0)
-                   for name, expected in expected_conditions.items())
+            or any(
+                not np.isclose(expected, design["condition"][name], rtol=1e-12, atol=0.0)
+                for name, expected in expected_conditions.items()
+            )
             or thermal_geometry(raw, count)[1]
         ):
             raise ValueError(f"Ineligible factual Thermal state {case_id}")
@@ -204,8 +211,17 @@ def _factual_states(round1_root, compiler, designs, fit_designs, dev_designs, fi
             value = float(kpis[row][name]) if kpis[row][name] else None
             reductions[name] = value if available and value is not None and np.isfinite(value) else None
         return ThermalFactualState(
-            case_id, design["geometry_group"], row, design["source_group"], float(re), raw, ids, fields[row], valid,
-            reductions, coverage,
+            case_id,
+            design["geometry_group"],
+            row,
+            design["source_group"],
+            float(re),
+            raw,
+            ids,
+            fields[row],
+            valid,
+            reductions,
+            coverage,
         )
 
     return tuple(map(build, fit_designs)), tuple(map(build, dev_designs))
@@ -237,14 +253,16 @@ def _calibrate_views(fit_states: tuple[ThermalFactualState, ...]) -> tuple[Stenc
         points = [_available(_point(state, q, field) for state in fit_states) for q, field in stencil.coordinates]
         reductions = _available(state.reductions[stencil.reduction] for state in fit_states)
         contrast_iqr = _iqr(contrasts)
-        result.append(StencilCalibration(
-            threshold=0.5 if index == 0 else 0.10 * contrast_iqr,
-            point_edges=tuple(np.quantile(points[0], (1 / 3, 2 / 3)).tolist()),
-            aggregate_edges=tuple(np.quantile(reductions, (1 / 3, 2 / 3)).tolist()),
-            exact_tolerances=tuple(0.15 * _iqr(values) for values in points),
-            contrast_iqr=contrast_iqr,
-            aggregate_iqr=_iqr(reductions),
-        ))
+        result.append(
+            StencilCalibration(
+                threshold=0.5 if index == 0 else 0.10 * contrast_iqr,
+                point_edges=tuple(np.quantile(points[0], (1 / 3, 2 / 3)).tolist()),
+                aggregate_edges=tuple(np.quantile(reductions, (1 / 3, 2 / 3)).tolist()),
+                exact_tolerances=tuple(0.15 * _iqr(values) for values in points),
+                contrast_iqr=contrast_iqr,
+                aggregate_iqr=_iqr(reductions),
+            )
+        )
     return tuple(result)
 
 
@@ -277,14 +295,23 @@ def _view_request(count, re, stencil: _Stencil, calibration: StencilCalibration,
     terms = []
     if family in {"four_values", "one_value"}:
         for (index, field), value, tolerance in zip(stencil.coordinates, labels, calibration.exact_tolerances):
-            terms.append(ThermalTerm("point", field, (ThermalSupport("point", QUERY_IDS[index]),),
-                                     value=float(value), tolerance=tolerance))
+            terms.append(
+                ThermalTerm(
+                    "point",
+                    field,
+                    (ThermalSupport("point", QUERY_IDS[index]),),
+                    value=float(value),
+                    tolerance=tolerance,
+                )
+            )
     if family == "point_band":
         support = (ThermalSupport("point", QUERY_IDS[stencil.points[0]]),)
         terms.append(ThermalTerm("point", stencil.primary, support, **_band(calibration.point_edges, labels[0])))
     if family == "contrast" or (family == "aggregate" and stencil.aggregate_with_contrast):
         supports = tuple(ThermalSupport("point", QUERY_IDS[index]) for index in stencil.points)
-        terms.append(ThermalTerm("difference", stencil.primary, supports, **_signed_band(calibration.threshold, labels[0])))
+        terms.append(
+            ThermalTerm("difference", stencil.primary, supports, **_signed_band(calibration.threshold, labels[0]))
+        )
     if family == "aggregate":
         reducer, channel, supports = SUPPORT_REDUCTIONS[stencil.reduction]
         terms.append(ThermalTerm(reducer, channel, supports, **_band(calibration.aggregate_edges, labels[-1])))
@@ -345,7 +372,8 @@ def _load_teacher(root: Path, compiler, states, *, members: bool) -> _TeacherTar
             label = f"Frozen teacher target {state.case_id}"
             order = align_ids(saved["public_query_ids"], compiler.query_ids, label=f"{label} query axis")
             if not np.array_equal(saved["physical_xy"][order], compiler.positions) or not np.array_equal(
-                saved["query_cell_index"][order], compiler.cell_indices,
+                saved["query_cell_index"][order],
+                compiler.cell_indices,
             ):
                 raise ValueError(f"{label} has different coordinates for the same query IDs")
             vectors = [saved[name][order] for name in TEACHER_CONTEXTS]
@@ -356,18 +384,27 @@ def _load_teacher(root: Path, compiler, states, *, members: bool) -> _TeacherTar
             if members:
                 align_ids(saved["module_ids"], state.member_ids, label=f"{label} original module IDs")
                 environment = saved["environment_ids"]
-                if environment.ndim != 1 or environment.dtype.kind not in "iu" or (environment < 0).any() or len(set(environment)) != len(environment):
+                if (
+                    environment.ndim != 1
+                    or environment.dtype.kind not in "iu"
+                    or (environment < 0).any()
+                    or len(set(environment)) != len(environment)
+                ):
                     raise ValueError(f"{label} has invalid original environment IDs")
                 for column, (role, ids) in enumerate((("M", state.member_ids), ("E", environment))):
                     weights = dense_role_reads(
-                        saved[f"query_index_{role}"], saved[f"original_id_{role}"], saved[f"coefficient_{role}"],
-                        order, ids, label=f"{label} {role}",
+                        saved[f"query_index_{role}"],
+                        saved[f"original_id_{role}"],
+                        saved[f"coefficient_{role}"],
+                        order,
+                        ids,
+                        label=f"{label} {role}",
                     )
                     total = weights.sum(axis=-1, keepdims=True)
                     strength[row, :, column] = total[:, 0]
                     if role == "M":
                         shares = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0)
-                        incidence[row, :, :state.count] = shares
+                        incidence[row, :, : state.count] = shares
     return _TeacherTargets(np.stack(context), dimensions, incidence, strength)
 
 
@@ -406,7 +443,13 @@ class LocalAssemblyProvider:
         self.public_normalization = self.scales.to_record()
         self.compiler = ThermalLocalCompiler(self.round1_root, self.scales)
         self.fit_states, self.dev_states = _factual_states(
-            self.round1_root, self.compiler, designs, fit_designs, dev_designs, fields, fluid,
+            self.round1_root,
+            self.compiler,
+            designs,
+            fit_designs,
+            dev_designs,
+            fields,
+            fluid,
         )
         self.fit_ids = tuple(state.case_id for state in self.fit_states)
         self.dev_ids = tuple(state.case_id for state in self.dev_states)
@@ -438,29 +481,47 @@ class LocalAssemblyProvider:
                 **TEACHER_IDENTITY,
                 "context_blocks": list(TEACHER_CONTEXTS),
                 "context_dimensions": list(targets.dimensions),
-                "context_mean": mean.tolist(), "context_std": scale.tolist(), "context_variable": varying.tolist(),
+                "context_mean": mean.tolist(),
+                "context_std": scale.tolist(),
+                "context_variable": varying.tolist(),
             }
             context_dimensions = targets.dimensions
             self._fit_teacher = self._standardize_teacher(targets, present)
         self.spec = LocalSpec(
-            spatial_dim=2, member_dim=len(MEMBER_LOW), field_dim=len(FIELD_CHANNELS), member_types=1,
-            term_dim=self.compiler.term_dim, condition_dim=self.compiler.condition_dim, context_dims=context_dimensions,
+            spatial_dim=2,
+            member_dim=len(MEMBER_LOW),
+            field_dim=len(FIELD_CHANNELS),
+            member_types=1,
+            term_dim=self.compiler.term_dim,
+            condition_dim=self.compiler.condition_dim,
+            context_dims=context_dimensions,
         )
 
     def _verify_support(self):
         saved = json.loads((self.support_root / "support.json").read_text(encoding="utf-8"))
-        for split, states, links in (("fit", self.fit_states, self.fit_links), ("dev", self.dev_states, self.dev_links)):
-            sizes = {"states": len(states), "geometries": len({s.group for s in states}),
-                     "cells": len({(s.count, s.re) for s in states})}
+        for split, states, links in (
+            ("fit", self.fit_states, self.fit_links),
+            ("dev", self.dev_states, self.dev_links),
+        ):
+            sizes = {
+                "states": len(states),
+                "geometries": len({s.group for s in states}),
+                "cells": len({(s.count, s.re) for s in states}),
+            }
             if sizes != saved[split] or len(links) != saved[f"{split}_views"]["links"]:
                 raise ValueError(f"Thermal {split} membership or factual support does not match the prepared records")
         for scale, stencil, expected in zip(self.view_calibration, STENCILS, saved["scales"], strict=True):
             measured = (scale.threshold, *scale.aggregate_edges, *scale.point_edges, *scale.exact_tolerances)
-            expected_values = (expected["threshold"], *expected["terciles"], *expected["point_terciles"],
-                               *expected["exact_tolerances"])
+            expected_values = (
+                expected["threshold"],
+                *expected["terciles"],
+                *expected["point_terciles"],
+                *expected["exact_tolerances"],
+            )
             if (
                 tuple(expected["points"]) != stencil.points
-                or (expected["primary"], expected["other"], expected["reduction"]) != (stencil.primary, stencil.other, stencil.reduction)
+                or (expected["primary"], expected["other"], expected["reduction"])
+                != (stencil.primary, stencil.other, stencil.reduction)
                 or not np.allclose(measured, expected_values, rtol=1e-12, atol=1e-12)
             ):
                 raise ValueError(f"Refit Thermal bounds do not match the measured calibration for {stencil}")
@@ -493,11 +554,17 @@ class LocalAssemblyProvider:
         members = np.zeros((len(states), max(LOCAL_COUNTS), len(MEMBER_LOW)), dtype=np.float64)
         member_ids = np.full(members.shape[:2], -1, dtype=np.int64)
         for row, state in enumerate(states):
-            members[row, :state.count] = state.members
-            member_ids[row, :state.count] = state.member_ids
+            members[row, : state.count] = state.members
+            member_ids[row, : state.count] = state.member_ids
         return _Partition(
-            states, torch.from_numpy(members), torch.from_numpy(member_ids), torch.from_numpy(fields),
-            torch.from_numpy(valid), torch.from_numpy(weights), self.compiler._compile(tuple(requests)), view_rows,
+            states,
+            torch.from_numpy(members),
+            torch.from_numpy(member_ids),
+            torch.from_numpy(fields),
+            torch.from_numpy(valid),
+            torch.from_numpy(weights),
+            self.compiler._compile(tuple(requests)),
+            view_rows,
         )
 
     @cached_property
@@ -521,27 +588,40 @@ class LocalAssemblyProvider:
         if not 0 <= stencil_index < len(STENCILS):
             raise ValueError("Unknown Thermal stencil index")
         labels = json.loads(label_or_level) if isinstance(label_or_level, str) else label_or_level
-        request = _view_request(count, re, STENCILS[stencil_index], self.view_calibration[stencil_index], family, labels)
+        request = _view_request(
+            count, re, STENCILS[stencil_index], self.view_calibration[stencil_index], family, labels
+        )
         return self.compiler.parse(request.to_record())
 
     def fit_answers(self, request: ThermalLocalRequest) -> tuple[ThermalFactualState, ...]:
         """Find measured answers in fit order using all required native supports and tolerances."""
         return tuple(
-            state for state in self.fit_by_condition.get((request.count, request.re), ())
-            if all(score["met"] for score in self.compiler.score_terms(request, state.fields, state.valid, state.reductions))
+            state
+            for state in self.fit_by_condition.get((request.count, request.re), ())
+            if all(
+                score["met"]
+                for score in self.compiler.score_terms(request, state.fields, state.valid, state.reductions)
+            )
         )
 
     def term_iqr(self, term: ThermalTerm) -> float | None:
         key = term.reducer, term.channel, term.supports
         if key not in self._term_iqrs:
-            values = _available(self.compiler.term_value(term, state.fields, state.valid, state.reductions)
-                                for state in self.fit_states)
+            values = _available(
+                self.compiler.term_value(term, state.fields, state.valid, state.reductions) for state in self.fit_states
+            )
             self._term_iqrs[key] = _iqr(values) if values else None
         return self._term_iqrs[key]
 
     def batch(
-        self, state_rows, view_indexes, rng: np.random.Generator, *, fixed_time: float | None = None,
-        split: str = "fit", initial: LocalInitial | None = None,
+        self,
+        state_rows,
+        view_indexes,
+        rng: np.random.Generator,
+        *,
+        fixed_time: float | None = None,
+        split: str = "fit",
+        initial: LocalInitial | None = None,
     ) -> LocalBatch:
         """Couple each public base to its witness and align its original teacher columns."""
         if split == "fit":
@@ -553,9 +633,13 @@ class LocalAssemblyProvider:
         rows = np.asarray(state_rows, dtype=np.int64)
         views = np.asarray(view_indexes, dtype=np.int64)
         if (
-            rows.ndim != 1 or not len(rows) or rows.shape != views.shape
-            or (rows < 0).any() or (rows >= len(partition.states)).any()
-            or (views < 0).any() or (views >= partition.view_rows.shape[1]).any()
+            rows.ndim != 1
+            or not len(rows)
+            or rows.shape != views.shape
+            or (rows < 0).any()
+            or (rows >= len(partition.states)).any()
+            or (views < 0).any()
+            or (views >= partition.view_rows.shape[1]).any()
         ):
             raise ValueError("Thermal batch needs associated state and view index sequences")
         public_rows = partition.view_rows[rows, views]
@@ -571,9 +655,11 @@ class LocalAssemblyProvider:
             attribute_trials = torch.empty_like(center_trials)
             for index, state in enumerate(states):
                 try:
-                    raw_base[index, :state.count], trials = sample_legal_base(state.count, rng)
+                    raw_base[index, : state.count], trials = sample_legal_base(state.count, rng)
                 except BaseSamplingError as error:
-                    raise RuntimeError(f"Thermal {split} base failed for {state.case_id}. {error}") from error
+                    raise RuntimeError(
+                        f"Thermal {split} base failed for {state.case_id}. {error}. {error.trials}"
+                    ) from error
                 center_trials[index] = sum(trials.center_trials)
                 attribute_trials[index] = trials.power_trials
             field_noise = rng.standard_normal(tuple(public.values.shape), dtype=np.float32)
@@ -606,10 +692,20 @@ class LocalAssemblyProvider:
                 incidence = torch.from_numpy(matched_shares)
                 strength = torch.from_numpy(teacher.strength[rows])
         return LocalBatch(
-            public=public, initial=initial, target_members=targets, target_fields=partition.fields[rows],
-            field_valid=valid, time=time, state_weight=partition.weights[rows], teacher_context=context,
-            context_valid=physical_valid if teacher is not None else None, context_variable=variable,
-            teacher_incidence=incidence, teacher_strength=strength,
+            public=public,
+            initial=initial,
+            target_members=targets,
+            target_fields=partition.fields[rows],
+            field_valid=valid,
+            time=time,
+            state_weight=partition.weights[rows],
+            teacher_context=context,
+            context_valid=physical_valid if teacher is not None else None,
+            context_variable=variable,
+            teacher_incidence=incidence,
+            teacher_strength=strength,
             teacher_valid=physical_valid if incidence is not None else None,
-            original_member_ids=original_ids, base_center_trials=center_trials, base_attribute_trials=attribute_trials,
+            original_member_ids=original_ids,
+            base_center_trials=center_trials,
+            base_attribute_trials=attribute_trials,
         )
