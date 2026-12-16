@@ -62,7 +62,8 @@ def test_factual_band_memberships_match_the_audit(provider):
     with (ROUND_3 / "support" / "fit_supported_bands.csv").open(newline="") as stream:
         expected = {
             tuple(int(row[name]) for name in ("stencil", "count", "re", "signed_level")): set(row["fit_ids"].split())
-            for row in csv.DictReader(stream) if int(row["stencil"]) < 6
+            for row in csv.DictReader(stream)
+            if int(row["stencil"]) < 6
         }
     magnitude = [view for view in provider._views if view.family == "magnitude"]
     actual = {
@@ -109,20 +110,23 @@ def test_explicit_request_state_pairing_keeps_the_source_unchanged(provider):
     assert not masked.source.strength.any() and not masked.source.shares.any()
     assert unmasked.source.strength.any() and unmasked.source.shares.any()
     assert unmasked.initial.fields[0, query, field] == unmasked.public.values[0, query, field]
-    assert unmasked.source.fields[0, query, field] == provider._fit.fields[
-        provider._fit_row[source.case_id], query, field
-    ]
+    assert (
+        unmasked.source.fields[0, query, field] == provider._fit.fields[provider._fit_row[source.case_id], query, field]
+    )
     applied = np.zeros((32, source.count), dtype=np.float64)
     source_column = {member_id: index for index, member_id in enumerate(source.member_ids)}
     archive = ROUND_1 / "teacher" / "train_targets" / f"{source.case_id}.npz"
     with np.load(archive, allow_pickle=False) as reads:
         query_rows = [provider.compiler.query_ids.index(query_id) for query_id in reads["public_query_ids"]]
         for query_row, member_id, coefficient in zip(
-            reads["query_index_M"], reads["original_id_M"], reads["coefficient_M"], strict=True,
+            reads["query_index_M"],
+            reads["original_id_M"],
+            reads["coefficient_M"],
+            strict=True,
         ):
             applied[query_rows[query_row], source_column[member_id]] += coefficient
     applied[~source.valid.any(axis=1)] = 0.0
-    recovered = unmasked.source.shares[0, :, :source.count] * unmasked.source.strength[0, :, None]
+    recovered = unmasked.source.shares[0, :, : source.count] * unmasked.source.strength[0, :, None]
     np.testing.assert_allclose(recovered.numpy(), applied, rtol=1e-7, atol=1e-8)
     with pytest.raises(ValueError, match="distinct layout"):
         provider.batch([request], [target_id], source_ids=[target_id], prior=[True])
@@ -132,7 +136,10 @@ def test_epoch_sampling_weights_masks_and_resume(provider):
     first = provider.epoch(1)
     visits = provider.visit_records()
     assert Counter(visit["stream"] for visit in visits) == {
-        "scene": 351, "direct": 175, "opposite_sign": 88, "wrong_magnitude": 88,
+        "scene": 351,
+        "direct": 175,
+        "opposite_sign": 88,
+        "wrong_magnitude": 88,
     }
     scene_visits = Counter(visit["target_id"] for visit in visits if visit["stream"] == "scene")
     assert scene_visits == dict.fromkeys(provider.fit_ids, 1)
@@ -168,9 +175,16 @@ def test_epoch_sampling_weights_masks_and_resume(provider):
     assert torch.equal(uninterrupted.initial.members, resumed.initial.members)
     assert torch.equal(uninterrupted.initial.fields, resumed.initial.fields)
     assert torch.equal(uninterrupted.source.shares, resumed.source.shares)
-    assert {
-        visit.view.family for visit in restored._visits_for_epoch(500) if visit.stream == "scene"
-    } == {"broad", "magnitude", "point_band"}
-    assert {
-        visit.view.family for visit in restored._visits_for_epoch(501) if visit.stream == "scene"
-    } == {"broad", "magnitude", "point_band", "one_value", "four_values", "aggregate"}
+    assert {visit.view.family for visit in restored._visits_for_epoch(500) if visit.stream == "scene"} == {
+        "broad",
+        "magnitude",
+        "point_band",
+    }
+    assert {visit.view.family for visit in restored._visits_for_epoch(501) if visit.stream == "scene"} == {
+        "broad",
+        "magnitude",
+        "point_band",
+        "one_value",
+        "four_values",
+        "aggregate",
+    }

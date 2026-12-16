@@ -34,3 +34,59 @@ def test_constrained_panel_counts_and_pairing(tmp_path):
         requests = [provider.compiler.parse(by_id[key]["request"]) for key in curve["keys"]]
         bounds = [abs(req.terms[0].lower or req.terms[0].upper) for req in requests]
         assert len(bounds) == 5 and all(x < y for x, y in zip(bounds, bounds[1:]))
+
+
+def test_unavailable_revision_consumes_attempt_without_calling_generator():
+    from types import SimpleNamespace
+
+    from channelthermal.inverse.constrained_assessment import _generate, _score
+
+    prompt = {
+        "request_id": "unavailable_observation",
+        "request": {},
+        "seed_entropy": [20261220],
+        "variant": "member_revision",
+        "draw_index": 0,
+        "capture": False,
+    }
+    compiler = SimpleNamespace(parse=lambda record: record)
+    row = _generate(compiler, None, None, prompt, source=None)
+    outcome, dense = _score(row)
+    assert row["status"] == "source_unavailable"
+    assert outcome["first_failure"] == "source_unavailable"
+    assert not outcome["success"] and not outcome["work"] and dense is None
+
+
+def test_constrained_cli_source_ids_and_field_only_mask():
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+
+    from channelthermal.inverse.constrained_inference import _revision
+    from channelthermal.inverse.local_assembly import ThermalLocalRequest, ThermalLocalScales
+
+    compiler = SimpleNamespace(scales=ThermalLocalScales((0.0,) * 5, (1.0,) * 5))
+    request = ThermalLocalRequest(2, 90, ())
+    public = SimpleNamespace(
+        active=torch.ones(1, 2, dtype=torch.bool),
+        fixed=torch.zeros(1, 2, 3),
+        values=torch.zeros(1, 2, 5),
+        observed=torch.zeros(1, 2, 5, dtype=torch.bool),
+        measure=torch.ones(1, 2),
+    )
+    current = {
+        "provenance": "native_replay",
+        "member_ids": [17, 23],
+        "members": [[2.0, 2.0, 1.25], [5.0, 2.0, 1.25]],
+        "fields": np.ones((2, 5)),
+        "valid": np.array([[True] * 5, [False] * 5]),
+        "read": {"member_ids": [23, 17], "strength": [0.3, 0.4], "shares": [[0.2, 0.8], [0.45, 0.55]]},
+    }
+    source = _revision(compiler, request, public, current, use_prior=True)
+    torch.testing.assert_close(source.shares, torch.tensor([[[0.8, 0.2], [0.0, 0.0]]]))
+    torch.testing.assert_close(source.strength, torch.tensor([[0.3, 0.0]]))
+    current.pop("read")
+    masked = _revision(compiler, request, public, current, use_prior=False)
+    assert torch.equal(source.members, masked.members) and torch.equal(source.fields, masked.fields)
+    assert not masked.shares.any() and not masked.strength.any() and not masked.prior.any()

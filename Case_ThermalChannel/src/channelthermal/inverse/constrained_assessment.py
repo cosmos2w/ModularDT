@@ -215,3 +215,112 @@ def assess(round_root: Path, bank: Path, previous: Path, epoch: int, workers: in
     receipt = {"summaries": summary, "elapsed_seconds": perf_counter() - started, "workers": workers, "epoch": epoch}
     _atomic_json(output / "execution.json", receipt)
     return receipt
+
+
+def _index_results(directory, configuration, records):
+    draws = read_records(
+        directory
+        / ("base_draws.jsonl" if configuration == "Legal_Start" and directory.name == "controls" else "draws.jsonl")
+    )
+    scores = read_records(directory / "scores.jsonl")
+    for draw, score in zip(draws, scores, strict=True):
+        key, index = draw["request_id"], draw["draw_index"]
+        if (key, index, draw["variant"]) != (score["request_id"], score["draw_index"], score["variant"]):
+            raise ValueError("Draws and native results are out of order")
+        variant = "legal_start" if configuration == "Legal_Start" else draw["variant"]
+        identity = (configuration, variant, key, index)
+        if identity in records:
+            raise ValueError(f"Repeated candidate result {identity}")
+        records[identity] = {**draw, **score, "variant": variant}
+
+
+def _index_sources(folder, provider, prompts_by_id, records):
+    """Rescore opposite requests on identical stored starts without another forward."""
+    for trace in read_records(folder / "sources.jsonl"):
+        receipt = trace["receipt"]
+        initial = next(
+            records["Legal_Start", "legal_start", key, 0]
+            for key in trace["request_ids"]
+            if ("Legal_Start", "legal_start", key, 0) in records
+        )
+        for key in trace["request_ids"]:
+            prompt = prompts_by_id[key]
+            if prompt["seed_entropy"] != initial["seed_entropy"]:
+                raise ValueError("A revision source cannot be shared across different random inputs")
+            request = provider.compiler.parse(prompt["request"])
+            if receipt["missing_support"]:
+                result = {
+                    "success": False,
+                    "measurable": False,
+                    "first_failure": "support",
+                    "failures": receipt["missing_support"],
+                }
+            else:
+                result = score_reference(provider, request, receipt["fields"], receipt["valid"], receipt["reductions"])
+            identity = ("Legal_Start", "legal_start", key, 0)
+            if identity in records:
+                previous = records[identity]
+                if any(
+                    previous.get(name) != receipt.get(name) for name in ("fields", "valid", "missing_support")
+                ) or any(previous[name] != result[name] for name in ("success", "measurable")):
+                    raise ValueError("Current source disagrees with the frozen unmodified-start replay")
+            else:
+                records[identity] = {**initial, **prompt, **receipt, **result}
+            for variant in ("field_revision", "member_revision"):
+                revision = records["Residual_Field_Assembly", variant, key, 0]
+                revision["source_cost"] = trace["elapsed"]
+                revision["source_forward"] = int(bool(receipt["work"]))
+                if (trace["current"] is None) != (revision["status"] == "source_unavailable"):
+                    raise ValueError("Missing source status was not preserved")
+
+
+def collect_results(round_root, bank, previous, epoch):
+    """Join recorded candidates and offline controls, independently checking actual stochastic inputs."""
+    folder = round_root / "assessment" / f"epoch_{epoch:04d}"
+    panel = json.loads((folder.parent / "private_panel.json").read_text())
+    public = {r["request_id"]: r for r in read_records(folder.parent / "public_requests.jsonl")}
+    records = {}
+    for name in CONSTRAINED_CONFIGURATIONS:
+        _index_results(folder / name, name, records)
+    inherited = previous / "assessment/epoch_1000"
+    if epoch == 1000:
+        _index_results(folder / "Legal_Start", "Legal_Start", records)
+        _index_results(inherited / "controls", "Legal_Start", records)
+        _index_sources(folder, LocalAssemblyProvider(bank, previous / "support"), public, records)
+        frozen = {
+            r["request_id"]: r
+            for r in read_records(round_root / "diagnostic/draws.jsonl")
+            if r["method"] == "Euler_Feasible_8"
+        }
+        for row in read_records(round_root / "diagnostic/scores.jsonl"):
+            if row["method"] == "Euler_Feasible_8":
+                key = row["request_id"]
+                records["Frozen_Assembly", "protected", key, 0] = {
+                    **public[key],
+                    **frozen[key],
+                    **row,
+                    "variant": "protected",
+                    "draw_index": 0,
+                }
+    expected = {100: 78, 500: 422, 1000: 2927}
+    if len(records) != expected[epoch]:
+        raise ValueError(f"Missing recorded results for epoch {epoch} ({len(records)} of {expected[epoch]})")
+    bases = {}
+    for (_, _, key, index), record in records.items():
+        if record["request"] != public[key]["request"] or record["seed_entropy"] != [
+            *public[key]["seed_entropy"][:-1],
+            index,
+        ]:
+            raise ValueError(f"Public request or seed mismatch for {key}")
+        if record.get("base_members_encoded") is None:
+            continue
+        # Supplied exact observations are clamped, so compare free noise only at matching masks.
+        seed = tuple(record["seed_entropy"])
+        members, values, mask = (
+            np.asarray(record[name]) for name in ("base_members_encoded", "base_fields_encoded", "observed")
+        )
+        old_members, old_values, old_mask = bases.setdefault(seed, (members, values, mask))
+        common = ~(mask | old_mask)
+        if not np.array_equal(members, old_members) or not np.array_equal(values[common], old_values[common]):
+            raise ValueError(f"Unpaired member or free field base for {key}, draw {index}")
+    return panel, records
