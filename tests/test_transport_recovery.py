@@ -44,7 +44,7 @@ def verify_recovery(uninterrupted, resumed):
     assert left["epoch"] == 3 and left["schedule_age"] == 101 and left["best"]["epoch"] == 2
     for epoch in (1, 2, 3):
         original, restored = (
-            load_trusted_checkpoint(path / f"metrics/draws_{epoch:04d}.pt") for path in (uninterrupted, resumed)
+            load_trusted_checkpoint(path / f"metrics/draws_{epoch:04d}.pt")["batches"] for path in (uninterrupted, resumed)
         )
         assert _equal_tree(original, restored)
     assert any(g["family"] == "joint" for batch in original for g in batch["keys"])

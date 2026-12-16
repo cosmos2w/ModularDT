@@ -205,7 +205,7 @@ def _fit(run, provider, stop, device, resume, progress):
             },
         )
         if provider.qualification:
-            _atomic_torch_save(run / f"metrics/draws_{epoch:04d}.pt", provider.examples)
+            _atomic_torch_save(run / f"metrics/draws_{epoch:04d}.pt", {"batches": provider.examples})
         if held is not None:
             _snapshot_alias(latest, latest.parent / f"epoch_{epoch:04d}.pt")
             _atomic_json(run / f"metrics/exposures_{epoch:04d}.json", dict(provider.exposures))
