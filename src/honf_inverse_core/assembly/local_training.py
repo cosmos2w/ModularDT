@@ -37,6 +37,7 @@ CONFIGURATIONS = {
     "Context_Aligned_Assembly": (0.25, 0.0),
     "Context_and_Member_Assembly": (0.25, 0.20),
 }
+CONSTRAINED_CONFIGURATIONS = {"Balanced_Field_Assembly": False, "Residual_Field_Assembly": True}
 FAMILIES = ("four_values", "one_value", "point_band", "contrast", "aggregate")
 TERMS = (
     ("design", "Mean squared free design velocity error, balancing positions and attributes"),
@@ -78,6 +79,18 @@ def local_recipe(configuration, sources, *, precision="float32"):
         "runtime": {"plot_every_steps": 10},
         "validation_period": 100,
     }
+
+
+def constrained_recipe(configuration, sources):
+    """Both arms share the complete schedule, differing only in explicit residual features."""
+    config = local_recipe("Physical_Field_Assembly", sources)
+    config.update(
+        configuration=configuration,
+        residual=CONSTRAINED_CONFIGURATIONS[configuration],
+        curriculum=[{"start": 1, "rotation": 3}, {"start": 501, "rotation": 10}],
+        visits={"scene": 351, "request": 175, "revision_opposite": 88, "revision_magnitude": 88},
+    )
+    return config
 
 
 class VisitSchedule:
@@ -135,12 +148,18 @@ def recording_definitions(config):
         {"name": name, "weight": weight, "meaning": meaning}
         for (name, meaning), weight in zip(TERMS, weights, strict=True)
     ]
+    constrained = config["configuration"] in CONSTRAINED_CONFIGURATIONS
+    if constrained:
+        losses = losses[:3] + [{"name": "early", "weight": 0.1, "meaning": "Early free-field velocity error"}]
     active = [term for term in losses if term["weight"]]
     absence = [
         name
         for name in MISSING
         if name not in {"context_missing", "member_missing"} or config[name.split("_")[0] + "_weight"]
     ]
+
+    if constrained:
+        absence = []
 
     def column(name, dtype, unit, meaning):
         return {"name": name, "dtype": dtype, "unit": unit, "meaning": meaning}
@@ -158,6 +177,9 @@ def recording_definitions(config):
             for name in absence
         ],
     ]
+    if constrained:
+        columns[1].update(unit="visits", meaning="Scene-first and request-first examples, including revisions")
+        columns = [item for item in columns if item["name"] not in (*BASE_TRIALS, "loss_common")]
     return {
         "training_columns": [
             *columns,
@@ -167,9 +189,15 @@ def recording_definitions(config):
         ],
         "validation_columns": columns,
         "loss_terms": losses,
-        "common_accumulation_order": ["design", "field", "geometry"],
-        "total_accumulation_order": ["common", *(term["name"] for term in active[3:])],
-        "training_reduction": "Mean over all visits of per-state objective contributions weighted by geometry frequency",
+        "common_accumulation_order": ["design", "field", "geometry"] if not constrained else [],
+        "total_accumulation_order": [term["name"] for term in active]
+        if constrained
+        else ["common", *(term["name"] for term in active[3:])],
+        "training_reduction": (
+            "Mean across visits, inverse geometry frequency normalized on scene visits only, unit request weights"
+            if constrained
+            else "Mean over all visits of per-state objective contributions weighted by geometry frequency"
+        ),
         "validation_reduction": "Equal-weight mean across the fixed held-state panel with paired time and noise",
     }
 
@@ -226,6 +254,16 @@ def restore_local_generator(checkpoint, device="cpu"):
     return model.to(device).eval(), state["public_normalization"]
 
 
+def restore_constrained_generator(checkpoint, device="cpu"):
+    """Load only the public decoder and the raw generator for a recorded fit."""
+    from .constrained_network import ConstrainedNetwork
+
+    state = load_trusted_checkpoint(checkpoint)
+    model = ConstrainedNetwork(LocalSpec(**state["spec"]), residual=CONSTRAINED_CONFIGURATIONS[state["configuration"]])
+    model.load_state_dict(state["model"])
+    return model.to(device).eval(), state["public_normalization"]
+
+
 def _run_objective(model, provider, batches, config, definitions, epoch, device, optimizer=None):
     training = optimizer is not None
     model.train(training)
@@ -234,8 +272,11 @@ def _run_objective(model, provider, batches, config, definitions, epoch, device,
     visits = updates = 0
     base_trials = {}
     term_weights = {term["name"]: term["weight"] for term in definitions["loss_terms"]}
+    constrained = config["configuration"] in CONSTRAINED_CONFIGURATIONS
+    if constrained:
+        from .constrained_objective import constrained_losses
     for batch in batches:
-        for name in BASE_TRIALS:
+        for name in () if constrained else BASE_TRIALS:
             counts = getattr(batch, name)
             if counts is not None:
                 base_trials[name] = base_trials.get(name, 0) + int(counts.sum())
@@ -243,17 +284,21 @@ def _run_objective(model, provider, batches, config, definitions, epoch, device,
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-            values = local_losses(
-                model,
-                batch,
-                provider.geometry_penalty,
-                context_weight=config["context_weight"],
-                member_weight=config["member_weight"],
-            )
+            if constrained:
+                values = constrained_losses(model, batch, provider.geometry_penalty)
+            else:
+                values = local_losses(
+                    model,
+                    batch,
+                    provider.geometry_penalty,
+                    context_weight=config["context_weight"],
+                    member_weight=config["member_weight"],
+                )
             weighted = {name: values[name] * weight for name, weight in term_weights.items() if weight}
-            values["common"] = weighted["common"] = reduce(
-                add, (weighted[name] for name in definitions["common_accumulation_order"])
-            )
+            if definitions["common_accumulation_order"]:
+                values["common"] = weighted["common"] = reduce(
+                    add, (weighted[name] for name in definitions["common_accumulation_order"])
+                )
             values["total"] = reduce(add, (weighted[name] for name in definitions["total_accumulation_order"]))
             objective = values["total"].mean()
         if training:
@@ -359,20 +404,29 @@ def _fit_locked(run, provider, config, stop, device, resume, progress):
     )
     seed_all(config["model_seed"])
     torch.use_deterministic_algorithms(True)
-    model = LocalAssemblyNetwork(provider.spec).to(device)
+    constrained = config["configuration"] in CONSTRAINED_CONFIGURATIONS
+    if constrained:
+        from .constrained_network import ConstrainedNetwork
+
+        model = ConstrainedNetwork(provider.spec, residual=config["residual"]).to(device)
+    else:
+        model = LocalAssemblyNetwork(provider.spec).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["peak_lr"], weight_decay=config["weight_decay"])
-    scheduler = VisitSchedule(provider.fit_views, config["input_seed"], config["curriculum"])
+    scheduler = (
+        provider if constrained else VisitSchedule(provider.fit_views, config["input_seed"], config["curriculum"])
+    )
     completed, updates = 0, 0
     best = {"epoch": None, "loss_common": None}
-    public_normalization = provider.public_normalization
-    training_normalization = provider.training_normalization
+    public_normalization = provider.normalization if constrained else provider.public_normalization
+    training_normalization = {} if constrained else provider.training_normalization
     spec = asdict(provider.spec)
     period = config["validation_period"]
     if resume:
         state = load_trusted_checkpoint(checkpoint)
         completed, updates, best = (state[key] for key in ("epoch", "updates", "best"))
         if (
-            state["spec"] != spec
+            (constrained and state["configuration"] != config["configuration"])
+            or state["spec"] != spec
             or not _equal_tree(state["public_normalization"], public_normalization)
             or not _equal_tree(state["training_normalization"], training_normalization)
         ):
@@ -416,24 +470,35 @@ def _fit_locked(run, provider, config, stop, device, resume, progress):
         "plot_seconds": 0.0,
     }
     size = config["batch_size"]
+
+    def minibatches(batch):
+        return (batch.select(slice(i, i + size)) for i in range(0, len(batch.time), size))
+
+    validation_panel = provider.validation(config["validation_seed"]) if constrained else None
+    objective_key = "loss_total" if constrained else "loss_common"
     bar = tqdm(range(completed + 1, stop + 1), desc=run.name, disable=not progress)
     for epoch in bar:
         begin = perf_counter()
         for group in optimizer.param_groups:
             group["lr"] = learning_rate(config, epoch)
-        rows, views = scheduler.plan(epoch)
-        batches = (
-            provider.batch(rows[start : start + size], views[start : start + size], scheduler.draw)
-            for start in range(0, len(rows), size)
-        )
+        if constrained:
+            examples = provider.epoch(epoch)
+            if len(examples.time) != sum(config["visits"].values()):
+                raise ValueError("Wrong number of constrained visits")
+            batches = minibatches(examples)
+        else:
+            rows, views = scheduler.plan(epoch)
+            batches = (
+                provider.batch(rows[start : start + size], views[start : start + size], scheduler.draw)
+                for start in range(0, len(rows), size)
+            )
         row = _run_objective(model, provider, batches, config, definitions, epoch, device, optimizer)
         trained = perf_counter()
         row_val = None
         if epoch % period == 0:
-            row_val = _run_objective(
-                model, provider, _validation_batches(provider, config), config, definitions, epoch, device
-            )
-            value = row_val["loss_common"]
+            validation_batches = minibatches(validation_panel) if constrained else _validation_batches(provider, config)
+            row_val = _run_objective(model, provider, validation_batches, config, definitions, epoch, device)
+            value = row_val[objective_key]
             if best["epoch"] is None or value < best["loss_common"]:
                 best = {"epoch": epoch, "loss_common": value}
         validated = perf_counter()
@@ -444,6 +509,7 @@ def _fit_locked(run, provider, config, stop, device, resume, progress):
         _atomic_torch_save(
             checkpoint,
             {
+                **({"configuration": config["configuration"]} if constrained else {}),
                 "spec": spec,
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -456,6 +522,8 @@ def _fit_locked(run, provider, config, stop, device, resume, progress):
                 "best": best,
             },
         )
+        if constrained and (row_val is not None or epoch == stop):
+            _atomic_json(run / "metrics" / f"exposures_{epoch:04d}.json", provider.audit())
         if row_val is not None:
             _snapshot_alias(checkpoint, checkpoint.parent / f"epoch_{epoch:04d}.pt")
         if best["epoch"] == epoch:
@@ -485,7 +553,7 @@ def _fit_locked(run, provider, config, stop, device, resume, progress):
                 "elapsed_seconds": end - start_process,
             },
         )
-        bar.set_postfix(common=f"{row['loss_common']:.5f}")
+        bar.set_postfix(common=f"{row[objective_key]:.5f}")
     auxiliary = sum(
         parameter.numel() for name, parameter in model.named_parameters() if name.startswith("context_projection.")
     )

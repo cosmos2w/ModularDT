@@ -31,7 +31,18 @@ def plot_local_losses(run: Path):
         ("Context alignment", "context"),
         ("Member supervision", "member"),
     ]
-    axes = list(fig.subplots(3, 3).flat)
+    constrained = bool(training and "loss_early" in training[0])
+    if constrained:
+        groups = [
+            ("Sampled training total", "total"),
+            ("Held validation total", "total"),
+            ("Design velocity", "design"),
+            ("Physical field velocity", "field"),
+            ("Geometry violation (time weighted)", "geometry"),
+            ("Early field velocity", "early"),
+        ]
+        fig.set_size_inches(12, 7)
+    axes = list(fig.subplots(2 if constrained else 3, 3).flat)
     for ax, (title, name) in zip(axes, groups):
         ax.set_title(title)
         ax.set_xlabel("Completed epoch")
@@ -39,6 +50,8 @@ def plot_local_losses(run: Path):
         key = "loss_" + name
         values = []
         for records, label in ((training, "Sampled train"), (validation, "Held validation")):
+            if constrained and name == "total" and ((ax is axes[0]) != (records is training)):
+                continue
             selected = [(int(row["epoch"]), float(row[key])) for row in records if row.get(key)]
             if selected:
                 x, y = zip(*selected)
@@ -52,8 +65,10 @@ def plot_local_losses(run: Path):
                 ax.set_ylabel("Loss (symlog)")
             ax.grid(alpha=0.25)
             ax.legend(fontsize=8)
-            if not validation:
+            if not validation and not constrained:
                 ax.text(0.98, 0.04, "Validation pending", ha="right", transform=ax.transAxes, fontsize=8)
+        elif constrained and ax is axes[1]:
+            ax.text(0.5, 0.5, "Validation pending", transform=ax.transAxes, ha="center")
         else:
             ax.text(0.5, 0.5, "Inactive", transform=ax.transAxes, ha="center")
             ax.set_axis_off()

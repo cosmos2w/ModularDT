@@ -27,6 +27,7 @@ _decoder_execution = ContextVar("anchored_decoder_execution", default="checkpoin
 _training_execution = ContextVar("anchored_training_execution", default=False)
 _retention_cutoff = ContextVar("anchored_retention_cutoff", default=None)
 _checkpoint_integer_plans = ContextVar("anchored_checkpoint_integer_plans", default=False)
+_applied_member_read_observer = ContextVar("anchored_applied_member_read_observer", default=None)
 _MESSAGE_REUSE_MODES = ("coefficient_only", "receiver_specific")
 _MESSAGE_CONTRAST_MODES = ("native", "off", "head_mean", "head_mean_norm_matched")
 _MESSAGE_COUNT_KEYS = (
@@ -34,6 +35,22 @@ _MESSAGE_COUNT_KEYS = (
     "query_receiver_message_value_pairs",
     "query_receiver_message_projection_rows",
 )
+
+
+@contextmanager
+def observe_applied_member_reads(observer):
+    """Observe one inference scope's coalesced original-member reads per query tile.
+
+    Receives the prepared organization, query tile, sorted query/member keys,
+    and applied coefficients. The observer treats these tensors as read-only.
+    Each key is a flattened query position times the scene's total member
+    count plus a slot on the concatenated M/E axis.
+    """
+    token = _applied_member_read_observer.set(observer)
+    try:
+        yield
+    finally:
+        _applied_member_read_observer.reset(token)
 
 
 @contextmanager
@@ -1498,6 +1515,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             fields = self._joint_field(qstates, module_context, contexts["E"])
         fields = fields * self._query_mask(query)[..., None].to(fields)
         counts["query_joint_field_head_rows"] = query.batch_size * query.num_queries
+        observer = _applied_member_read_observer.get()
+        if observer is not None:
+            observer(prepared, query, union_keys, coalesced)
         trace = None
         if return_trace:
             trace = {"anchor_indices": query.anchor_indices, "anchor_weights": query.anchor_weights,
