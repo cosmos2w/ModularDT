@@ -283,14 +283,16 @@ def _record_attempts(records, family, key, count):
 
 
 def _fixed_summary(panels, indexed, common, epoch, method, size, selection):
-    primary = panels.small_ids if epoch == 100 else panels.primary_ids
-    broad = panels.small_ids if epoch == 100 else panels.broad_ids
+    operational = bool(next(iter(indexed.values())).get("operational"))
+    small = epoch == 100 or operational
+    primary = panels.small_ids if small else panels.primary_ids
+    broad = panels.small_ids if small else panels.broad_ids
     families = {"broad": broad}
-    if epoch >= 500:
+    if epoch == 1000 or (epoch == 500 and not operational):
         families["magnitude"] = tuple(pair[side] for pair in panels.magnitude_pairs for side in ("near", "far"))
-        if method != "historical_direct":
+        if not operational and method != "historical_direct":
             families["joint"] = panels.joint_ids
-    if epoch == 1000:
+    if epoch == 1000 and not operational:
         families["reserved"] = tuple(pair[side] for pair in panels.reserved_pairs for side in ("near", "far"))
     results = {}
     for family, ids in families.items():
@@ -307,7 +309,7 @@ def _fixed_summary(panels, indexed, common, epoch, method, size, selection):
         results[family] = _summary(list(details.values()))
         if family == "broad":
             results["primary"] = _summary([details[key] for key in primary])
-            if epoch >= 500:
+            if not small:
                 results["reversal"] = _pairs_summary(panels, details, panels.pairs, ("low", "high"))
         if family in ("magnitude", "reserved"):
             pairs = panels.magnitude_pairs if family == "magnitude" else panels.reserved_pairs
@@ -630,7 +632,7 @@ def summarize_assessment(panels, records, epoch, *, data=None):
                 budgets["policy_observed_first"] = _fixed_summary(
                     panels, indexed, common, epoch, method, 1, "policy_observed"
                 )
-        if epoch == 1000 and method in (*_INDEPENDENT, *_TRAJECTORY):
+        if epoch == 1000 and not result["operational"] and method in (*_INDEPENDENT, *_TRAJECTORY):
             independent = method in _INDEPENDENT
             budgets["five_read_allowance"] = (
                 _fixed_summary(panels, indexed, common, epoch, method, 5, "terminal")

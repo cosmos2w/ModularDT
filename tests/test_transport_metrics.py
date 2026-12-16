@@ -169,3 +169,16 @@ def test_early_review_and_loading_duplicate_records(panels, tmp_path):
     assert result["primary"]["hits"] == 1 and "magnitude" not in result
     with pytest.raises(ValueError, match="Duplicate assessment result"):
         summarize_assessment(panels, [outcome, outcome], 100)
+
+
+def test_operational_summary_uses_only_scheduled_directions(panels):
+    rows = [
+        dict(_row(panels.requests[key], "broad", "transport", "Initial_Field_Transport"), operational=True)
+        for key in panels.small_ids
+    ]
+    method = summarize_assessment(panels, rows, 1000)["methods"]["Initial_Field_Transport/transport/operational"]
+    budget = method["budgets"]["terminal_first"]
+    assert set(budget) == {"broad", "primary", "magnitude"}
+    assert budget["primary"]["scheduled_requests"] == budget["primary"]["hits"] == 39
+    assert budget["magnitude"]["scheduled_requests"] == 132
+    assert "ensembles" not in method
