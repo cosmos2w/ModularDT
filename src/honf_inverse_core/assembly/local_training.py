@@ -339,6 +339,9 @@ def _validation_batches(provider, config):
 def _snapshot_alias(latest, target):
     temp = target.with_suffix(".tmp")
     temp.unlink(missing_ok=True)
+    # POSIX rename is a no-op for two links to the same inode on resume.
+    if target.exists() and target.samefile(latest):
+        return
     temp.hardlink_to(latest)
     temp.replace(target)
 

@@ -159,3 +159,14 @@ def test_actions_on_first_record_before_scalar_history(tmp_path):
         np.testing.assert_array_equal(history["sample"][0, 0], action.sample)
         assert np.isnan(history["states"][0, 1]).all()
         assert history["native_union_rows"].sum() == 160
+
+
+def test_reaffirming_a_milestone_on_resume_leaves_no_extra_link(tmp_path):
+    from honf_inverse_core.assembly.local_training import _snapshot_alias
+
+    latest, milestone = tmp_path / "latest.pt", tmp_path / "epoch_0100.pt"
+    latest.write_bytes(b"committed")
+    _snapshot_alias(latest, milestone)
+    _snapshot_alias(latest, milestone)
+    assert milestone.samefile(latest)
+    assert not milestone.with_suffix(".tmp").exists()
