@@ -119,6 +119,7 @@ def test_validation_has_only_the_realized_and_distribution_costs():
     from types import SimpleNamespace
 
     from channelthermal.inverse.transport_training import score_paths
+
     from honf_inverse_core.assembly.transport_objective import Reference
     from honf_inverse_core.assembly.transport_recording import total
 
@@ -144,8 +145,13 @@ def test_actions_on_first_record_before_scalar_history(tmp_path):
     members = np.arange(6).reshape(2, 3)
     action = SimpleNamespace(mean=members, sample=members + 1)
     state = SimpleNamespace(members=members, stage=0, observation=SimpleNamespace(work={"native_union_rows": 160}))
-    path = SimpleNamespace(request=SimpleNamespace(count=2), states=[state], actions=[action], noise=np.zeros((4, 2, 3)),
-                           failure="failed_at_next_read")
+    path = SimpleNamespace(
+        request=SimpleNamespace(count=2),
+        states=[state],
+        actions=[action],
+        noise=np.zeros((4, 2, 3)),
+        failure="failed_at_next_read",
+    )
     provider = SimpleNamespace(examples=[("pair_key", path)])
     TransportProvider.save_actions(provider, tmp_path, 1)
     with np.load(tmp_path / "metrics/actions/epoch_0001.npz") as history:

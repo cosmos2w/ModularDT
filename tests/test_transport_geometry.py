@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
 from channelthermal.inverse.local_assembly import (
     AXIS_LENGTHS,
     DOMAIN,
@@ -20,6 +19,7 @@ from channelthermal.inverse.local_assembly import (
 )
 from channelthermal.inverse.transport_controls import bounded_search, draw_matched_direct
 from channelthermal.inverse.transport_geometry import MEMBER_RANGE, SENSOR_DISTANCE, TransportGeometry
+
 from honf_inverse_core.assembly.local_types import LocalSpec
 
 

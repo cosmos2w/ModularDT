@@ -323,7 +323,7 @@ class TransportData:
         )
         return pools, pairs
 
-    @lru_cache(maxsize=8192)
+    @lru_cache(maxsize=8192)  # noqa: B019 - finite per-process FIT lookup through the run
     def fit_answers(self, request):
         """Score every required term on one measured compatible record in saved FIT order."""
         return tuple(
@@ -331,7 +331,7 @@ class TransportData:
             if all(term["met"] for term in self.compiler.score_terms(request, state.fields, state.valid, state.reductions))
         )
 
-    @lru_cache(maxsize=8192)
+    @lru_cache(maxsize=8192)  # noqa: B019 - finite per-process FIT lookup through the run
     def reference(self, request):
         """Give equal mass to distinct satisfying geometries, then to their saved states."""
         entry = self._requests_by_spec.get(request)

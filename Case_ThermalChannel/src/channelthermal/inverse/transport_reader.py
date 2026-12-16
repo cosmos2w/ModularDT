@@ -172,7 +172,7 @@ class TransportReader:
 
     @property
     def identity(self):
-        self.model
+        _ = self.model
         return dict(self._identity)
 
     @cached_property
