@@ -66,11 +66,11 @@ def service_profiles(panels, records):
     """Compare like returned sets under fixed caps and measured per-request time."""
     by_method = defaultdict(lambda: defaultdict(list))
     kinds = {}
+    two_read = set()
     for row in records:
         method = row["method"]
         if (
             row["epoch"] != 1000
-            or row.get("operational")
             or method not in DIRECT + POLICIES
             or row["family"] not in ("broad", "magnitude", "joint", "reserved")
         ):
@@ -78,6 +78,8 @@ def service_profiles(panels, records):
         label = assessment_method(row)
         by_method[label][row["request_id"]].append(row)
         kinds[label] = method
+        if row.get("operational"):
+            two_read.add(label)
     for groups in by_method.values():
         for key, rows in groups.items():
             rows.sort(key=lambda row: row["draw"])
@@ -92,18 +94,22 @@ def service_profiles(panels, records):
         "reversal": (panels.broad_ids, contrasts),
         "joint": (panels.joint_ids, ()),
         "alternatives": (panels.small_ids, ()),
+        "small": (panels.small_ids, ()),
     }
     result = {}
     for label, groups in by_method.items():
         independent = kinds[label] in DIRECT
         result[label] = {}
         for section, (keys, pair_keys) in sections.items():
+            timed_subset = section in ("magnitude", "small")
+            if label in two_read and not timed_subset:
+                continue
             alternatives = section == "alternatives"
             size = (5 if independent else 1) * (4 if alternatives else 1)
             caps = [_account(groups, keys, pair_keys, n, alternatives=alternatives) for n in range(1, size + 1)]
             matched = {}
             for policy, reference in by_method.items():
-                if kinds[policy] == "transport":
+                if kinds[policy] == "transport" and (policy not in two_read or timed_subset):
                     matched[policy] = _account(groups, keys, pair_keys, size, reference, alternatives=alternatives)
             result[label][section] = {"by_attempt": caps, "within_policy_time": matched}
     return result

@@ -36,7 +36,20 @@ def test_time_matching_has_no_free_part_of_an_attempt():
                         "elapsed_seconds": 0.25 if independent else 0.9,
                     }
                 )
+    records.extend(
+        [
+            dict(row, operational=True, elapsed_seconds=0.55, calls=2)
+            for row in records
+            if row["method"] == "transport" and row["draw"] == 0
+        ]
+    )
     result = service_profiles(panels, records)
+    operational = "Current_Policy/transport/operational"
+    assert set(result[operational]) == {"small", "magnitude"}
+    assert result[operational]["magnitude"]["by_attempt"][0]["reads"] == 4
+    direct = result["Independent_Proposals/matched_direct"]
+    assert direct["magnitude"]["within_policy_time"][operational]["attempts"] == 4
+    assert operational not in direct["alternatives"]["within_policy_time"]
     fixed = result["Independent_Proposals/matched_direct"]["magnitude"]
     assert fixed["by_attempt"][-1]["complete_pairs"] == 1
     matched = fixed["within_policy_time"]["Current_Policy/transport"]
