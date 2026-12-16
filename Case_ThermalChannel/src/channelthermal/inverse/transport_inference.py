@@ -14,8 +14,10 @@ from .transport_geometry import TransportGeometry
 from .transport_observations import SPAN, ThermalObservations, VisibleState
 
 
-def restore_policy(checkpoint, round1_root, device):
+def restore_policy(checkpoint, round1_root, device, *, expected_epoch=None):
     state = load_trusted_checkpoint(checkpoint)
+    if expected_epoch is not None and state.get("epoch") != expected_epoch:
+        raise ValueError(f"Expected transport epoch {expected_epoch}, received {state.get('epoch')}")
     model = MemberTransport(TransportSpec(**state["spec"]))
     model.load_state_dict(state["model"])
     normalization = state["public_normalization"]
@@ -32,12 +34,17 @@ def attempt(compiler, spec, request, seeds, *, raw_members=None, independent=Fal
     geometry = TransportGeometry.from_request(compiler, request, member_ids=member_ids, free=free)
     source, mode, action = seeds[:3]
     start = geometry.start(np.random.default_rng(source), raw_members=raw_members, independent=independent)
+    noise = np.random.default_rng(action).standard_normal((len(spec.ranges), request.count, spec.axis_dim))
+    if member_ids is not None:
+        # A supplied layout may be reordered. Its innovations follow persistent IDs.
+        order = sorted(range(request.count), key=lambda i: str(geometry.member_ids[i]))
+        noise = noise[:, np.argsort(order)]
     return Attempt(
         request,
         geometry,
         start,
         np.random.default_rng(mode).standard_normal(spec.mode_dim),
-        np.random.default_rng(action).standard_normal((len(spec.ranges), request.count, spec.axis_dim)),
+        noise,
     )
 
 

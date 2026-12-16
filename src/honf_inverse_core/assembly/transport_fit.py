@@ -184,6 +184,8 @@ def _fit(run, provider, stop, device, resume, progress):
         validated = perf_counter()
         if epoch == stop and any(not torch.isfinite(p).all() for p in model.parameters()):
             raise FloatingPointError("Nonfinite inverse weights")
+        if not provider.qualification:
+            provider.save_actions(run, epoch)
         append_scalar_rows(history, training_columns, [row])
         if held is not None:
             append_scalar_rows(validation, held_columns, [held])

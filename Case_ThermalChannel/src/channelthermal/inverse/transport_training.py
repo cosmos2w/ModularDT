@@ -245,7 +245,11 @@ class TransportProvider:
             for group in batch:
                 self.exposures[group.key] += 1
                 row[group.family] += 1
-            if self.qualification:
+            if not self.qualification:
+                for group, first, second in zip(batch, paths[::2], paths[1::2], strict=True):
+                    for path in (first, second):
+                        self.examples.append((group.key, path))
+            else:
                 self.examples.append(
                     {
                         "keys": [asdict(g) for g in batch],
@@ -271,3 +275,31 @@ class TransportProvider:
             for name in ("noise", "mean"):
                 row[name + "_rms"] = np.sqrt(row.pop(name + "_square") / max(1, row["actions"]))
         return dict(row)
+
+    def save_actions(self, run, epoch):
+        """Retain all sampled decisions separately from checkpoints and scalar histories."""
+        target = run / "metrics/actions" / f"epoch_{epoch:04d}.npz"
+        target.parent.mkdir(exist_ok=True)
+        paths = [p for _, p in self.examples]
+        shape = len(paths), len(paths[0].noise), max(p.request.count for p in paths), len(SPAN)
+        arrays = {key: np.full(shape, np.nan, np.float32) for key in ("mean", "sample")}
+        states = np.full((shape[0], shape[1] + 1, *shape[2:]), np.nan, np.float64)
+        calls = np.zeros(states.shape[:2], np.int32)
+        for i, path in enumerate(paths):
+            for k, action in enumerate(path.actions):
+                for name, rows in arrays.items():
+                    rows[i, k, : path.request.count] = getattr(action, name)
+            for state in path.states:
+                states[i, state.stage, : path.request.count] = state.members
+                calls[i, state.stage] = state.observation.work["native_union_rows"]
+        with target.with_suffix(".tmp").open("wb") as stream:
+            np.savez_compressed(
+                stream,
+                **arrays,
+                states=states,
+                native_union_rows=calls,
+                keys=[key for key, _ in self.examples],
+                failures=[p.failure or "" for p in paths],
+            )
+        target.with_suffix(".tmp").replace(target)
+        self.examples.clear()

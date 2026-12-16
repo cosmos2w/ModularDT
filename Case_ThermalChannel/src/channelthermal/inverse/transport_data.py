@@ -76,6 +76,10 @@ class FitRequest:
     levels: tuple[int, ...]
     groups: tuple[tuple[str, tuple[str, ...]], ...]
 
+    @property
+    def case_ids(self):
+        return tuple(case_id for _, case_ids in self.groups for case_id in case_ids)
+
 
 @dataclass(frozen=True)
 class TransportGroup:

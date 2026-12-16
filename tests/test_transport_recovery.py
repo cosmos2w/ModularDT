@@ -44,7 +44,8 @@ def verify_recovery(uninterrupted, resumed):
     assert left["epoch"] == 3 and left["schedule_age"] == 101 and left["best"]["epoch"] == 2
     for epoch in (1, 2, 3):
         original, restored = (
-            load_trusted_checkpoint(path / f"metrics/draws_{epoch:04d}.pt")["batches"] for path in (uninterrupted, resumed)
+            load_trusted_checkpoint(path / f"metrics/draws_{epoch:04d}.pt")["batches"]
+            for path in (uninterrupted, resumed)
         )
         assert _equal_tree(original, restored)
     assert any(g["family"] == "joint" for batch in original for g in batch["keys"])
@@ -121,11 +122,15 @@ def test_validation_has_only_the_realized_and_distribution_costs():
     from honf_inverse_core.assembly.transport_objective import Reference
     from honf_inverse_core.assembly.transport_recording import total
 
-    paths = [SimpleNamespace(cost=4., task=4., passed=False, initial_pass=False, failure="failed",
-                             states=[], motion=lambda _: 0.)] * 2
-    terms, _, _ = score_paths(paths, [SimpleNamespace(pair_id=None)],
-                              [Reference((), np.array([]), 0, 1., 1.)], 4, training=False)
+    paths = [
+        SimpleNamespace(
+            cost=4.0, task=4.0, passed=False, initial_pass=False, failure="failed", states=[], motion=lambda _: 0.0
+        )
+    ] * 2
+    terms, _, _ = score_paths(
+        paths, [SimpleNamespace(pair_id=None)], [Reference((), np.array([]), 0, 1.0, 1.0)], 4, training=False
+    )
     definition = definitions()
     terms.update(epoch=100, age=100, total=total(terms, definition, validation=True))
-    assert terms["total"] == 4.
+    assert terms["total"] == 4.0
     assert set(terms) == {col["name"] for col in definition["validation_columns"]}

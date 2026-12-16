@@ -108,6 +108,8 @@ def plot(run):
         ax.set_xlabel("Completed epoch")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         records = validation if index == 1 else history
+        if len(records) == 1:
+            ax.set_xticks([int(records[0]["epoch"])])
         if not records:
             ax.text(0.5, 0.5, "Validation pending", ha="center", transform=ax.transAxes)
             continue
