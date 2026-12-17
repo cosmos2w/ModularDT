@@ -201,10 +201,9 @@ def _epoch(
     return row
 
 
-def _recording(run, resolved, resume):
+def _recording(run, resolved, resume, expected):
     config_path = run / CONFIG_PATH
     definition_path = run / DEFINITION_PATH
-    expected = recording_definitions()
     if not resume:
         if any(
             (run / name).exists()
@@ -282,6 +281,7 @@ def fit_response(
     resume=False,
     stop_after=None,
     disable_progress=False,
+    definitions=None,
 ):
     """Fit a response model with packed device-resident factual and paired base tensors.
 
@@ -291,10 +291,6 @@ def fit_response(
     banks, panel and model identity belong in the supplied resolved configuration. Runtime device
     selection comes from the supplied model and tensors.
     """
-    config = _resolved_config(config)
-    stop = config["total_epochs"] if stop_after is None else stop_after
-    if type(stop) is not int or not 1 <= stop <= config["total_epochs"]:
-        raise ValueError("stop_after must be a positive epoch inside the saved schedule")
     device = next(model.parameters()).device
     sizes = _packed_sizes(train, device), _packed_sizes(validation, device)
     if not all(parameter.dtype == torch.float32 and parameter.device == device for parameter in model.parameters()):
@@ -309,11 +305,52 @@ def fit_response(
     provider = {"sizes": sizes, "train_eligible_counts": [mask.sum(0).tolist() for mask in masks]}
     if not any(sum(counts) for counts in provider["train_eligible_counts"]):
         raise ValueError("The response training bank has no labelled bases")
+    return fit_packed(
+        model,
+        loss,
+        train=train,
+        validation=validation,
+        run=run,
+        config=config,
+        provider=provider,
+        masks=masks,
+        normalization=normalization,
+        definitions=definitions or recording_definitions(),
+        epoch_fn=_epoch,
+        resume=resume,
+        stop_after=stop_after,
+        disable_progress=disable_progress,
+    )
+
+
+def fit_packed(
+    model,
+    loss,
+    *,
+    train,
+    validation,
+    run,
+    config,
+    provider,
+    masks,
+    normalization,
+    definitions,
+    epoch_fn,
+    resume,
+    stop_after,
+    disable_progress,
+):
+    """Use the same locked checkpoint, schedule and ordered recording for all packed objectives."""
+    config = _resolved_config(config)
+    stop = config["total_epochs"] if stop_after is None else stop_after
+    if type(stop) is not int or not 1 <= stop <= config["total_epochs"]:
+        raise ValueError("stop_after must be a positive epoch inside the saved schedule")
+    device = next(model.parameters()).device
     run = Path(run)
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".training.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        definitions = _recording(run, config, resume)
+        definitions = _recording(run, config, resume, definitions)
         link_local_history(run)
         started = perf_counter()
         receipt = {
@@ -342,6 +379,7 @@ def fit_response(
                 resume,
                 disable_progress,
                 started,
+                epoch_fn,
             )
         except BaseException as exc:
             _atomic_json(status, dict(receipt, status="failed", ended_ns=time_ns(), error=str(exc)))
@@ -367,6 +405,7 @@ def _fit_locked(
     resume,
     disable_progress,
     started,
+    epoch_fn,
 ):
     device = next(model.parameters()).device
     tables = tuple(
@@ -421,13 +460,13 @@ def _fit_locked(
         torch.cuda.reset_peak_memory_stats(device)
     _atomic_json(run / f"environment/start_{completed}_{time_ns()}.json", environment)
     if completed == stop:
-        plot_loss_curves(run)
+        plot_loss_curves(run, definitions)
     bar = tqdm(range(completed + 1, stop + 1), desc=run.name, unit="epoch", disable=disable_progress)
     for epoch in bar:
         rate = learning_rate(schedule, epoch)
         optimizer.param_groups[0]["lr"] = rate
         epoch_options = {"batch_size": config["batch_size"], "definitions": definitions}
-        row = _epoch(
+        row = epoch_fn(
             model,
             loss,
             train,
@@ -441,10 +480,11 @@ def _fit_locked(
         row["epoch"] = epoch
         held = None
         if epoch % validation_period == 0 or epoch == terminal:
-            held = _epoch(model, loss, validation, provider["sizes"][1], **epoch_options)
+            held = epoch_fn(model, loss, validation, provider["sizes"][1], **epoch_options)
             held["epoch"] = epoch
-            if held["field"] is not None and (best["epoch"] is None or held["field"] < best["value"]):
-                best = {"epoch": epoch, "value": held["field"]}
+            diagnostic = held[definitions.get("selection_metric", "field")]
+            if diagnostic is not None and (best["epoch"] is None or diagnostic < best["value"]):
+                best = {"epoch": epoch, "value": diagnostic}
         request = _pending_clean_stop_request(run, CLEAN_STOP_REQUEST)
         reason = None
         if epoch == terminal:
@@ -472,10 +512,12 @@ def _fit_locked(
             "stop_reason": reason,
             "clean_stop_request": request,
         }
+        if "parent" in config and "configuration" in config:
+            state.update(configuration=config["configuration"], seed=config["seed"], parent=config["parent"])
         _atomic_torch_save(latest, state)
         _publish(latest, state, run)
         if epoch == 1 or epoch % config["runtime"]["plot_every_steps"] == 0 or held is not None or reason:
-            plot_loss_curves(run)
+            plot_loss_curves(run, definitions)
         _atomic_json(
             run / "logs/progress.json",
             {

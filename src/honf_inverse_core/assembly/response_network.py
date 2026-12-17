@@ -72,11 +72,10 @@ class SignedResponse(nn.Module):
         self.channel = nn.Parameter(torch.randn(channels, 16) / 4)
         self.properties = nn.Linear(width, 16 * axes * (1 + int(quadratic)))
 
-    def forward(
+    def encode(
         self,
         members,
         active,
-        free,
         positions,
         values,
         valid,
@@ -123,6 +122,26 @@ class SignedResponse(nn.Module):
         bias = self.bias(edge).permute(0, 3, 1, 2)
         for exchange in self.exchanges:
             members, queries = exchange(members, queries, active, present, bias)
+        return members, queries, edge
+
+    def forward(
+        self,
+        members,
+        active,
+        free,
+        positions,
+        values,
+        valid,
+        relative,
+        mass,
+        shares,
+        shift_index,
+        *,
+        intervention="aligned",
+    ):
+        members, queries, edge = self.encode(
+            members, active, positions, values, valid, relative, mass, shares, shift_index, intervention=intervention
+        )
         pair = self.combine(edge + self.from_query(queries)[:, :, None] + self.from_member(members)[:, None])
         # (batch, location, member, degree, property, code) -> channel rows
         coeff = self.properties(pair).unflatten(-1, (-1, self.axes, 16)) @ self.channel.T

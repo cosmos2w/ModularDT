@@ -66,7 +66,7 @@ def total(values, definitions):
     return reduce(add, (values[name] * weights[name] for name in order))
 
 
-def plot_loss_curves(run):
+def plot_loss_curves(run, definitions=None):
     """Render canonical PDF masters and PNG previews from the committed scalar tables."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -78,17 +78,31 @@ def plot_loss_curves(run):
     directory.mkdir(parents=True, exist_ok=True)
 
     def render(training, validation, suffix):
-        figure = Figure(figsize=(10, 9), layout="constrained")
+        components = (definitions or recording_definitions())["total_accumulation_order"]
+        rows = (len(components) + 3) // 2
+        figure = Figure(figsize=(10, rows * 3), layout="constrained")
         figure.suptitle(run.name.replace("_", " "))
+        titles = {
+            "field": "Field change loss",
+            "operation": "Operation change loss",
+            "bands": "Two-band improvement loss",
+        }
         panels = (
             ("Sampled TRAIN total", "total", (("TRAIN", training),)),
             ("Held validation total", "total", (("Validation", validation),)),
-            ("Field change loss", "field", (("TRAIN", training), ("Validation", validation))),
-            ("Operation change loss", "operation", (("TRAIN", training), ("Validation", validation))),
-            ("Two-band improvement loss", "bands", (("TRAIN", training), ("Validation", validation))),
+            *(
+                (
+                    titles.get(key, key.replace("_", " ").capitalize()),
+                    key,
+                    (("TRAIN", training), ("Validation", validation)),
+                )
+                for key in components
+            ),
         )
-        axes = figure.subplots(3, 2).flat
+        axes = list(figure.subplots(rows, 2).flat)
+        units = {v["name"]: v["unit"] for v in (definitions or recording_definitions())["training_columns"]}
         for axis, (title, key, series) in zip(axes, panels):
+            unit = units[key].capitalize()
             axis.set_title(title)
             axis.set_xlabel("Completed epoch")
             axis.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -108,10 +122,10 @@ def plot_loss_curves(run):
             if measured:
                 if min(measured) > 0:
                     axis.set_yscale("log")
-                    axis.set_ylabel("Dimensionless")
+                    axis.set_ylabel(unit)
                 else:
                     axis.set_yscale("symlog", linthresh=0.001)
-                    axis.set_ylabel("Dimensionless (symlog)")
+                    axis.set_ylabel(f"{unit} (symlog)")
                 if len(series) > 1:
                     axis.legend()
                 if len(training) == 1:
@@ -120,7 +134,8 @@ def plot_loss_curves(run):
                 message = "Validation pending" if title.startswith("Held") and not validation else "Loss unavailable"
                 axis.text(0.5, 0.5, message, ha="center", transform=axis.transAxes)
             axis.grid(alpha=0.25)
-        axes[-1].set_visible(False)
+        for axis in axes[len(panels) :]:
+            axis.set_visible(False)
         for extension in ("pdf", "png"):
             path = directory / f"loss_curves{suffix}.{extension}"
             temporary = path.with_name("." + path.name)
