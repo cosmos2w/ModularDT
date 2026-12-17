@@ -98,6 +98,30 @@ def test_r6_branch_budget_charges_shared_source_once_and_continuations_separatel
             return_at_reads(row, 5)
 
 
+def test_r6_prefix_excludes_peer_startup_from_work_but_keeps_elapsed_time(observations, monkeypatch):
+    from channelthermal.inverse import redesign_service
+
+    parent, geometry, _, _ = setting(observations, 0.28)
+    clock = 0.0
+    original = TransportGeometry.start
+
+    def start_with_cost(self, *args, **kwargs):
+        nonlocal clock
+        clock += 3.0
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(redesign_service, "perf_counter", lambda: clock)
+    monkeypatch.setattr(TransportGeometry, "start", start_with_cost)
+    items = [ServiceRequest(geometry, SEEDS, SOURCE, request_id=f"pressure_{index}") for index in range(2)]
+    config = ServiceConfiguration(read_limit=2, early_stop=False)
+    rows = run_services(parent, PublicReads(parent), items, configuration=config, batch_size=2)
+    for row in rows:
+        assert len(row["states"]) == 2
+        assert row["states"][0]["seconds"] == 6.0
+        assert row["allocated_service_seconds"] == 3.0
+        assert [s["allocated_seconds"] for s in row["states"]] == [3.0, 3.0]
+
+
 def test_r6_first_hit_and_calibration_truncate_the_same_action_law(observations):
     parent, geometry, _, _ = setting(observations, 0.02)
     run = run_service(

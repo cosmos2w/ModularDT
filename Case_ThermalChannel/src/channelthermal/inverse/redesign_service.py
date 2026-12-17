@@ -447,6 +447,9 @@ class _Execution:
         return row
 
     def execute(self):
+        # The batch constructs every generator before advancing the first one.
+        # A peer's initial proposal adds latency, but is not work done by this request.
+        self.suspended_seconds = perf_counter() - self.began
         item, config = self.item, self.config
         self.start = self._start(item.seeds[0], item.raw)
         self.reference = self.start.members
