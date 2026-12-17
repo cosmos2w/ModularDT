@@ -51,7 +51,7 @@ class RolloutTask:
             "request_id": self.request_id,
             "pair": self.base_id,
             "side": self.side,
-            "family": "joint" if self.side == "joint" else "magnitude",
+            "family": {"joint": "joint", "single": "counterpart"}.get(self.side, "magnitude"),
             "partition": partition,
             "request": self.request.to_record(),
             "seed_entropy": [*self.source_entropy, 0],
@@ -64,7 +64,7 @@ class RolloutTask:
         }
 
 
-def load_tasks(path, compiler, partition):
+def load_tasks(path, compiler, partition, *, include_counterparts=False):
     """Bind the original near/far and joint requests, without their counterpart witnesses."""
     panel = json.loads(Path(path).read_text())
     if partition not in ("FIT", "DEV") or panel.get("partition", partition) != partition:
@@ -75,10 +75,10 @@ def load_tasks(path, compiler, partition):
         side = row["side"]
         if row.get("partition", partition) != partition:
             raise ValueError("A request belongs to a different declared partition")
-        if side == "single":
+        if side == "single" and not include_counterparts:
             continue
         key = row["request_id"]
-        if side not in ("near", "far", "joint") or not key or Path(key).name != key or key in (".", ".."):
+        if side not in ("near", "far", "joint", "single") or not key or Path(key).name != key or key in (".", ".."):
             raise ValueError(f"Invalid matched rollout request {key}")
         request = compiler.parse(row["request"])
         entropy = row["source_seed"]
