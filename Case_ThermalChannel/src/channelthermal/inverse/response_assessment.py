@@ -124,6 +124,8 @@ class Assessment:
                 row = dict(
                     record,
                     request_id=item.request_id,
+                    seed_entropy=list(item.seed_for(0 if method in ("fixed_mode", "second_path") else draw)),
+                    mode_seed=int(item.stream_seeds(draw)[1]),
                     family=family,
                     related_request_id=related,
                     draw=draw,
@@ -247,11 +249,48 @@ class Assessment:
             else:
                 candidate(current)
 
-    def run(self, panels, *, shard, shards, reserved=False, technical=False):
+    def finite_key(self, item, index):
+        (proposal,) = [model for model in self.models if not model.network.quadratic and not model.capture]
+        if len(self.models) != 4 or any(model.seed != 0 for model in self.models):
+            raise ValueError("Expected four matched seed-zero response scorers")
+        motions = None
+        for slot in np.random.default_rng([20261220, index]).permutation(len(self.models)):
+            model = self.models[slot]
+            name = ("Finite_Motion_" if model.network.quadratic else "Linear_") + model.network.treatment
+            path = self.output / name / f"{item.request_id}.json.gz"
+            if path.exists():
+                (row,) = read_bundle(path)
+                self.counts["recovered"] += 1
+            else:
+                began = perf_counter()
+                geometry = TransportGeometry.from_request(model.observations.compiler, item.request)
+                seeds = item.stream_seeds(0)
+                row = response_draw(
+                    model,
+                    self.reader,
+                    geometry,
+                    seeds,
+                    decisions=1,
+                    proposal_model=proposal,
+                    initial_seconds=perf_counter() - began,
+                )
+                row.update(treatment=name, request_id=item.request_id)
+                _write_bundle(path, [row])
+                self.counts["trajectories"] += 1
+                self.counts["seconds"] += row["seconds"]
+                self.counts["calls"] += row["calls"]
+            offered = [row["start"]["members"], [decision["audit"].get("motions") for decision in row["actions"]]]
+            if motions is not None and offered != motions:
+                raise ArithmeticError("The matched scorers received different physical options")
+            motions = offered
+
+    def run(self, panels, *, shard, shards, reserved=False, technical=False, finite=False):
         if not 0 <= shard < shards:
             raise ValueError("Invalid response assessment shard")
         started = perf_counter()
         keys = assessment_keys(panels, reserved=reserved)
+        if finite:
+            keys = [entry for entry in keys if entry[1] == "magnitude"]
         if technical:
             # The recorded first four independent draws missed this key, exercising a paid repair.
             keys = [entry for entry in keys if entry[0].request_id in ("amplitude_004_near", "amplitude_004_far")]
@@ -275,6 +314,9 @@ class Assessment:
         selected = list(range(shard, len(keys), shards))
         for i, index in enumerate(selected):
             public, family, related = keys[index]
+            if finite:
+                self.finite_key(public, index)
+                continue
             self.run_key(
                 public,
                 family,

@@ -153,6 +153,10 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
             row = _row(panels, BALANCED, "independent", "magnitude", key, value=value, draw=draw)
             independent[key, draw] = row
             rows.append(row)
+    for draw in range(20):
+        value = 1.5 if draw in (1, 3) else 0.0
+        layout = [[3.0 + draw % 4, 2.0, 1.1], [8.0, 4.0, 1.2]]
+        rows.append(_row(panels, BALANCED, "independent", "broad", "positive", value=value, draw=draw, layout=layout))
     for fit in (FIELD, MASS, ALIGNED):
         for seed in (0, 1):
             for key, value in (
@@ -188,10 +192,27 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
         ]
     )
     for draw in range(4):
-        layout = [[3.0 + draw, 2.0, 1.1], [8.0, 4.0, 1.2]]
-        rows.append(_row(panels, FIELD, "primary", "broad", "positive", value=1.5, draw=draw, layout=layout))
+        layout = [[3.0 + draw, 2.0, 1.2], [8.0, 4.0, 1.2]]
+        rows.append(
+            _row(
+                panels, FIELD, "primary", "broad", "positive", value=1.5, draw=draw, calls=2, seconds=0.5, layout=layout
+            )
+        )
         if draw:
-            rows.append(_row(panels, FIELD, "fixed_mode", "broad", "positive", value=1.5, draw=draw, layout=layout))
+            rows.append(
+                _row(
+                    panels,
+                    FIELD,
+                    "fixed_mode",
+                    "broad",
+                    "positive",
+                    value=1.5,
+                    draw=draw,
+                    calls=2,
+                    seconds=0.5,
+                    layout=layout,
+                )
+            )
     rows.append(_row(panels, FIELD, "zero_mode", "broad", "positive", value=1.5))
 
     archive = tmp_path / BALANCED
@@ -235,6 +256,10 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
     assert summary["joint_counterparts"][f"{field}/counterpart"]["channels"]["T"]["broken"] == 1
     assert summary["ensembles"][f"{field}/fixed_mode"]["declared_budget"]["two_distinct_successes"]["5pct"] == 1
     assert summary["fixed_source_modes"][f"{field}/fixed_mode"]["same_source"] == 4
+    alternatives = summary["alternative_timing"][f"{field}/fixed_mode"]
+    assert alternatives["candidate"]["two_distinct"] == alternatives["reference"]["two_distinct"] == 1
+    assert alternatives["reference_at_deadline"]["two_distinct"] == 0
+    assert alternatives["candidate"]["reads"] == 5
 
 
 def test_response_prefix_flags_physical_or_native_label_disagreements():

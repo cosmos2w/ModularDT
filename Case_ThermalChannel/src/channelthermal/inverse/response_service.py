@@ -429,18 +429,30 @@ def _comparison(candidate, reference):
     return result
 
 
-def _matched_deadlines(candidate, reference, pairs, *, share_root=False):
+def _matched_deadlines(candidate, reference, pairs, *, sides=("near", "far"), share_root=False, alternatives=False):
+    def distinct(receipt, returned):
+        accepted = [
+            {"row": row, "members": row["terminal_members"]}
+            for row in returned
+            if row["success"] and row.get("terminal_members") is not None
+        ]
+        kept, qualifying, _ = _diversity(accepted)
+        receipt.update(distinct=len(kept["5pct"]), two_distinct=bool(qualifying["5pct"]))
+
     details = []
     for key, sequence in candidate.items():
         baseline = reference[key]
         if any(row is None for row in (*sequence, *baseline)):
             continue
-        _, paid = pay_attempts(sequence, share_root=share_root, stop_on_pass=True)
-        _, full = pay_attempts(baseline, stop_on_pass=True)
-        _, deadline = pay_attempts(baseline, stop_on_pass=True, deadline=paid["seconds"])
+        candidate_rows, paid = pay_attempts(sequence, share_root=share_root, stop_on_pass=not alternatives)
+        reference_rows, full = pay_attempts(baseline, stop_on_pass=not alternatives)
+        on_time_rows, deadline = pay_attempts(baseline, stop_on_pass=not alternatives, deadline=paid["seconds"])
+        if alternatives:
+            for receipt, returned in ((paid, candidate_rows), (full, reference_rows), (deadline, on_time_rows)):
+                distinct(receipt, returned)
         details.append({"request_id": key, "candidate": paid, "reference": full, "reference_at_deadline": deadline})
     keyed = {row["request_id"]: row for row in details}
-    selected_pairs = [(pair["near"], pair["far"]) for pair in pairs if pair["near"] in keyed and pair["far"] in keyed]
+    selected_pairs = [(pair[sides[0]], pair[sides[1]]) for pair in pairs if all(pair[side] in keyed for side in sides)]
     outcomes = {}
     for name in ("candidate", "reference", "reference_at_deadline"):
         receipts = [row[name] for row in details]
@@ -452,13 +464,22 @@ def _matched_deadlines(candidate, reference, pairs, *, share_root=False):
             "zero_completed_attempts": sum(not item["completed_attempts"] for item in receipts),
             "complete_pairs": sum(keyed[near][name]["hit"] and keyed[far][name]["hit"] for near, far in selected_pairs),
         }
+        if alternatives:
+            outcomes[name].update(
+                distinct=sum(item["distinct"] for item in receipts),
+                two_distinct=sum(item["two_distinct"] for item in receipts),
+            )
+    standalone = bool(details) and all(
+        row["candidate"]["standalone_timing"] and row["reference"]["standalone_timing"] for row in details
+    )
+    saved_seconds = outcomes["reference"]["seconds"] - outcomes["candidate"]["seconds"]
     return {
         "matched_directions": len(details),
         "matched_pairs": len(selected_pairs),
         **outcomes,
         "details": details,
-        "standalone_timing": bool(details)
-        and all(row["candidate"]["standalone_timing"] and row["reference"]["standalone_timing"] for row in details),
+        "standalone_timing": standalone,
+        "seconds_saved_per_direction": saved_seconds / len(details) if standalone else None,
     }
 
 
@@ -551,12 +572,18 @@ def _joint(panels, primary, counterpart):
     for key in panels.joint_ids:
         compound = primary.get(("joint", key, 0, None))
         if compound is not None:
-            adapted["joint", key, 0, None] = dict(compound, seed_entropy=panels.requests[key].seed)
+            adapted["joint", key, 0, None] = dict(
+                compound,
+                seed_entropy=tuple(compound.get("seed_entropy", panels.requests[key].seed)),
+            )
         for public in panels.joint_counterparts(key):
             single = counterpart.get(("counterpart", public.request_id, 0, key))
             if single is None:
                 continue
-            adapted["joint_single", public.request_id, 0, key] = dict(single, seed_entropy=public.seed)
+            adapted["joint_single", public.request_id, 0, key] = dict(
+                single,
+                seed_entropy=tuple(single.get("seed_entropy", public.seed)),
+            )
             distance = design_distance(_source(compound), _source(single))
             source_checks.append(
                 {
@@ -613,6 +640,7 @@ def summarize_services(rows, data, panels, round4_assessment):
     historical, historical_audit = historical_attempts(round4_assessment, panels)
     specs = _specs(panels)
     methods, ensembles, comparisons, timing, repairs, joint, work, modes = {}, {}, {}, {}, {}, {}, {}, {}
+    ensemble_series = {}
     for (treatment, seed, method), index in indexed.items():
         label = _label(treatment, seed, method)
         work[label] = {
@@ -639,6 +667,7 @@ def summarize_services(rows, data, panels, round4_assessment):
             if method == "fixed_mode":
                 for key, sequence in sequences.items():
                     sequence[0] = draws(primary, "broad", key, 1)[0]
+            ensemble_series[label] = sequences
             ensembles[label] = {
                 "declared_budget": _ensemble(panels, data, sequences, share_root=method == "fixed_mode")
             }
@@ -729,6 +758,27 @@ def summarize_services(rows, data, panels, round4_assessment):
             panels.magnitude_pairs,
             share_root=method == "fork",
         )
+        if method == "primary" and seed == 0:
+            timing[candidate]["other_panels"] = {}
+            for name in ("broad", "broad_primary", "joint", "reserved"):
+                spec = specs[name]
+                timing[candidate]["other_panels"][name] = _matched_deadlines(
+                    _series(source, spec, 1),
+                    _series(balanced, spec, 5),
+                    spec[2],
+                    sides=spec[3],
+                )
+    alternative_timing = {}
+    if balanced_label in ensemble_series:
+        for label, sequence in ensemble_series.items():
+            if label.endswith(("/primary", "/fixed_mode")):
+                alternative_timing[label] = _matched_deadlines(
+                    sequence,
+                    ensemble_series[balanced_label],
+                    (),
+                    share_root=label.endswith("/fixed_mode"),
+                    alternatives=True,
+                )
     paired_seeds = {}
     for treatment, reference in (
         (TREATMENTS[2], TREATMENTS[0]),
@@ -758,6 +808,7 @@ def summarize_services(rows, data, panels, round4_assessment):
         "comparisons": comparisons,
         "paired_seed_comparisons": paired_seeds,
         "timing": timing,
+        "alternative_timing": alternative_timing,
         "repair": repairs,
         "joint_counterparts": joint,
         "fixed_source_modes": modes,

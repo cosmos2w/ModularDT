@@ -87,3 +87,16 @@ def test_each_continuous_loss_has_finite_gradient():
         output[key].sum().backward(retain_graph=True)
         assert all(torch.isfinite(p.grad).all() for p in model.parameters())
         assert model.edge[0].weight.grad.abs().sum() > 0
+
+
+def test_finite_motion_even_term_and_exact_hold():
+    batch = observations()
+    model = SignedResponse(TREATMENTS[-1], **DIMENSIONS, quadratic=True)
+    coeff = coefficients(model, batch)
+    edit = 0.03 * torch.rand((2, 1, 4, 3))
+    y = contract(coeff, torch.cat((edit, -edit, edit * 0), 1))
+    torch.testing.assert_close((y[:, 0] - y[:, 1]) * 0.5, contract(coeff[:, :1], edit)[:, 0])
+    torch.testing.assert_close((y[:, 0] + y[:, 1]) * 0.5, contract(coeff[:, 1:], edit.square())[:, 0])
+    assert not y[:, 2].any()
+    y.square().sum().backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())

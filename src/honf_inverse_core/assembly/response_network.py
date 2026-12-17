@@ -127,6 +127,9 @@ class SignedResponse(nn.Module):
         # (batch, location, member, degree, property, code) -> channel rows
         coeff = self.properties(pair).unflatten(-1, (-1, self.axes, 16)) @ self.channel.T
         coeff = coeff.permute(0, 3, 1, 5, 2, 4)
+        if self.quadratic:
+            # Match linear and quadratic feature scales at the nominal 3 percent radius.
+            coeff = torch.stack((coeff[:, 0], coeff[:, 1] / 0.03), dim=1)
         return torch.where(
             valid[:, None, :, :, None, None] & (free & active[..., None])[:, None, None, None], coeff, 0.0
         )

@@ -127,7 +127,16 @@ def deploy(args, device):
         from channelthermal.inverse.response_inference import response_draw
 
         result = response_draw(
-            model, reader, geometry, seeds, raw=raw, decisions=args.decisions, zero_mode=args.zero_mode
+            model,
+            reader,
+            geometry,
+            seeds,
+            raw=raw,
+            decisions=args.decisions,
+            zero_mode=args.zero_mode,
+            proposal_model=load_response(args.proposal_checkpoint, args.round1_root, device)
+            if args.proposal_checkpoint
+            else None,
         )
     else:
         members = np.asarray(raw, dtype=np.float64)
@@ -178,6 +187,7 @@ def main():
         if name == "draw":
             public.add_argument("--decisions", type=int, choices=(1, 4, 8), default=4)
             public.add_argument("--zero-mode", action="store_true")
+            public.add_argument("--proposal-checkpoint", type=Path)
     args = parser.parse_args()
     torch.set_num_threads(args.cpu_threads)
     device = resolve_device(args.device)

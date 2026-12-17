@@ -44,6 +44,7 @@ def main():
     assess.add_argument("--shard", type=int, default=0)
     assess.add_argument("--shards", type=int, default=1)
     assess.add_argument("--technical", action="store_true")
+    assess.add_argument("--finite", action="store_true")
     assess.add_argument("--reserved", action="store_true")
     summary.add_argument("--assessment", type=Path, nargs="+", required=True)
     summary.add_argument("--round4-assessment", type=Path, required=True)
@@ -87,7 +88,14 @@ def main():
             raise ValueError("Response and verification teachers differ")
     setup = perf_counter() - began
     run = Assessment(reader, direct, models, covariance, args.output)
-    receipt = run.run(panels, shard=args.shard, shards=args.shards, reserved=args.reserved, technical=args.technical)
+    receipt = run.run(
+        panels,
+        shard=args.shard,
+        shards=args.shards,
+        reserved=args.reserved,
+        technical=args.technical,
+        finite=args.finite,
+    )
     receipt.update(
         setup_seconds=setup,
         checkpoints=[str(p) for p in args.checkpoint],

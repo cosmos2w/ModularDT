@@ -82,9 +82,13 @@ def response_draw(
     covariance=None,
     root=None,
     initial_seconds=0.0,
-    refinement=None,
+    proposal_model=None,
 ):
     """A shared observation may start independent paths. Elapsed prefixes include the shared cost."""
+    if model.network.quadratic and proposal_model is None:
+        raise ValueError("Supply the shared field-only linear proposal model for finite-motion scoring")
+    if proposal_model is not None and (proposal_model.network.quadratic or proposal_model.capture or decisions != 1):
+        raise ValueError("Finite scoring uses one decision and a field-only linear proposal")
     began = perf_counter()
     request = geometry.request
     start, current = root if root is not None else start_response(model, reader, geometry, seeds[0], raw)
@@ -103,6 +107,11 @@ def response_draw(
         obs = current.observation
         before = perf_counter()
         coeff = model.predict(obs, request.re, geometry.free)
+        proposal = (
+            coeff
+            if proposal_model is None or proposal_model is model
+            else proposal_model.predict(obs, request.re, geometry.free)
+        )
         inference = perf_counter() - before
         step = response_step(
             geometry,
@@ -110,14 +119,16 @@ def response_draw(
             model.observations,
             obs.fields,
             obs.valid,
-            coeff[0],
+            proposal[0],
             step_fraction=radius,
             mode=mode,
             variant=variant,
             covariance=covariance,
         )
-        if refinement is not None and step.status == "move":
-            step = refinement(step, geometry, obs, radius, coeff)
+        if proposal_model is not None and step.status == "move":
+            from .response_finite import finite_choice
+
+            step = finite_choice(step, geometry, obs, radius, coeff)
         action = {
             "status": step.status,
             "audit": step.audit,
