@@ -112,6 +112,16 @@ class MoveResult:
         }
 
 
+@dataclass(frozen=True)
+class TransportPlanes:
+    """Complete native inequalities `slack + matrix · physical_increment >= 0`."""
+
+    matrix: np.ndarray
+    slack: np.ndarray
+    labels: tuple[tuple, ...]
+    power_rows: np.ndarray
+
+
 def _direction(*ids):
     """A reproducible unit direction for an exactly coincident physical record."""
     code = crc32(repr(ids).encode("utf-8"))
@@ -185,6 +195,40 @@ class TransportGeometry:
         pairs = rows < self._pairs
         matrix[columns[pairs], self._right[rows[pairs]], :2] = -normals[rows[pairs]]
         return matrix
+
+    def current_planes(self, members, *, clearance_buffer=_BUFFER):
+        """Return all current pair, sensor, budget and member-box inequalities."""
+        members = np.asarray(members, dtype=float)
+        if members.shape != self.free.shape or not np.isfinite(members).all():
+            raise ValueError("Physical planes require matching finite member records")
+        if not np.isfinite(clearance_buffer) or clearance_buffer < 0:
+            raise ValueError("Expected a finite nonnegative clearance buffer")
+        normals, slack = self._planes(members)
+        # Keep hold feasible when the source is closer than the requested buffer.
+        slack -= np.clip(slack, 0.0, clearance_buffer)
+        clearance = self._matrix(normals, np.arange(len(slack)))
+        power = np.zeros_like(members)
+        power[:, 2] = 1.0
+        axes = ("x", "y", "power")
+        box = np.eye(members.size).reshape(-1, *members.shape)
+        lower, upper = self.request.budget
+        total = members[:, 2].sum()
+        ids = self.member_ids
+        labels = (
+            *(('pair', ids[i], ids[j]) for i, j in zip(self._left[:self._pairs], self._right, strict=True)),
+            *(('sensor', member, sensor) for member in ids for sensor in self.sensor_ids),
+            ('power_lower',),
+            ('power_upper',),
+            *((side, member, axis) for side in ('member_lower', 'member_upper') for member in ids for axis in axes),
+        )
+        power_rows = np.zeros(len(labels), dtype=bool)
+        power_rows[len(slack):len(slack) + 2] = True
+        return TransportPlanes(
+            np.concatenate((clearance, power[None], -power[None], box, -box)),
+            np.r_[slack, total - lower, upper - total, (members - _LOWER).ravel(), (_UPPER - members).ravel()],
+            labels,
+            power_rows,
+        )
 
     def check(self, members):
         """Check bounds, pair distances and the native inclusive sensor ownership."""
