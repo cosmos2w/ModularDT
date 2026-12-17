@@ -180,6 +180,20 @@ class TransportReader:
         return torch.as_tensor(self.compiler.positions, dtype=torch.float32, device=self.device)[None]
 
     @cached_property
+    def _native_coordinates(self):
+        nx, ny, lx, ly = (self.compiler.domain[key] for key in ("nx", "ny", "lx", "ly"))
+        x = np.linspace(0.0, lx, nx, endpoint=False) + 0.5 * lx / nx
+        y = np.linspace(0.0, ly, ny, endpoint=False) + 0.5 * ly / ny
+        xx, yy = np.meshgrid(x, y)
+        return torch.as_tensor(
+            np.column_stack((xx.ravel(), yy.ravel())), dtype=torch.float32, device=self.device
+        )[None]
+
+    @cached_property
+    def _public_cells(self):
+        return torch.as_tensor(self.compiler.cell_indices, dtype=torch.long, device=self.device)
+
+    @cached_property
     def _capture_targets(self):
         domain = self.compiler.domain
         nx, ny, lx, ly = (domain[name] for name in ("nx", "ny", "lx", "ly"))
@@ -240,8 +254,8 @@ class TransportReader:
         )
 
     @torch.inference_mode()
-    def read_batch(self, members, reynolds, *, member_ids=None, case_keys=None, organization=True):
-        """Measure all 32 declared cells for each freshly constructed scene."""
+    def read_batch(self, members, reynolds, *, member_ids=None, case_keys=None, organization=True, native_grid=False):
+        """Measure the 32 public cells with either a compact union or all native grid receivers."""
         started = perf_counter()
         rows = [np.asarray(row, dtype=np.float64) for row in members]
         batch = len(rows)
@@ -275,8 +289,9 @@ class TransportReader:
         self._sync()
         timing["native_inputs_and_transfer"] = perf_counter() - phase
         phase = perf_counter()
+        xy = self._native_coordinates if native_grid else self._public_coordinates
         prepared = model.prepare_native(
-            structure, self._public_coordinates.expand(batch, -1, -1),
+            structure, xy.expand(batch, -1, -1),
             physical_heat=heat, local_query_points=None, ntheta=64, scene_key=keys,
             field_only=True, centered_field_only=True,
         )
@@ -289,8 +304,13 @@ class TransportReader:
         self._sync()
         timing["native_decode"] = perf_counter() - phase
         phase = perf_counter()
-        fields = predicted["pred_field"].cpu().numpy()
-        supported = np.stack(fluid) & prepared.stencils["fluid"].valid.cpu().numpy()
+        field_tensor = predicted["pred_field"]
+        mask_tensor = prepared.stencils["fluid"].valid
+        if native_grid:
+            field_tensor = field_tensor.index_select(1, self._public_cells)
+            mask_tensor = mask_tensor.index_select(1, self._public_cells)
+        fields = field_tensor.cpu().numpy()
+        supported = np.stack(fluid) & mask_tensor.cpu().numpy()
         union_rows = prepared.union.unique_counts.cpu().numpy()
         applied = capture.readout(source_ids) if capture else None
         timing["output_transfer_and_capture_readout"] = perf_counter() - phase
@@ -303,7 +323,7 @@ class TransportReader:
             "native_field_calls": batch,
             "native_dispatches": 1,
             "native_union_rows": int(union_rows.sum()),
-            "native_fluid_queries": fields.shape[0] * fields.shape[1],
+            "native_fluid_queries": batch * xy.shape[1],
             "native_local_pairs": int(prepared.query_batch.local_weights.numel()),
             "native_tiles_observed": capture.tiles if capture else 0,
             "member_routing_read_mode_full": batch,
@@ -315,7 +335,7 @@ class TransportReader:
             self._observation(
                 fields[index], fluid[index], supported[index], rows[index], original, timing,
                 {"native_field_calls": 1, "native_union_rows": int(union_rows[index]),
-                 "native_fluid_queries": fields.shape[1], "additional_reader_calls": 0},
+                 "native_fluid_queries": xy.shape[1], "additional_reader_calls": 0},
                 None if applied is None else tuple(array[index] for array in applied),
             )
             for index, (original, _) in enumerate(identities)
