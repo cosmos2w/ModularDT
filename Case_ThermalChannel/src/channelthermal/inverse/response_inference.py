@@ -236,9 +236,10 @@ def repair_service(control, model, reader, public):
         "terminal_members": result and result["terminal_members"],
         "measurement": result and result["measurement"],
         "calls": sum(item["calls"] for item in prefix) + (repair["calls"] if repair else 0),
+        "fifth_verification_spent": bool(repair and repair["calls"]),
         "seconds": elapsed,
         "first_pass_seconds": sum(item["seconds"] for item in prefix[: first_pass + 1])
         if first_pass is not None
         else elapsed,
-        "failure": None if result else "no_eligible_miss",
+        "failure": result["failure"] if result is not None else "no_eligible_miss",
     }

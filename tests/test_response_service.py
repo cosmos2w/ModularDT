@@ -6,6 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from channelthermal.inverse import response_inference
 from channelthermal.inverse.response_service import summarize_services
 from channelthermal.inverse.response_service_accounting import pay_attempts, prefix_difference
 
@@ -75,6 +76,13 @@ def _row(
     measured = [_measurement(v, term.lower, term.upper) for v, term in zip(values, terms, strict=True)]
     success = all(score["met"] for score in measured)
     initial = [_measurement(0.0, term.lower, term.upper) for term in terms]
+    terminal = ROOT if layout is None else layout
+    measurement = {
+        "success": success,
+        "terms": measured,
+        "measurable": True,
+        "worst_normalized_miss": max(max(0.0, -score["margin"] / 2) for score in measured),
+    }
     return {
         "treatment": treatment,
         "seed": seed,
@@ -94,13 +102,8 @@ def _row(
         "standalone_timing": True,
         "start": {"members": ROOT, "failure": None, "status": "accepted"},
         "member_ids": ["member_1", "member_2"],
-        "terminal_members": ROOT if layout is None else layout,
-        "measurement": {
-            "success": success,
-            "terms": measured,
-            "measurable": True,
-            "worst_normalized_miss": max(max(0.0, -score["margin"] / 2) for score in measured),
-        },
+        "terminal_members": terminal,
+        "measurement": measurement,
         "actions": [],
         "states": [
             {
@@ -113,7 +116,11 @@ def _row(
                     "measurable": True,
                     "worst_normalized_miss": 1.0,
                 },
-            }
+            },
+            *(
+                {"members": terminal, "calls": 1, "seconds": seconds, "measurement": measurement}
+                for _ in range(calls - 1)
+            ),
         ],
     }
 
@@ -168,11 +175,13 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
             if seed == 0 and fit != MASS:
                 for key in ("near", "far"):
                     value = 1.5 if key == "near" else 3.5 if fit == ALIGNED else 2.5
-                    repair = _row(panels, fit, "repair", "magnitude", key, value=value, calls=5, seconds=2.1)
+                    calls = 4 if key == "near" else 5
+                    repair = _row(panels, fit, "repair", "magnitude", key, value=value, calls=calls, seconds=2.1)
                     prefix = [independent[key, draw] for draw in range(4)]
+                    fifth = {"actions": [], "calls": 1, "states": repair["states"][-1:]}
                     repair.update(
                         prefix=prefix,
-                        repair=None if key == "near" else {"actions": []},
+                        repair=None if key == "near" else fifth,
                         initial_pass=key == "near",
                         first_pass_seconds=0.8,
                         selected=1 if key == "near" else 0,
@@ -238,7 +247,9 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
     assert summary["methods"][f"{field}/primary"]["magnitude"]["pairs"]["both_passed"] == 0
     assert summary["methods"][f"{field}/hold"]["magnitude"]["hits"] == 0
     assert summary["methods"][f"{field}/fork"]["magnitude"]["native_calls"] == 18
+    assert summary["methods"][f"{field}/fork"]["magnitude"]["geometrically_accepted_observations"] == 18
     assert summary["methods"][f"{field}/fork"]["magnitude"]["pairs"]["both_passed"] == 1
+    assert summary["methods"][f"{field}/repair"]["magnitude"]["geometrically_accepted_observations"] == 9
     assert summary["methods"][f"{field}/primary"]["reserved"]["pairs"]["both_passed"] == 1
     assert summary["comparisons"][f"{field}/extended"][f"{balanced}/nine_attempts"]["magnitude_pairs"]["ties"] == 1
     assert summary["paired_seed_comparisons"][f"{ALIGNED}/{MASS}"]["gains"] == 2
@@ -250,6 +261,7 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
     assert repair["prefix_vs_matched_independent"]["equivalent"]
     assert repair["prefix_vs_saved_round4"]["equivalent"]
     assert repair["pairs"]["losses"] == 1 and repair["prefix_selection_mismatches"] == 0
+    assert repair["fifth_verifications"] == 1
     assert repair["deadlines"]["candidate"]["reads"] == 7
     assert summary["repair"][f"{aligned}/repair"]["common_rescues"] == 1
     assert summary["historical_controls"]["historical_timing_used"] is False
@@ -272,6 +284,61 @@ def test_response_prefix_flags_physical_or_native_label_disagreements():
     changed["terminal_members"][0][0] += 0.01
     audit = prefix_difference(changed, baseline)
     assert audit["issues"] == ["protected_source", "decoded_layout", "exact_pass"]
+
+
+@pytest.mark.parametrize("fifth_calls", (0, 1))
+def test_repair_records_nested_failure_and_spent_verification(monkeypatch, fifth_calls):
+    sensed = SimpleNamespace(
+        measurement=SimpleNamespace(measurable=True, success=False, worst_normalized_miss=1.0), record={"calls": 1}
+    )
+    prefix = {"calls": 1, "seconds": 0.4, "success": False}
+    public = SimpleNamespace(stream_seeds=lambda draw: (draw, draw, draw, draw))
+    model = SimpleNamespace(observations=None, capture=False)
+
+    def direct_attempt(*args, **kwargs):
+        return None, sensed, prefix
+
+    def response_draw(*args, **kwargs):
+        return {
+            "calls": 1 + fifth_calls, "states": [{}] * (1 + fifth_calls), "success": False,
+            "terminal_members": None, "measurement": {"success": False},
+            "failure": "unavailable_measurement" if fifth_calls else "primary_solver_failed",
+        }
+
+    monkeypatch.setattr(response_inference, "direct_attempt", direct_attempt)
+    monkeypatch.setattr(response_inference, "response_draw", response_draw)
+    result = response_inference.repair_service(None, model, None, public)
+    assert result["failure"] == result["repair"]["failure"]
+    assert result["fifth_verification_spent"] is bool(fifth_calls)
+    assert result["calls"] == 4 + fifth_calls
+    assert result["selected"] == 0
+
+
+def test_saved_nested_failure_and_stale_joint_marginals():
+    panels = _panels()
+    prefix = [_row(panels, BALANCED, "independent", "magnitude", "near", value=0.0, draw=draw) for draw in range(5)]
+    repair = _row(panels, FIELD, "repair", "magnitude", "near", value=0.0, calls=4)
+    repair.update(prefix=prefix[:4], selected=0, terminal_members=None,
+                  repair={"calls": 0, "actions": [], "states": [], "failure": "primary_solver_failed"})
+    compound = _row(panels, FIELD, "primary", "joint", "joint", value=(1.5, 0.0))
+    compound.update(failure="primary_solver_failed", terminal_members=None)
+    singles = [
+        _row(panels, FIELD, "counterpart", "counterpart", "only_velocity", value=0.0, related="joint"),
+        _row(panels, FIELD, "counterpart", "counterpart", "only_temperature", value=1.5, related="joint"),
+    ]
+    summary = summarize_services([repair, *prefix, compound, *singles], None, panels, None)
+    field = f"{FIELD}/seed_0"
+    repair_view = summary["methods"][f"{field}/repair"]["magnitude"]
+    assert repair_view["failed_attempts"] == 1
+    assert repair_view["geometrically_accepted_observations"] == 4
+    assert summary["repair"][f"{field}/repair"]["fifth_verifications"] == 0
+    assert summary["repair"][f"{field}/repair"]["directions"][0]["failure"] == "primary_solver_failed"
+    comparison = summary["joint_counterparts"][f"{field}/counterpart"]
+    assert comparison["channels"]["u"]["rescued"] == 0
+    assert comparison["channels"]["T"]["broken"] == 0
+    assert comparison["channels"]["T"]["single_passes"] == 1
+    assert comparison["details"][0]["recorded"] and not comparison["details"][0]["terminal_measurable"]
+    assert comparison["details"][0]["failure"] == "primary_solver_failed"
 
 
 def test_link_owners_through_a_shared_start_without_changing_geometry_weights():

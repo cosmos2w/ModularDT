@@ -53,6 +53,22 @@ def _measurement(row):
     return (row or {}).get("measurement") or {}
 
 
+def _failure(row):
+    return row.get("failure") or (row.get("repair") or {}).get("failure")
+
+
+def _observed_states(row):
+    if row["method"] == "repair":
+        return [state for attempt in (*row["prefix"], row.get("repair") or {}) for state in attempt.get("states", ())]
+    return row.get("states", ())
+
+
+def _usable_terminal(row):
+    return bool(
+        row and row.get("terminal_members") is not None and not _failure(row) and _measurement(row).get("measurable")
+    )
+
+
 def _source(row):
     return ((row or {}).get("start") or {}).get("members")
 
@@ -214,10 +230,12 @@ def _view(panels, spec, sequences, *, share_root=False):
             "initial_pass": None if initial is None else bool(initial["success"]),
             "initial_value": _side_value(initial or {}),
             "selected_draw": (chosen or {}).get("draw"),
-            "failed_attempts": sum(bool(row.get("failure")) for row in rows),
+            "failed_attempts": sum(bool(_failure(row)) for row in rows),
             "source_failures": sum(bool((row.get("start") or {}).get("failure")) for row in rows),
             "geometrically_accepted_observations": sum(
-                sum(state.get("members") is not None for state in row.get("states", ())) for row in rows
+                state.get("members") is not None
+                for index, row in enumerate(rows)
+                for state in _observed_states(row)[1 if share_root and index else 0:]
             ),
             "valid_terminal_layouts": sum(row.get("terminal_members") is not None for row in rows),
             "native_calls": whole["reads"],
@@ -532,6 +550,7 @@ def _repair(panels, service, independent, historical):
         fifth = fresh[4]["success"]
         chosen = _pick(prefix)
         expected_selection = chosen.get("draw") if chosen and _measurement(chosen).get("measurable") else None
+        repair = row.get("repair")
         detail.append(
             {
                 "request_id": key,
@@ -541,7 +560,9 @@ def _repair(panels, service, independent, historical):
                 "repaired": not prefixed and row["success"],
                 "candidate_passed": row["success"],
                 "reference_passed": base or fifth,
-                "abstained": not prefixed and row.get("repair") is None,
+                "abstained": not prefixed and repair is None,
+                "failure": _failure(row),
+                "fifth_verification_spent": row.get("fifth_verification_spent", bool(repair and repair.get("calls"))),
                 "selected_draw": row.get("selected"),
                 "expected_selected_draw": expected_selection,
                 "selection_matches": len(prefix) == 4 and row.get("selected") == expected_selection,
@@ -581,6 +602,7 @@ def _repair(panels, service, independent, historical):
         "prefix_selection_mismatches": sum(not row["selection_matches"] for row in detail),
         "lost_passing_prefix": sum(not row["kept_passing_prefix"] for row in detail),
         "abstentions": sum(row["abstained"] for row in detail),
+        "fifth_verifications": sum(row["fifth_verification_spent"] for row in detail),
         "directions": detail,
         "pairs": {
             **_flips(paired),
@@ -598,9 +620,12 @@ def _repair(panels, service, independent, historical):
 def _joint(panels, primary, counterpart):
     adapted = {}
     source_checks = []
+    compound_receipts = {}
     for key in panels.joint_ids:
         compound = primary.get(("joint", key, 0, None))
-        if compound is not None:
+        compound_receipts[key] = compound
+        usable_compound = _usable_terminal(compound)
+        if usable_compound:
             adapted["joint", key, 0, None] = dict(
                 compound,
                 seed_entropy=tuple(compound.get("seed_entropy", panels.requests[key].seed)),
@@ -609,10 +634,12 @@ def _joint(panels, primary, counterpart):
             single = counterpart.get(("counterpart", public.request_id, 0, key))
             if single is None:
                 continue
-            adapted["joint_single", public.request_id, 0, key] = dict(
-                single,
-                seed_entropy=tuple(single.get("seed_entropy", public.seed)),
-            )
+            usable_single = _usable_terminal(single)
+            if usable_single:
+                adapted["joint_single", public.request_id, 0, key] = dict(
+                    single,
+                    seed_entropy=tuple(single.get("seed_entropy", public.seed)),
+                )
             distance = design_distance(_source(compound), _source(single))
             source_checks.append(
                 {
@@ -620,9 +647,17 @@ def _joint(panels, primary, counterpart):
                     "counterpart": public.request_id,
                     "same_source": None if distance is None else distance["state_exact"],
                     "same_mode": None if compound is None else compound.get("mode") == single.get("mode"),
+                    "compound_terminal_measurable": usable_compound,
+                    "counterpart_terminal_measurable": usable_single,
                 }
             )
-    return dict(_joint_counterparts(panels, adapted), source_checks=source_checks)
+    result = _joint_counterparts(panels, adapted)
+    for detail in result["details"]:
+        receipt = compound_receipts[detail["unit_id"]]
+        detail["terminal_measurable"] = detail["recorded"]
+        detail["recorded"] = receipt is not None
+        detail["failure"] = None if receipt is None else _failure(receipt)
+    return dict(result, source_checks=source_checks)
 
 
 def _mode_contrast(panels, primary, fixed, zero):
