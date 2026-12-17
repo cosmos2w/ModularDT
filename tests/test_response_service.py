@@ -269,3 +269,20 @@ def test_response_prefix_flags_physical_or_native_label_disagreements():
     changed["terminal_members"][0][0] += 0.01
     audit = prefix_difference(changed, baseline)
     assert audit["issues"] == ["protected_source", "decoded_layout", "exact_pass"]
+
+
+def test_link_owners_through_a_shared_start_without_changing_geometry_weights():
+    from channelthermal.inverse.response_service import _source_groups
+
+    panels = _panels()
+    panels.metadata["withheld_near"] = {"held_groups": ["second"]}
+    panels.metadata["withheld_far"] = {"held_groups": ["second"]}
+    panels.requests["only_velocity"].seed = (20261221, 0)
+    panels.metadata["only_velocity"] = {"held_groups": ["second"]}
+    panels.requests["only_temperature"].seed = (20261222, 0)
+    panels.metadata["only_temperature"] = {"held_groups": ["third"]}
+    keys = ("near", "withheld_near", "withheld_far", "only_velocity", "only_temperature")
+    groups = _source_groups(panels, keys, (), ())
+    assert groups["near"] == ("owner", ("owner",))
+    assert groups["withheld_near"] == groups["only_velocity"] == ("owner", ("second",))
+    assert groups["only_temperature"] == ("third", ("third",))

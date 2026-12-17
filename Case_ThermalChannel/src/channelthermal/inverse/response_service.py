@@ -152,8 +152,33 @@ def _step_details(row, request):
     return steps
 
 
+def _source_groups(panels, keys, pairs, sides):
+    """Resample linked owners together, retaining each owner's own weighting unit."""
+    paired = {pair[side]: pair for pair in pairs for side in sides}
+    owners = {}
+    parents = {}
+    seeds = {}
+
+    def root(group):
+        while group in parents:
+            group = parents[group]
+        return group
+
+    for key in keys:
+        meta = panels.metadata[key]
+        groups = meta.get("held_groups") or paired.get(key, {}).get("held_groups")
+        owners[key] = tuple(groups or (meta.get("geometry_group") or f"public_request_{key}",))
+        seed = panels.requests[key].seed
+        first = seeds.setdefault(seed, owners[key][0])
+        linked = sorted({root(group) for group in (*owners[key], first, *paired.get(key, {}).get("held_groups", ()))})
+        for group in linked[1:]:
+            parents[group] = linked[0]
+    return {key: (root(groups[0]), groups) for key, groups in owners.items()}
+
+
 def _view(panels, spec, sequences, *, share_root=False):
     _family, keys, pairs, sides = spec
+    groups = _source_groups(panels, keys, pairs, sides)
     details = {}
     for key in keys:
         sequence = sequences[key]
@@ -169,8 +194,8 @@ def _view(panels, spec, sequences, *, share_root=False):
         terms = measured.get("terms", [])
         details[key] = {
             "unit_id": key,
-            "cluster": meta.get("geometry_group") or f"public_request_{key}",
-            "held_groups": meta.get("held_groups", ()),
+            "cluster": groups[key][0],
+            "held_groups": groups[key][1],
             "stencil": meta.get("stencil"),
             "fit_stratum": "has_fit_answer" if meta.get("fit_answers") else "no_fit_answer",
             "scheduled_attempts": len(sequence),
@@ -224,6 +249,9 @@ def _view(panels, spec, sequences, *, share_root=False):
         }
     )
     if pairs:
+        # Pair-only contrasts exclude links through directions outside this subset.
+        pair_groups = _source_groups(panels, [pair[side] for pair in pairs for side in sides], pairs, sides)
+        pairs = [dict(pair, cluster=pair_groups[pair[sides[0]]][0]) for pair in pairs]
         paired = _pairs_summary(panels, details, pairs, sides)
         for pair, row in zip(pairs, paired["details"], strict=True):
             left, right = (details[pair[side]] for side in sides)
