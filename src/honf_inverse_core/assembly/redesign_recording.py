@@ -71,7 +71,7 @@ def metric_weights(definitions, epoch):
 
 
 def plot_and_link(run, definitions, *, terminal=False):
-    plot_loss_curves(run, definitions)
+    plot_loss_curves(run, definitions, validation_label="FIT monitor")
     link_local_history(run)
     directory = run / "plots/training"
     for extension in ("pdf", "png"):

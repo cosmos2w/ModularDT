@@ -66,7 +66,7 @@ def total(values, definitions):
     return reduce(add, (values[name] * weights[name] for name in order))
 
 
-def plot_loss_curves(run, definitions=None):
+def plot_loss_curves(run, definitions=None, *, validation_label="Held validation", refresh_initial=False):
     """Render canonical PDF masters and PNG previews from the committed scalar tables."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -87,14 +87,15 @@ def plot_loss_curves(run, definitions=None):
             "operation": "Operation change loss",
             "bands": "Two-band improvement loss",
         }
+        legend = "Validation" if validation_label == "Held validation" else validation_label
         panels = (
             ("Sampled TRAIN total", "total", (("TRAIN", training),)),
-            ("Held validation total", "total", (("Validation", validation),)),
+            (f"{validation_label} total", "total", ((legend, validation),)),
             *(
                 (
                     titles.get(key, key.replace("_", " ").capitalize()),
                     key,
-                    (("TRAIN", training), ("Validation", validation)),
+                    (("TRAIN", training), (legend, validation)),
                 )
                 for key in components
             ),
@@ -131,7 +132,7 @@ def plot_loss_curves(run, definitions=None):
                 if len(training) == 1:
                     axis.set_xticks([int(training[0]["epoch"])])
             else:
-                message = "Validation pending" if title.startswith("Held") and not validation else "Loss unavailable"
+                message = f"{legend} pending" if key == "total" and not validation else "Loss unavailable"
                 axis.text(0.5, 0.5, message, ha="center", transform=axis.transAxes)
             axis.grid(alpha=0.25)
         for axis in axes[len(panels) :]:
@@ -145,9 +146,9 @@ def plot_loss_curves(run, definitions=None):
 
     render(history, held, "")
     initial = {ext: directory / f"loss_curves_initial.{ext}" for ext in ("pdf", "png")}
-    if all(path.exists() for path in initial.values()):
+    if not refresh_initial and all(path.exists() for path in initial.values()):
         return
-    if len(history) == 1:
+    if len(history) == 1 and not refresh_initial:
         for ext, path in initial.items():
             if not path.exists():
                 path.hardlink_to(directory / f"loss_curves.{ext}")
