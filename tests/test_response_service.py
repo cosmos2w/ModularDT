@@ -213,6 +213,7 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
                     layout=layout,
                 )
             )
+            rows[-1]["actions"] = [{"audit": {"mode": {"solve": {"scaled_response_leakage": 1e-12}}}}]
     rows.append(_row(panels, FIELD, "zero_mode", "broad", "positive", value=1.5))
 
     archive = tmp_path / BALANCED
@@ -256,6 +257,8 @@ def test_response_services_report_exact_pairs_prefixes_and_standalone_costs(tmp_
     assert summary["joint_counterparts"][f"{field}/counterpart"]["channels"]["T"]["broken"] == 1
     assert summary["ensembles"][f"{field}/fixed_mode"]["declared_budget"]["two_distinct_successes"]["5pct"] == 1
     assert summary["fixed_source_modes"][f"{field}/fixed_mode"]["same_source"] == 4
+    modes = summary["fixed_source_modes"][f"{field}/fixed_mode"]["details"]
+    assert [row["first_move_scaled_predicted_leakage"] for row in modes[1:]] == [1e-12] * 3
     alternatives = summary["alternative_timing"][f"{field}/fixed_mode"]
     assert alternatives["candidate"]["two_distinct"] == alternatives["reference"]["two_distinct"] == 1
     assert alternatives["reference_at_deadline"]["two_distinct"] == 0

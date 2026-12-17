@@ -139,7 +139,7 @@ def _step_details(row, request):
                 "newly_violated_rows": outcome.get("newly_violated_rows", []),
                 "power_motion": None if motion is None else any(abs(member[2]) > 1e-9 for member in motion),
                 "solves": audit.get("solves", 0),
-                "mode_response_leakage": audit.get("mode", {}).get("solve", {}).get("response_leakage"),
+                "mode_response_leakage": audit.get("mode", {}).get("solve", {}).get("scaled_response_leakage"),
                 "scaled_decode_correction": audit.get("scaled_prediction_correction"),
                 "unchanged_by_optional_queries": optional.get("unchanged_motion"),
                 "optional_query_cell_ids": optional.get("selected_cell_ids", []),
@@ -372,7 +372,8 @@ def _ensemble(panels, data, sequences, *, share_root=False):
         first_steps = [row["actions"][0] for row in rows if row.get("actions")]
         normalized_motion = [step.get("audit", {}).get("accepted_normalized_motion") for step in first_steps]
         mode_leakage = [
-            step.get("audit", {}).get("mode", {}).get("solve", {}).get("response_leakage") for step in first_steps
+            step.get("audit", {}).get("mode", {}).get("solve", {}).get("scaled_response_leakage")
+            for step in first_steps
         ]
         initial_outcomes = [step.get("outcome", {}).get("actual_change") for step in first_steps]
         exact = len(distinct["exact"])
@@ -652,7 +653,7 @@ def _mode_contrast(panels, primary, fixed, zero):
                     "first_move_scaled_predicted_leakage": action.get("audit", {})
                     .get("mode", {})
                     .get("solve", {})
-                    .get("response_leakage"),
+                    .get("scaled_response_leakage"),
                 }
             )
     return {
