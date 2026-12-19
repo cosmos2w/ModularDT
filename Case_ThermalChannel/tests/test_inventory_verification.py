@@ -144,3 +144,22 @@ def test_sealed_finite_ledger_reuses_all_layouts_including_reordered_patterns(tm
     verifier.write_rows(proposals, [original])
     with pytest.raises(ValueError, match="ledger differs"):
         verifier.submit(proposals, tmp_path / "bank", output, demo=tmp_path, parity=tmp_path, max_new_attempts=0)
+
+
+def test_overlapping_source_requires_identical_archive_fields_and_controls(monkeypatch):
+    source = {"reynolds": 70., "members": [[3., 4., 1.]], "family_id": "shared_root"}
+    records = {key: SimpleNamespace(attrs={"reynolds": 70., "root_id": "shared_root"})
+               for key in ("original", "recomputed")}
+    monkeypatch.setattr(verifier, "_open_archive", lambda path: {"cases": records})
+    values = {key: (np.zeros((2, 5)), np.array([-1, 0]), np.array(source["members"])) for key in records}
+    monkeypatch.setattr(verifier, "read_physical", lambda ref, archive: values[ref[1]])
+    refs = (("earlier", "original"), ("later", "recomputed"))
+    assert verifier._same_source(source, *refs)
+    values["recomputed"][0][0, 4] = 1.e-9
+    assert not verifier._same_source(source, *refs)
+    values["recomputed"][0][0, 4] = 0.
+    values["recomputed"][1][0] = 0
+    assert not verifier._same_source(source, *refs)
+    records["recomputed"].attrs["reynolds"] = 90.
+    with pytest.raises(ValueError, match="controls"):
+        verifier._same_source(source, *refs)

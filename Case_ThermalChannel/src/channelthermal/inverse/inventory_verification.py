@@ -73,6 +73,23 @@ def _rows(path):
         yield from (json.loads(line) for line in stream if line.strip())
 
 
+def _same_source(source, first, second):
+    """A shared historical start may have one independent solution in each source bank."""
+    def checked(ref):
+        path, case = ref
+        archive = _open_archive(path)
+        group = archive["cases"][case]
+        fields, mask, members = read_physical(ref, archive=archive)
+        if (group.attrs["reynolds"] != source["reynolds"]
+                or group.attrs.get("root_id", source["family_id"]) != source["family_id"]
+                or not np.array_equal(members, source["members"])):
+            raise ValueError("Different source controls, owner or ordered layout in historical archives")
+        return fields, mask
+
+    left, right = checked(first), checked(second)
+    return all(np.array_equal(a, b) for a, b in zip(left, right, strict=True))
+
+
 def _references(bank, records):
     """Read only the bank roles and exact source identities requested by the sealed ledger."""
     requested = {}
@@ -82,6 +99,7 @@ def _references(bank, records):
             raise ValueError("A bank role must identify one subdirectory")
         requested.setdefault(role, set()).add(packet["source_id"])
     sources, baselines, known = {}, {}, {}
+    matched = set()
     for role, ids in requested.items():
         path = bank / role
         for row in _rows(path / "sources.jsonl"):
@@ -100,8 +118,10 @@ def _references(bank, records):
             if edit["source_reference"] is not None:
                 ref = _resolve_reference(path, edit["source_reference"])
                 previous = baselines.setdefault(key, ref)
-                if previous != ref:
-                    raise ValueError(f"Ambiguous independent source reference for {key}")
+                if previous != ref and (key, ref) not in matched:
+                    if not _same_source(sources[key], previous, ref):
+                        raise ValueError(f"Ambiguous independent source reference for {key}")
+                    matched.add((key, ref))
             if edit["child_reference"] is not None:
                 source = sources[key]
                 identity = physical_identity(
