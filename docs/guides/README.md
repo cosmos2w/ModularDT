@@ -4,6 +4,7 @@ The [project README](../../README.md) introduces the six model families, equatio
 
 | Guide | Purpose |
 | --- | --- |
+| [Changing an existing Thermal inventory](Thermal_Inventory_Flow.md) | Sample eight edits to a layout with one frozen source read, then verify the submitted layouts with the independent solver. |
 | [Query-guided assembly](Query_Guided_Assembly.md) | Inverse training on the prepared Thermal bank, public-only draws and separate frozen replay. |
 | [Global organization visualization](Global_Hypergraph_Organization_Visualization.md) | Actual relation provenance, three standard views and saved-evidence plotting. |
 | [Organization response diagnostics](Organization_Response_Diagnostics.md) | Exact finite access/message allocation and matched stage/member interventions on saved physical edits. |

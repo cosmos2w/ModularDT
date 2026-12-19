@@ -23,12 +23,12 @@ class MultiregionReader:
         native.compiler.normalized_positions = XY / (12, 6)
         self.counter = ServiceReader(native, mode="batched_dense", ledger=ledger, quota=quota)
 
-    def read(self, keys, members, reynolds, member_ids):
+    def read(self, keys, members, reynolds, member_ids, *, organization=True):
         if not len(keys) == len(members) == len(reynolds) == len(member_ids) or not keys:
             raise ValueError("Every layout needs a charge key, prescribed inputs and member order")
         self.counter._charge(keys, "batched_dense")
         observations = self.native.read_batch(
-            members, reynolds, member_ids=member_ids, case_keys=keys, organization=True, native_grid=True,
+            members, reynolds, member_ids=member_ids, case_keys=keys, organization=organization, native_grid=True,
         )
         work = self.native.last_batch_work
         if work["native_fluid_queries"] != 8192 * len(keys) or work["additional_reader_calls"]:

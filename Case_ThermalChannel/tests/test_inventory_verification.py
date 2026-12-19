@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -123,7 +124,14 @@ def test_sealed_finite_ledger_reuses_all_layouts_including_reordered_patterns(tm
     }
     proposals, output = tmp_path / "proposals.jsonl", tmp_path / "verified"
     verifier.write_rows(proposals, [original, preservation, unsupported])
-    result = verifier.submit(proposals, tmp_path / "bank", output, demo=tmp_path, parity=tmp_path, max_new_attempts=0)
+    parity = tmp_path / "parity.json"
+    parity.write_text(json.dumps({"status": "converged", "step": 9900, "settings": "matching"}))
+    table = SimpleNamespace(attrs={"settings": "old"})
+    monkeypatch.setattr(verifier, "_open_archive", lambda path: table)
+    with pytest.raises(ValueError, match="different solver recipes"):
+        verifier.submit(proposals, tmp_path / "bank", output, demo=tmp_path, parity=parity, max_new_attempts=0)
+    table.attrs["settings"] = "matching"
+    result = verifier.submit(proposals, tmp_path / "bank", output, demo=tmp_path, parity=parity, max_new_attempts=0)
     assert result["simulation"] is None and result["draws"] == 6 and result["passing_draws"] == 3
     joined = [json.loads(line) for line in (output / "scored.jsonl").read_text().splitlines()]
     assert joined[0]["raw_metadata"] == original["raw_metadata"]

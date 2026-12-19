@@ -14,7 +14,7 @@ def main():
     parser.add_argument("read_settings", type=Path, help="R7 frozen source reader settings")
     parser.add_argument("request", type=Path, help="JSON containing source and rows")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--seed", type=int, default=20261219)
+    parser.add_argument("--seed", type=int, nargs="+", default=[20261219], help="One seed or a saved entropy sequence")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     model = InventoryGenerator.load(args.checkpoint, args.device)

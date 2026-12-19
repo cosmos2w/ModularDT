@@ -266,6 +266,16 @@ def submit(proposals, bank, output, *, demo, parity, max_new_attempts, workers=2
     write_json(seal_path, seal)
 
     sources, baselines, known = _references(bank, records)
+    # Occupancy enumeration can resolve a complete ledger without dispatching the solver.
+    # Check its archived recipe even in that case.
+    if any(s["power_mode"] == "socket" for s in sources.values()):
+        qualification = json.loads(Path(parity).read_text())
+        if qualification["status"] != "converged" or qualification["step"] != 9900:
+            raise ValueError("Missing native parity for the socket table")
+        socket_tables = {ref[0] for key, source in sources.items() if source["power_mode"] == "socket"
+                         for ref in [baselines.get(key), *known.get(key, {}).values()] if ref}
+        if any(_open_archive(path).attrs["settings"] != qualification["settings"] for path in socket_tables):
+            raise ValueError("Socket table and native parity use different solver recipes")
     work, decisions = [], []
     for packet in records:
         key = packet.get("bank_role", packet["panel"]), packet["source_id"]
