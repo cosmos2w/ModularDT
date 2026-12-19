@@ -120,7 +120,8 @@ def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions,
 
 
 def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=None, resume=False,
-                    disable_progress=False, process_started=None):
+                    disable_progress=False, process_started=None, epoch_fn=_fit_epoch,
+                    definitions=None, checkpoint_schema=CHECKPOINT_SCHEMA):
     """Run the saved objective with a locked writer and checkpoint-bound scalar tables."""
     start = perf_counter() if process_started is None else process_started
     config = json.loads(json.dumps(config, allow_nan=False))
@@ -136,7 +137,7 @@ def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=No
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".training.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        definitions = _recording(run, config, resume, recording_definitions(terms))
+        definitions = _recording(run, config, resume, definitions or recording_definitions(terms))
         provider_path = run / PROVIDER_PATH
         provider = json.loads(json.dumps(data.provider, allow_nan=False))
         if resume:
@@ -156,6 +157,7 @@ def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=No
             result = _fit_locked(
                 model, objective, data, config, definitions, run, stop=stop, resume=resume,
                 disable_progress=disable_progress, process_started=start, device=device,
+                epoch_fn=epoch_fn, checkpoint_schema=checkpoint_schema,
             )
         except BaseException as error:
             _atomic_json(status, dict(receipt, status="failed", ended_ns=time_ns(), error=str(error)))
@@ -175,7 +177,7 @@ def _publish_checkpoint(latest, state, run):
 
 
 def _fit_locked(model, objective, data, config, definitions, run, *, stop, resume, disable_progress,
-                process_started, device):
+                process_started, device, epoch_fn, checkpoint_schema):
     started = perf_counter()
     terminal = config["total_epochs"]
     schedule = config["schedule"]
@@ -197,7 +199,7 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
     if (save_provider is None) != (load_provider is None):
         raise TypeError("A stateful Round 7 provider must supply both state_dict and load_state_dict")
     identity = {
-        "schema": CHECKPOINT_SCHEMA, "configuration": config["configuration"], "seed": config["seed"],
+        "schema": checkpoint_schema, "configuration": config["configuration"], "seed": config["seed"],
         "bank": config["bank"], "dimensions": config["dimensions"], "parents": config["parents"],
         "normalization": normalization, "provider": PROVIDER_PATH,
         "trainable_parameters": [name for name, _ in trainable],
@@ -269,7 +271,7 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
             rate = learning_rate(schedule, epoch)
             optimizer.param_groups[0]["lr"] = rate
             review = _review(config, epoch)
-            training, gradients = _fit_epoch(
+            training, gradients = epoch_fn(
                 model, objective, data, "training", epoch=epoch, optimizer=optimizer, generator=generator,
                 trainable=trainable, gradient_clip=config["optimizer"]["gradient_clip"], capture_gradients=review,
                 **epoch_options,
@@ -278,7 +280,7 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
                 raise ValueError(f"No eligible training labels at epoch {epoch}")
             measurements = []
             for split in splits if review else ():
-                held, _ = _fit_epoch(model, objective, data, split, epoch=epoch, **epoch_options)
+                held, _ = epoch_fn(model, objective, data, split, epoch=epoch, **epoch_options)
                 measurements.append(dict(held, partition=split))
             selected = next((row for row in measurements if row["total"] is not None), None)
             if selected is not None:

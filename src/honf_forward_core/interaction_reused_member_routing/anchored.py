@@ -28,6 +28,7 @@ _training_execution = ContextVar("anchored_training_execution", default=False)
 _retention_cutoff = ContextVar("anchored_retention_cutoff", default=None)
 _checkpoint_integer_plans = ContextVar("anchored_checkpoint_integer_plans", default=False)
 _applied_member_read_observer = ContextVar("anchored_applied_member_read_observer", default=None)
+_applied_address_read_observer = ContextVar("anchored_applied_address_read_observer", default=None)
 _MESSAGE_REUSE_MODES = ("coefficient_only", "receiver_specific")
 _MESSAGE_CONTRAST_MODES = ("native", "off", "head_mean", "head_mean_norm_matched")
 _MESSAGE_COUNT_KEYS = (
@@ -51,6 +52,21 @@ def observe_applied_member_reads(observer):
         yield
     finally:
         _applied_member_read_observer.reset(token)
+
+
+@contextmanager
+def observe_applied_address_reads(observer):
+    """Observe detached, uncoalesced donor paths of field read tiles in this scope.
+
+    The packed read and donor indices carry the same semantics as the native
+    trace. The last two arguments map paths into the live coalesced weights;
+    observing a tile requires neither replay nor retaining a full trace.
+    """
+    token = _applied_address_read_observer.set(observer)
+    try:
+        yield
+    finally:
+        _applied_address_read_observer.reset(token)
 
 
 @contextmanager
@@ -1421,6 +1437,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             return message, None, counts
 
         coalesced = self._segment_sum(beta, union_index, len(union_keys))
+        address_observer = _applied_address_read_observer.get()
+        if address_observer is not None:
+            path_columns = (reads, packed["anchors"], rid, packed["members"], packed["original"],
+                            packed["is_module"], beta, union_index, coalesced)
+            address_observer(prepared, query, *(column.detach() for column in path_columns))
         row_contexts = {} if getattr(self, "_uses_hyperedge_rows", False) else None
         for role_index, role in enumerate(("M", "E")):
             role_selected = ((um < prepared.scene.num_modules) if role == "M" else (um >= prepared.scene.num_modules))
