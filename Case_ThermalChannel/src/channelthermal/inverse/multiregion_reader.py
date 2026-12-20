@@ -10,6 +10,8 @@ from .transport_reader import TransportReader
 
 
 class MultiregionReader:
+    inlet, outlet = INLET, OUTLET
+
     def __init__(self, round1, checkpoint, *, device, ledger, quota, expected=None):
         self.native = native = TransportReader(Path(round1), Path(checkpoint), device=device)
         if not np.array_equal(native.compiler.cell_indices, CELLS[:32]):
@@ -34,6 +36,6 @@ class MultiregionReader:
         if work["native_fluid_queries"] != 8192 * len(keys) or work["additional_reader_calls"]:
             raise RuntimeError("Expected a single full native evaluation per input")
         for obs in observations:
-            if not obs.valid[INLET].all() or not obs.valid[OUTLET].all():
+            if not obs.valid[self.inlet].all() or not obs.valid[self.outlet].all():
                 raise ValueError("Missing observations inside a guaranteed fluid band")
         return observations

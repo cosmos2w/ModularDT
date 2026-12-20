@@ -50,7 +50,7 @@ def recording_definitions(terms):
     }
 
 
-def plot_and_link(run, definitions, *, title, stop_reason=None):
+def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=False):
     """Draw curves from the committed scalar history without evaluating the model."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -68,12 +68,12 @@ def plot_and_link(run, definitions, *, title, stop_reason=None):
         monitor = [record for record in held if record["partition"] == "monitoring"]
         diagnostic = [record for record in held if record["partition"] == "training_diagnostic"]
         sampled = ("Sampled TRAIN", history)
-        fixed_train = ("Fixed TRAIN diagnostic", diagnostic)
-        dev = ("Development monitor", monitor)
-        panels = [
-            ("TRAIN total", "total", (sampled, fixed_train)),
-            ("Development monitor total", "total", (dev,)),
-        ]
+        fixed_train = ("Familiar FIT requests" if exposed_fit else "Fixed TRAIN diagnostic", diagnostic)
+        dev = ("Withheld FIT request forms" if exposed_fit else "Development monitor", monitor)
+        train_series = (sampled,) if exposed_fit else (sampled, fixed_train)
+        validation_series = (fixed_train, dev) if exposed_fit else (dev,)
+        validation_title = "Exposed FIT validation total" if exposed_fit else "Development monitor total"
+        panels = [("TRAIN total", "total", train_series), (validation_title, "total", validation_series)]
         for term in terms:
             key = term["name"]
             panel_title = key.replace("_", " ").capitalize()
@@ -108,8 +108,11 @@ def plot_and_link(run, definitions, *, title, stop_reason=None):
                 if len(history) == 1:
                     axis.set_xticks([int(history[0]["epoch"])])
             else:
-                if series == (dev,):
-                    message = "Development monitor pending" if not monitor else "Full monitor objective unavailable"
+                if series == validation_series:
+                    if exposed_fit:
+                        message = "Validation pending" if not any(records for _, records in series) else "Objective unavailable"
+                    else:
+                        message = "Development monitor pending" if not monitor else "Full monitor objective unavailable"
                 else:
                     message = "Loss unavailable"
                 axis.text(0.5, 0.5, message, ha="center", va="center", transform=axis.transAxes)

@@ -47,20 +47,11 @@ def mean_set(features, valid):
     return (features * valid[..., None]).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
 
 
-class InventoryFlow(nn.Module):
-    """Source members include possible vacancy slots with no observed donor edge."""
+class InventoryHeads(nn.Module):
+    """Common decisions and velocity for separately encoded source conditions."""
 
-    def __init__(self, member_dim, global_dim, group_dim, address_dim, max_members=12, width=96, heads=4):
-        super().__init__()
+    def _init_inventory_heads(self, max_members, width, heads):
         self.max_members = max_members
-        self.member = mlp(member_dim, width, width)
-        self.scenario = mlp(global_dim, width, width)
-        self.request = mlp(group_dim, width, width)
-        self.address = mlp(address_dim + 2, width // 2, width)
-        self.update_address = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.LayerNorm(width))
-        self.route = nn.Linear(2 * width + 2, width)
-        self.source_exchange = Exchange(width, heads)
-        self.global_norm = nn.LayerNorm(width)
         self.hold = nn.Linear(width, 1)
         self.inventory = mlp(width, width, 4)
         self.subset = mlp(width * 2 + 3, width, 1)
@@ -74,36 +65,6 @@ class InventoryFlow(nn.Module):
         masks = torch.arange(2**max_members)[:, None].bitwise_right_shift(torch.arange(max_members)) & 1
         self.register_buffer("subsets", masks.float(), persistent=False)
         self.register_buffer("subset_size", masks.sum(1), persistent=False)
-
-    def encode(self, source):
-        """Send signed requests through the observed routes to individual members."""
-        valid, group_mask = source["valid"], source["group_valid"]
-        members = self.member(source["members"])
-        scenario = self.scenario(source["context"])
-        group = self.request(source["groups"]) * group_mask[..., None]
-        # [batch, group, sign, receiver, member]. Keep both signs through the read.
-        route = source["routes"]
-        batch, groups, _, receivers, slots = route.shape
-        weights = route.flatten(1, 3)
-        mass = weights.sum(-1, keepdim=True)
-        donor = torch.bmm(weights, members) / mass.clamp_min(1e-6)
-        side = source["environment"].flatten(1, 3)
-        local = self.address(torch.cat((side, mass, mass.sqrt()), -1))
-        demands = group[:, :, None, None].expand(-1, -1, 2, receivers, -1).flatten(1, 3)
-        message = self.update_address(local + donor + demands + scenario[:, None])
-        # Weak absolute paths retain their scale. E-only receivers still send context.
-        pair = weights.view(batch, groups, 2, receivers, slots).transpose(1, 2).flatten(2, 3)
-        value = message.view(batch, groups, 2, receivers, -1).transpose(1, 2).flatten(2, 3)
-        read = pair.transpose(-1, -2) @ value
-        strength = pair.sum(2)
-        read = torch.cat((read / (strength[..., None] + .01), strength[..., None]), -1)
-        joint = self.route(read.transpose(1, 2).flatten(2))
-        e_weight = side[:, :, 0:1]
-        env = (message * e_weight).sum(1) / e_weight.sum(1).clamp_min(.01)
-        common = self.global_norm(scenario + mean_set(group, group_mask) + env)
-        tokens = self.source_exchange(members + joint + common[:, None], valid)
-        pooled = self.global_norm(mean_set(tokens, valid) + common)
-        return Context(tokens, pooled, valid)
 
     def set_score(self, context, occupied, patterns):
         """Score physical survivor/vacancy sets with one head for both hardware laws."""
@@ -138,3 +99,49 @@ class InventoryFlow(nn.Module):
         inputs = torch.cat((state, reference, (reference + state).tanh(), active, final[..., None], phase), -1)
         tokens = context.tokens + self.moving(inputs)
         return self.velocity_head(self.moving_exchange(tokens, context.mask))
+
+
+class InventoryFlow(InventoryHeads):
+    """Source members include possible vacancy slots with no observed donor edge."""
+
+    def __init__(self, member_dim, global_dim, group_dim, address_dim, max_members=12, width=96, heads=4):
+        super().__init__()
+        self.member = mlp(member_dim, width, width)
+        self.scenario = mlp(global_dim, width, width)
+        self.request = mlp(group_dim, width, width)
+        self.address = mlp(address_dim + 2, width // 2, width)
+        self.update_address = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.LayerNorm(width))
+        self.route = nn.Linear(2 * width + 2, width)
+        self.source_exchange = Exchange(width, heads)
+        self.global_norm = nn.LayerNorm(width)
+        self._init_inventory_heads(max_members, width, heads)
+
+    def encode(self, source):
+        """Send signed requests through the observed routes to individual members."""
+        valid, group_mask = source["valid"], source["group_valid"]
+        members = self.member(source["members"])
+        scenario = self.scenario(source["context"])
+        group = self.request(source["groups"]) * group_mask[..., None]
+        # [batch, group, sign, receiver, member]. Keep both signs through the read.
+        route = source["routes"]
+        batch, groups, _, receivers, slots = route.shape
+        weights = route.flatten(1, 3)
+        mass = weights.sum(-1, keepdim=True)
+        donor = torch.bmm(weights, members) / mass.clamp_min(1e-6)
+        side = source["environment"].flatten(1, 3)
+        local = self.address(torch.cat((side, mass, mass.sqrt()), -1))
+        demands = group[:, :, None, None].expand(-1, -1, 2, receivers, -1).flatten(1, 3)
+        message = self.update_address(local + donor + demands + scenario[:, None])
+        # Weak absolute paths retain their scale. E-only receivers still send context.
+        pair = weights.view(batch, groups, 2, receivers, slots).transpose(1, 2).flatten(2, 3)
+        value = message.view(batch, groups, 2, receivers, -1).transpose(1, 2).flatten(2, 3)
+        read = pair.transpose(-1, -2) @ value
+        strength = pair.sum(2)
+        read = torch.cat((read / (strength[..., None] + .01), strength[..., None]), -1)
+        joint = self.route(read.transpose(1, 2).flatten(2))
+        e_weight = side[:, :, 0:1]
+        env = (message * e_weight).sum(1) / e_weight.sum(1).clamp_min(.01)
+        common = self.global_norm(scenario + mean_set(group, group_mask) + env)
+        tokens = self.source_exchange(members + joint + common[:, None], valid)
+        pooled = self.global_norm(mean_set(tokens, valid) + common)
+        return Context(tokens, pooled, valid)

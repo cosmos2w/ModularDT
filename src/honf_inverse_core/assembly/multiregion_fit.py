@@ -47,16 +47,18 @@ def resolved_configuration(*, configuration, seed, bank, dimensions, parents, te
     }
 
 
-def stop_epoch(config, stop_after):
-    terminal = TECHNICAL_EPOCHS if config["technical"] else config["total_epochs"]
-    stop = terminal if stop_after is None and not config["technical"] else stop_after
-    if type(stop) is not int or not 1 <= stop <= terminal:
-        raise ValueError(f"Supply stop epoch in [1, {terminal}]")
+def stop_epoch(config, stop_after, terminal_epoch=None):
+    limit = (config.get("technical_limit", TECHNICAL_EPOCHS) if config["technical"]
+             else terminal_epoch if terminal_epoch is not None else config["total_epochs"])
+    stop = limit if stop_after is None and not config["technical"] else stop_after
+    if type(stop) is not int or not 1 <= stop <= limit:
+        raise ValueError(f"Supply stop epoch in [1, {limit}]")
     return stop
 
 
 def _review(config, epoch):
-    return config["technical"] or epoch in config["review_epochs"]
+    return (config["technical"] and config.get("technical_review_every_epoch", True)
+            or epoch in config["review_epochs"])
 
 
 def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, device,
@@ -121,11 +123,13 @@ def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions,
 
 def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=None, resume=False,
                     disable_progress=False, process_started=None, epoch_fn=_fit_epoch,
-                    definitions=None, checkpoint_schema=CHECKPOINT_SCHEMA):
+                    definitions=None, checkpoint_schema=CHECKPOINT_SCHEMA, terminal_epoch=None,
+                    plotter=plot_and_link, review_diagnostics=None, runtime_receipt=None):
     """Run the saved objective with a locked writer and checkpoint-bound scalar tables."""
     start = perf_counter() if process_started is None else process_started
     config = json.loads(json.dumps(config, allow_nan=False))
-    stop = stop_epoch(config, stop_after)
+    stop = stop_epoch(config, stop_after, terminal_epoch)
+    terminal = config["total_epochs"] if terminal_epoch is None else terminal_epoch
     if config["runtime"]["plot_every_steps"] != 10:
         raise ValueError("Round 7 loss curves refresh every ten completed epochs")
     if any(data.size(split) < 1 for split in ("training", "monitoring")):
@@ -149,6 +153,7 @@ def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=No
         receipt = {
             "pid": os.getpid(), "host": socket.gethostname(), "device": str(device), "stop_after": stop,
             "started_ns": time_ns(), "preparation_seconds": perf_counter() - start,
+            **(runtime_receipt or {}),
         }
         status = run / "logs/active_process.json"
         _atomic_json(status, dict(receipt, status="running"))
@@ -157,7 +162,8 @@ def fit_multiregion(model, objective, data, *, terms, config, run, stop_after=No
             result = _fit_locked(
                 model, objective, data, config, definitions, run, stop=stop, resume=resume,
                 disable_progress=disable_progress, process_started=start, device=device,
-                epoch_fn=epoch_fn, checkpoint_schema=checkpoint_schema,
+                epoch_fn=epoch_fn, checkpoint_schema=checkpoint_schema, terminal=terminal,
+                plotter=plotter, review_diagnostics=review_diagnostics,
             )
         except BaseException as error:
             _atomic_json(status, dict(receipt, status="failed", ended_ns=time_ns(), error=str(error)))
@@ -177,9 +183,8 @@ def _publish_checkpoint(latest, state, run):
 
 
 def _fit_locked(model, objective, data, config, definitions, run, *, stop, resume, disable_progress,
-                process_started, device, epoch_fn, checkpoint_schema):
+                process_started, device, epoch_fn, checkpoint_schema, terminal, plotter, review_diagnostics):
     started = perf_counter()
-    terminal = config["total_epochs"]
     schedule = config["schedule"]
     checkpoint_interval = config["checkpoint_every_epochs"]
     splits = tuple(split for split in VALIDATION_SPLITS if data.size(split))
@@ -252,7 +257,7 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
             _event(run, "recover_scalar_history", epoch=completed, files=recovered)
         _publish_checkpoint(latest, state, run)
         if completed and (completed == stop or not (run / "plots/training/loss_curves_initial.pdf").is_file()):
-            plot_and_link(run, definitions, title=title, stop_reason=state["stop_reason"])
+            plotter(run, definitions, title=title, stop_reason=state["stop_reason"])
     else:
         state = commit(0, schedule["peak_lr"])
 
@@ -290,6 +295,8 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
                 if improves or replaces_proxy:
                     best = {"epoch": epoch, "value": score, "partition": partition}
             report = {"epoch": epoch, "panels": measurements, "gradient_rms_by_parameter_group": gradients} if review else None
+            if report is not None and review_diagnostics is not None:
+                report.update(review_diagnostics(model, data, epoch))
             request = _pending_clean_stop_request(run, CLEAN_STOP_REQUEST)
             reason = ("terminal" if epoch == terminal else "clean_stop" if request
                       else "scheduled_review" if epoch == stop else None)
@@ -299,7 +306,7 @@ def _fit_locked(model, objective, data, config, definitions, run, *, stop, resum
             append_scalar_rows(*tables[1], measurements)
             state = commit(epoch, rate, reason, request, report)
             if epoch == 1 or epoch % config["runtime"]["plot_every_steps"] == 0 or review or reason:
-                plot_and_link(run, definitions, title=title, stop_reason=reason)
+                plotter(run, definitions, title=title, stop_reason=reason)
             _atomic_json(run / "logs/progress.json", {
                 "epoch": epoch, "stop_after": stop, "total": training["total"],
                 "elapsed_seconds": perf_counter() - started, "last_epoch_seconds": perf_counter() - before,

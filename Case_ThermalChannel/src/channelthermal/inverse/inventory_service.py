@@ -130,11 +130,13 @@ def _random_inputs(seed, count, device, zero_last):
 
 
 class InventoryGenerator:
-    def __init__(self, model, normalization, configuration, seed, epoch):
+    condition = staticmethod(conditioning)
+
+    def __init__(self, model, normalization, configuration, seed, epoch, *, treatment=None):
         self.model, self.normalization = model.eval(), normalization
         self.configuration, self.seed, self.epoch = configuration, seed, epoch
         self.device = next(model.parameters()).device
-        self.treatment = CONFIGURATIONS[configuration][0] + "_Field_Flow"
+        self.treatment = treatment or CONFIGURATIONS[configuration][0] + "_Field_Flow"
 
     @classmethod
     def load(cls, checkpoint, device="cpu"):
@@ -147,7 +149,7 @@ class InventoryGenerator:
 
     @torch.inference_mode()
     def draw(self, snapshot, packet: FieldPacket, *, seed, count=8, treatment=None, keep_inventory=False,
-             supplied=None, zero_last=False, trace=False, method="euler", evaluations=8):
+             supplied=None, zero_last=False, trace=False, method="euler", evaluations=8, slot_offset=0):
         """One autonomous call. Optional supplied masks and route interventions are diagnostics."""
         if zero_last and supplied is None:
             raise ValueError("The deterministic control requires a supplied record")
@@ -155,7 +157,7 @@ class InventoryGenerator:
             raise ValueError("Expected a positive number of samples")
         start = perf_counter()
         source, device = snapshot.source, self.device
-        inputs, intervention = conditioning(snapshot, packet, self.normalization, treatment or self.treatment)
+        inputs, intervention = self.condition(snapshot, packet, self.normalization, treatment or self.treatment)
         batch = {k: torch.as_tensor(np.asarray(v), device=device).unsqueeze(0) for k, v in inputs.items()}
         _synchronize(device)
         conditioned = perf_counter()
@@ -201,14 +203,14 @@ class InventoryGenerator:
         integrated = perf_counter()
         draws = []
         for i in range(count):
-            result = _decode(source, packet, final[i], active[i], proposed[i], i)
+            result = _decode(source, packet, final[i], active[i], proposed[i], i + slot_offset)
             n = len(source["members"])
             selected_ids = [k for k, ok in zip(source["member_ids"], final[i, :n], strict=True) if ok]
             deleted_ids = [k for k in source["member_ids"] if k not in selected_ids]
             new_ids = [k for k in result["member_ids"] if k not in source["member_ids"]]
             details = {k: v[i] for k, v in probs.items() if k != "power_activity"}
             result.update(
-                index=i, seed=seed, kind=mechanism(source, result), survivors=selected_ids, deleted=deleted_ids,
+                index=i + slot_offset, seed=seed, kind=mechanism(source, result), survivors=selected_ids, deleted=deleted_ids,
                 births=new_ids, final=final[i], active=active[i], rank=rank[i], log_probability=logp[i],
                 probabilities=details, selected_probabilities={k: float(v[i]) for k, v in factors.items()},
                 nfe=evaluations if rank[i] else 0, method=method,

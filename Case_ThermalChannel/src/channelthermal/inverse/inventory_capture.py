@@ -50,6 +50,8 @@ def _source_identity(row):
 class InventoryCapture:
     """Open one immutable saved observation by capture ID; load arrays shardwise."""
 
+    cells, positions = CELLS, XY
+
     def __init__(self, root):
         self.path = Path(root)
         self.rows = {}
@@ -90,8 +92,8 @@ class InventoryCapture:
         selected = slice(*saved["offsets"][index:index + 2])
         indices, coefficients = saved["indices"][selected], saved["coefficients"][selected]
         flat = indices[:, 0].astype(np.int64) * donors + indices[:, 2]
-        all_coefficients = np.bincount(flat, weights=coefficients, minlength=len(CELLS) * donors)
-        all_coefficients = all_coefficients.reshape(len(CELLS), donors).astype(np.float32)
+        all_coefficients = np.bincount(flat, weights=coefficients, minlength=len(self.cells) * donors)
+        all_coefficients = all_coefficients.reshape(len(self.cells), donors).astype(np.float32)
         member, environment = all_coefficients[:, :slots], all_coefficients[:, slots:]
         module_mass = member.sum(-1, dtype=np.float64).astype(np.float32)
         environment_mass = environment.sum(-1, dtype=np.float64).astype(np.float32)
@@ -101,7 +103,7 @@ class InventoryCapture:
         field = TransportObservation(
             fields=saved["fields"][index], valid=valid, fluid=saved["fluid"][index],
             native_support=saved["native_support"][index], members=members, member_ids=tuple(record["member_ids"]),
-            query_ids=tuple(metadata["query_ids"]), cell_indices=CELLS, positions=XY, identity=metadata["teacher"],
+            query_ids=tuple(metadata["query_ids"]), cell_indices=self.cells, positions=self.positions, identity=metadata["teacher"],
             timing_seconds=metadata["timing"], work=metadata["work"], shares=shares, module_mass=module_mass,
             environment_mass=environment_mass, organization_available=available, module_coefficients=member,
             environment_coefficients=environment, environment_ids=env_ids,
@@ -121,11 +123,12 @@ class CaptureSettings:
     expected: dict | None = None
 
 
-def capture_sources(rows, output, settings, *, device, batch_size=16, quota=30_000, ledger=None):
+def capture_sources(rows, output, settings, *, device, batch_size=16, quota=30_000, ledger=None,
+                    reader_type=InventoryReader, capture_type=InventoryCapture):
     """Read each admitted current input once and preserve attempts across restarts."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    inventory = InventoryCapture(output)
+    inventory = capture_type(output)
     pending = {}
     for source in rows:
         row = {**source, "capture_id": source.get("capture_id", source["source_id"])}
@@ -139,7 +142,7 @@ def capture_sources(rows, output, settings, *, device, batch_size=16, quota=30_0
         return {"new_sources": 0, "saved_sources": len(inventory.rows)}
     if batch_size < 1:
         raise ValueError("Native capture batch size must be positive.")
-    reader = InventoryReader(settings.round1, settings.checkpoint, device=device,
+    reader = reader_type(settings.round1, settings.checkpoint, device=device,
                              ledger=ledger or output / "honf_attempts.jsonl", quota=quota,
                              expected=settings.expected or inventory.teacher)
     device_info = dict(device=str(reader.native.device), torch=str(torch.__version__), cuda=torch.version.cuda)
