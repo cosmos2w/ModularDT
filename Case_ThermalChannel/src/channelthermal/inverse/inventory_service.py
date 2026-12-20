@@ -96,7 +96,8 @@ def _decode(source, packet, final, active, proposal, index):
     fixed = source["power_mode"] == "fixed"
     total = source["power_bounds"][0] if fixed else None
     return realize(source["members"], source["member_ids"], final[:n], active[slots], proposal[slots],
-                   fixed_total=total, required_xy=required, locked=source["locked_axes"],
+                   fixed_total=total, power_bounds=source["power_bounds"], required_xy=required,
+                   locked=source["locked_axes"],
                    must_keep=source["locked_survival"], allowed_counts=source["allowed_counts"],
                    birth_id=f"new_disk_{index}" if final[-1] else None)
 

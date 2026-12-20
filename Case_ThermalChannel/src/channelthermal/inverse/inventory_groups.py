@@ -65,6 +65,52 @@ def fit_scales(datasets):
     }
 
 
+def forward_train_scales(dataset):
+    """Set one unit per observable from native TRAIN changes at unchanged count."""
+    sources, edits, changes = dataset
+    counts = {row["source_id"]: len(row["members"]) for row in sources}
+    groups = defaultdict(list)
+    for edit, values in zip(edits, changes, strict=True):
+        if edit["origin"] == "weak_layout_pair" and edit["final_count"] == counts[edit["source_id"]]:
+            groups[edit["source_id"]].append(np.abs(values))
+    results, details = {}, {}
+    for j, op in enumerate(OPERATION_NAMES):
+        medians = []
+        for values in groups.values():
+            observed = np.asarray(values)[:, j]
+            if np.isfinite(observed).any():
+                medians.append(float(np.nanmedian(observed)))
+        if not medians:
+            raise ValueError(f"No same-count native TRAIN differences available for {op}")
+        results[op] = max(float(np.median(medians)), SCALE_FLOOR)
+        details[op] = dict(families=len(medians), unit=OPERATIONS[op].unit)
+    return results, details
+
+
+def build_forward_groups(bank, *, workers=1):
+    """Build labels and FIT diagnostics without opening any simulation or evaluation bank."""
+    bank = Path(bank)
+    train = read_measured(bank / "forward_train")
+    if any(s["role"] != "forward_train" for s in train[0]):
+        raise ValueError("Expected native Forward TRAIN records")
+    scale, details = forward_train_scales(train)
+    scales = {"bounded": scale, "fixed": scale}
+    write_json(bank / "scales.json", dict(scales=scales, details=details, floor=SCALE_FLOOR,
+                                          statistic="median of per-source same-count median absolute changes"))
+    diagnostic = _subset(train, lambda s: s["monitor"])
+    write_rows(bank / "fit_diagnostic/sources.jsonl", diagnostic[0])
+    write_rows(bank / "fit_diagnostic/private/edits.jsonl", diagnostic[1])
+    summaries = {}
+    for role, dataset in (("forward_train", train), ("fit_diagnostic", diagnostic)):
+        by_source, summary = _table_rows(bank / role, workers, _tasks(role, dataset, scales))
+        summary["bank_composition"] = _bank_composition(dataset)
+        summary["families"] = len(by_source)
+        summary["families_with_multiple_counts"] = sum(bool(s.get("joint_multiple_counts")) for s in by_source.values())
+        summaries[role] = summary
+    write_json(bank / "groups.json", summaries)
+    return summaries
+
+
 def _signed(name, scales, sign, center=1.0, width=0.5):
     scale = scales[name]
     low, high = sorted((sign * (center - width) * scale, sign * (center + width) * scale))
@@ -255,7 +301,7 @@ def training_candidates(table, scales, ordinal):
     for rows in _prescribed(scales, local):
         candidates[_key(rows)] = (rows, "prescribed_grid")
     for change, edit in zip(table.changes, table.edits, strict=True):
-        if edit["origin"] != "observed":
+        if edit["origin"] not in {"observed", "weak_layout_pair"}:
             continue
         for rows in _achieved(scales, change, local):
             candidates.setdefault(_key(rows), (rows, "quantized_achievement"))
@@ -377,9 +423,9 @@ def _neutral(source, rows):
 def _compile_source(task):
     role, ordinal, source, indices, edits, changes, scales = task
     table = SourceAnswers(source, list(range(len(edits))), edits, changes)
-    fitting = role in {"inherited", "fit_continuous", "fit_socket"}
+    fitting = role in {"inherited", "fit_continuous", "fit_socket", "forward_train"}
     missing_categories = []
-    if role == "monitor":
+    if role in {"monitor", "fit_diagnostic"}:
         candidates = _monitor(table, scales)
     elif role in {"fit_socket_monitor", "fresh_socket"}:
         candidates, missing_categories = _finite_panel(table, scales, ordinal, role == "fresh_socket")
@@ -432,7 +478,7 @@ def _compile_source(task):
 
 def _table_rows(path, workers, tasks):
     path.mkdir(parents=True, exist_ok=True)
-    fit = path.name in {"inherited", "fit_continuous", "fit_socket"}
+    fit = path.name in {"inherited", "fit_continuous", "fit_socket", "forward_train"}
     opportunities_path = path / "private"
     opportunities_path.mkdir(exist_ok=True)
     files = (path / "packets.jsonl", opportunities_path / "opportunities.jsonl")

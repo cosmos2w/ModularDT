@@ -1,0 +1,87 @@
+import json
+
+import h5py
+import numpy as np
+import pytest
+
+from channelthermal.inverse import multiregion_operations as native
+from channelthermal.inverse.inventory_forward_train import (
+    NativeLayout, _record, _source, factual_train_membership, global_controls, native_pair_candidates, read_native_observations,
+)
+
+
+def configuration(re=90.0, total=None, local_size=32):
+    return {"domain": {"nx": 128, "ny": 64}, "flow": {"re": re, "dt": .01},
+            "thermal": {"solid_alpha": .01, "max_solve_time": total, "max_steps": total},
+            "local_module": {"local_grid_size": local_size}, "runtime": {"converged": True}}
+
+
+def layout(name, count, power, *, re=90.0, local_size=32, deadline=None):
+    members = np.column_stack((np.arange(1, count + 1) * 2., np.full(count, 2.), np.full(count, power / count)))
+    return NativeLayout(name, re, members, global_controls(configuration(re, deadline, local_size)))
+
+
+def test_native_weak_cross_count_pairs_require_mutual_budget_and_common_global_controls():
+    first = layout("native_start", 3, 4.2)
+    close = layout("native_close", 4, 4.4, local_size=64, deadline=400.)
+    excessive = layout("native_excess", 4, 4.8)
+    distant_budget = layout("native_distant", 4, 4.5)
+    lower = layout("native_lower", 3, 4.0)
+    other_re = layout("native_other_Re", 4, 4.4, re=70.)
+    same_count = layout("native_same_count", 3, 3.1)
+    assert list(native_pair_candidates([first, close])) == [(first, close)]
+    assert list(native_pair_candidates([first, excessive])) == []
+    assert list(native_pair_candidates([lower, distant_budget])) == []
+    assert list(native_pair_candidates([first, other_re])) == []
+    assert list(native_pair_candidates([first, same_count])) == [(first, same_count)]
+
+
+def test_native_weak_records_keep_archive_order_and_inverse_correspondence():
+    first = layout("native_start", 3, 4.2)
+    target = layout("native_target", 4, 4.4)
+    target.members[:] = target.members[[3, 1, 2, 0]]
+    sources = {row.case_id: _source(row, False) for row in (first, target)}
+    added = _record("native.h5", sources, first, target, [0, 1, 2], [3, 1, 2], origin="weak_layout_pair")
+    removed = _record("native.h5", sources, target, first, [3, 1, 2], [0, 1, 2], origin="weak_layout_pair")
+    assert added["members"] == target.members.tolist()
+    assert added["survivor_map"] == [3, 1, 2]
+    assert removed["survivor_map"] == [-1, 1, 2, 0]
+    assert added["mechanism"] == "net_increase" and removed["mechanism"] == "net_decrease"
+    assert added["source_reference"] == ("native.h5", "native_start")
+    assert added["child_reference"] == ("native.h5", "native_target")
+    assert added["origin"] == "weak_layout_pair"
+
+
+def test_factual_membership_excludes_other_historical_roles(tmp_path):
+    targets = [f"{i:04d}" for i in range(1, 352)]
+    bank = tmp_path / "bank"
+    bank.mkdir()
+    factual = [{"base_id": key, "partition": "FIT", "population": "fit_factual"} for key in targets]
+    other = [{"base_id": "other", "partition": "FIT", "population": "fit_protected"},
+             {"base_id": "validation", "partition": "DEV", "population": "fit_factual"}]
+    (bank / "base_attempts.jsonl").write_text("\n".join(map(json.dumps, factual + other)))
+    (bank / "bank.json").write_text(json.dumps({"fit_diagnostic_ids": targets[:35]}))
+    assert factual_train_membership(tmp_path) == (targets, targets[:35])
+
+
+def test_native_observation_uses_material_mask_and_original_FP64_geometry(tmp_path):
+    path = tmp_path / "native.h5"
+    with h5py.File(path, "w") as archive:
+        case = archive.create_group("cases/0001")
+        case.attrs.update(split="train", target_mode="converged_final", converged=True, packed_unconverged=False)
+        config = configuration()
+        config["layout"] = {"centers": [[3.123456789, 3.]], "heat_powers": [1.123456789], "num_modules": 1}
+        case["case_config_json"] = json.dumps(config)
+        field = np.ones((64, 128, 5), dtype=np.float32)
+        solid = np.zeros((64, 128), dtype=np.uint8)
+        solid.ravel()[native.CELLS[0]] = 1
+        case["steady_field"], case["module_mask"] = field, solid
+        xx, yy = np.meshgrid((np.arange(128) + .5) * native.DY, (np.arange(64) + .5) * native.DY)
+        case["x_grid"], case["y_grid"] = xx, yy
+        observed, valid, members, re = read_native_observations(archive, "0001")
+        assert observed.shape == valid.shape == native.TARGET_MASK.shape
+        assert not valid[0].any()
+        assert members.tolist() == [[3.123456789, 3., 1.123456789]] and re == 90.
+        case.attrs["split"] = "test"
+        with pytest.raises(ValueError, match="not qualified"):
+            read_native_observations(archive, "0001")

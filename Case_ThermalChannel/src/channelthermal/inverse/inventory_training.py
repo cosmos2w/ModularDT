@@ -19,6 +19,7 @@ from .inventory_packets import OPERATION_INDEX, check_packet
 from .inventory_route_cache import InventoryRouteCache
 
 FITTING = ("inherited", "fit_continuous", "fit_socket")
+FORWARD_TRAIN = ("forward_train",)
 SPLITS = ("training", "monitoring", "training_diagnostic")
 
 
@@ -59,7 +60,7 @@ def _load_records(root, roles):
     for role in roles:
         folder = root / "bank" / role
         source_rows = read_rows(folder / "sources.jsonl")
-        labels = folder if role in FITTING else folder / "private"
+        labels = folder if role in (*FITTING, *FORWARD_TRAIN) else folder / "private"
         edit_rows = read_rows(labels / "edits.jsonl")
         answer_offset = len(edits)
         source_offset = len(sources)
@@ -114,7 +115,7 @@ class TrainingPanel:
 
     def __init__(self, root, roles, configuration, device):
         self.roles = roles
-        path = root / "training_tables" / ("fitting" if roles == FITTING else "development")
+        path = root / "training_tables" / ("fitting" if roles in (FITTING, FORWARD_TRAIN) else "development")
         self.path_to_tables = path
         sources = [s for role in roles for s in read_rows(root / "bank" / role / "sources.jsonl")]
         with np.load(path / "packets.npz") as archive:
@@ -234,8 +235,13 @@ class InventoryProvider:
         self.bank = str(root)
         root = Path(root)
         if panels is None:
-            train = TrainingPanel(root, FITTING, configuration, device)
-            develop = TrainingPanel(root, ("development_continuous",), configuration, device)
+            summary = json.loads((root / "training_tables/fitting/summary.json").read_text())
+            roles = tuple(summary["roles"])
+            if roles not in (FORWARD_TRAIN, FITTING):
+                raise ValueError("Unexpected training sources")
+            train = TrainingPanel(root, roles, configuration, device)
+            develop = train if roles == FORWARD_TRAIN else TrainingPanel(
+                root, ("development_continuous",), configuration, device)
         else:
             train, develop = panels
         self.panels = train, develop
@@ -283,7 +289,7 @@ class InventoryProvider:
 
 def pack_tables(root, roles, output):
     """Compile only permitted fitting/development labels once across treatments."""
-    if roles not in (FITTING, ("development_continuous",), ("inherited",)):
+    if roles not in (FITTING, FORWARD_TRAIN, ("development_continuous",), ("inherited",)):
         raise ValueError("Assessment outcomes are excluded from the training provider")
     sources, packets, edits, metadata, choices, identifiers = _load_records(root, roles)
     output.mkdir(parents=True, exist_ok=True)
@@ -291,14 +297,21 @@ def pack_tables(root, roles, output):
     np.savez(output / "edits.npz", **edits)
     for key, values in identifiers.items():
         (output / (key + ".txt")).write_text("\n".join(values) + "\n")
-    selected = json.loads((root / "construction/panels.json").read_text())["panels"]
-    monitored = set(selected["familiar_probe"]["selected"]) | set(selected["fit_socket_monitor"]["selected"])
-    monitored |= {s["family_id"] for s in sources if s["monitor"]}
-    splits = ("training", "training_diagnostic") if roles[0] == "inherited" else ("monitoring",)
+    if roles == FORWARD_TRAIN:
+        monitored = {s["family_id"] for s in sources if s["monitor"]}
+        if not monitored or any(s["role"] != "forward_train" for s in sources):
+            raise ValueError("Expected Forward TRAIN cases with a FIT diagnostic subset")
+        splits = SPLITS
+    else:
+        selected = json.loads((root / "construction/panels.json").read_text())["panels"]
+        monitored = set(selected["familiar_probe"]["selected"]) | set(selected["fit_socket_monitor"]["selected"])
+        monitored |= {s["family_id"] for s in sources if s["monitor"]}
+        splits = ("training", "training_diagnostic") if roles[0] == "inherited" else ("monitoring",)
     summary = dict(roles=roles, packets=len(metadata), edits=len(identifiers["edits"]), sources=len(sources))
     for split in splits:
         selection = np.array([i for i, info in enumerate(metadata)
-                              if split != "training_diagnostic" or info["family"] in monitored])
+                              if split == "training" or roles[0] == "development_continuous"
+                              or info["family"] in monitored])
         sampler = PacketSampler([metadata[i] for i in selection], [choices[i] for i in selection],
                                 seed=0, split=SPLITS.index(split))
         sampler.save(output / (split + ".npz"), selection)
@@ -311,6 +324,10 @@ if __name__ == "__main__":
     from argparse import ArgumentParser
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--forward-only", action="store_true",
+                        help="Use only native Forward TRAIN layout pairs and two diagnostic draws on the same FIT subset")
     args = parser.parse_args()
-    for roles, folder in ((FITTING, "fitting"), (("development_continuous",), "development")):
+    tables = ((FORWARD_TRAIN, "fitting"),) if args.forward_only else (
+        (FITTING, "fitting"), (("development_continuous",), "development"))
+    for roles, folder in tables:
         print(pack_tables(args.root, roles, args.root / "training_tables" / folder), flush=True)

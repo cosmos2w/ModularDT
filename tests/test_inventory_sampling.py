@@ -88,3 +88,31 @@ def test_recording_diff_names_semantics_and_order():
     changes = _definition_diff(saved, changed)["training_columns"]
     assert changes["reordered"] and "epoch" in changes["changed"]
     assert changes["missing"] == ["paying_members"] and changes["added"] == ["auxiliary"]
+
+
+def test_bounded_inventory_respects_source_capacity_after_birth():
+    from channelthermal.inverse.inventory_geometry import realize
+    source = example_source()
+    before = np.array(source["members"])
+    proposed = np.vstack((before, [8., 4., 1.87]))
+    change = np.ones((7, 3), dtype=bool)
+    options = dict(fixed_total=None, power_bounds=[6., 9.], locked=source["locked_axes"],
+                   must_keep=source["locked_survival"], allowed_counts=[5, 6, 7], birth_id="new")
+    result = realize(before, source["member_ids"], [True] * 6, change, proposed, **options)
+    assert result["legal"] and not result["raw_legal"]
+    assert result["members"][:, 2].sum() == pytest.approx(9.)
+    # Restricting correction to the new disk makes this excess irreparable.
+    change[:6] = False
+    assert not realize(before, source["member_ids"], [True] * 6, change, proposed, **options)["legal"]
+
+
+def test_forward_scales_exclude_inventory_and_self_pairs():
+    from channelthermal.inverse.inventory_groups import forward_train_scales
+    from channelthermal.inverse.inventory_packets import OPERATION_NAMES
+    sources = [dict(source_id=key, members=[0, 0]) for key in ("first", "second")]
+    edits = [dict(source_id=key, final_count=count, origin=origin) for key, count, origin in (
+        ("first", 2, "hold"), ("first", 3, "weak_layout_pair"), ("first", 2, "weak_layout_pair"),
+        ("first", 2, "weak_layout_pair"), ("second", 2, "weak_layout_pair"))]
+    changes = np.repeat(np.array([[0., 99., 1., 3., 6.]]).T, len(OPERATION_NAMES), axis=1)
+    scales, _ = forward_train_scales((sources, edits, changes))
+    assert all(x == 4. for x in scales.values())

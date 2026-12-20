@@ -133,7 +133,7 @@ def _repair_positions(raw, mutable, required):
 
 def realize(
     source, member_ids, keep, active, proposal, *, fixed_total, required_xy=(), locked,
-    must_keep, allowed_counts, birth_id=None,
+    must_keep, allowed_counts, birth_id=None, power_bounds=None,
 ):
     """Copy inactive axes, test an edit, and optionally make one bounded correction."""
     started = perf_counter()
@@ -178,7 +178,17 @@ def realize(
         return record(None, ("invalid_birth_record",), "invalid_birth_record")
     if np.count_nonzero(~keep) > 1:
         return record(None, ("too_many_deletions",), "too_many_deletions")
-    failures = static_failures(raw, allowed_counts=allowed_counts, fixed_total=fixed_total, required_xy=required)
+    low, high = len(raw), 1.5 * len(raw)
+    if power_bounds is not None:
+        low, high = max(low, power_bounds[0]), min(high, power_bounds[1])
+
+    def violations(values):
+        issues = static_failures(values, allowed_counts=allowed_counts, fixed_total=fixed_total, required_xy=required)
+        if power_bounds is not None and not low - POWER_ATOL <= values[:, 2].sum() <= high + POWER_ATOL:
+            return (*issues, "power_bounds")
+        return issues
+
+    failures = violations(raw)
     if not failures:
         return record(raw.copy(), failures, correction=0.)
     if "unsupported_count" in failures or "invalid_members" in failures:
@@ -193,7 +203,7 @@ def realize(
         return record(None, failures, "power_repair_limit")
     clamped = np.clip(mutable_values, power_low, power_high)
     immutable_sum = raw[~movable_power, 2].sum()
-    target = np.clip(immutable_sum + clamped.sum(), len(raw), 1.5 * len(raw)) if fixed_total is None else fixed_total
+    target = np.clip(immutable_sum + clamped.sum(), low, high) if fixed_total is None else fixed_total
     try:
         accepted[movable_power, 2] = project_power(
             mutable_values, target - immutable_sum, lower=power_low, upper=power_high,
@@ -205,9 +215,7 @@ def realize(
         return record(None, failures, "position_repair_infeasible", iterations)
     accepted[:, :2] = positions
     correction = float(np.max(np.abs(accepted - raw) / RANGE))
-    repaired_failures = static_failures(
-        accepted, allowed_counts=allowed_counts, fixed_total=fixed_total, required_xy=required,
-    )
+    repaired_failures = violations(accepted)
     if repaired_failures or correction > MAX_REPAIR + 1e-12:
         return record(None, failures, "repair_failed", iterations, correction)
     return record(accepted, failures, iterations=iterations, correction=correction)
