@@ -52,9 +52,9 @@ def _first_legal(draws):
     return None
 
 
-def _select_primary(scored, bank, *, configurations=tuple(CONFIGURATIONS), seeds=(0, 1, 2)):
+def _select_primary(scored, bank, *, panels=MAIN, configurations=tuple(CONFIGURATIONS), seeds=(0, 1, 2)):
     sources, packets = {}, {}
-    for panel in MAIN:
+    for panel in panels:
         path = bank / panel
         for source in read_rows(path / "sources.jsonl"):
             sources[(panel, source["source_id"])] = source
@@ -66,7 +66,7 @@ def _select_primary(scored, bank, *, configurations=tuple(CONFIGURATIONS), seeds
     with Path(scored).open() as stream:
         for line in stream:
             record = json.loads(line)
-            if record["assay"] != "autonomous" or record["panel"] not in MAIN:
+            if record["assay"] != "autonomous" or record["panel"] not in panels:
                 continue
             if record["configuration"] not in configurations or record["model_seed"] not in seeds:
                 continue
@@ -212,11 +212,11 @@ def _count(rows):
     return {key: dict(value) for key, value in summary.items()}
 
 
-def assess(round_root, scored, output, read_settings, *, device, batch_size=16, quota=30_000):
+def assess(round_root, scored, output, read_settings, *, device, batch_size=16, quota=30_000, panels=MAIN):
     """Charge every full child read and preserve field and solver outcomes separately."""
     started, cpu = perf_counter(), process_time()
     root, output = Path(round_root), Path(output)
-    records = _select_primary(scored, root / "bank")
+    records = _select_primary(scored, root / "bank", panels=panels)
     cases = [case for case in records if case.draw is not None]
     if batch_size <= 0:
         raise ValueError("Batch size must be positive.")
@@ -265,9 +265,10 @@ def main():
     parser.add_argument("--device", required=True)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--quota", type=int, default=30_000)
+    parser.add_argument("--panels", choices=MAIN, nargs="+", default=MAIN)
     args = parser.parse_args()
     result = assess(args.round_root, args.scored, args.output, args.read_settings, device=args.device,
-                    batch_size=args.batch_size, quota=args.quota)
+                    batch_size=args.batch_size, quota=args.quota, panels=args.panels)
     print(json.dumps({key: result[key] for key in ("legal_child_reads", "charged_attempts", "elapsed_seconds")}))
 
 

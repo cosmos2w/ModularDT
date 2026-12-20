@@ -38,7 +38,7 @@ def _record(source, witness):
 
 def _seeds(panel, ordinal, stratum, seed):
     # The two directions receive exactly the same categorical and continuous randomness.
-    panels = (*DEVELOPMENT, *MAIN, *SOCKET, "monitor")
+    panels = (*DEVELOPMENT, *MAIN, *SOCKET, "monitor", "fit_diagnostic")
     tag = (0 if stratum.startswith("opposed_") else 1 if stratum == "shared_multi_answer" else
            2 if stratum.endswith("composition") else 3 if stratum == "monitor_preservation" else 4)
     return [20261219, panels.index(panel), ordinal, tag, seed]
@@ -63,6 +63,9 @@ def inventory_panel(root, panels):
 
 def _assays(stage, configuration, seed, panel, ordinal, snapshot, packet, diagnostic):
     stratum = packet["stratum"]
+    if stage == "historical_panel":
+        yield "autonomous", {}
+        return
     if panel == "monitor":
         if stratum.startswith("opposed"):
             yield "historical_first", {"count": 1}
@@ -92,7 +95,13 @@ def _assays(stage, configuration, seed, panel, ordinal, snapshot, packet, diagno
 def issue(root, runs, output, *, stage, device, configurations, seeds, epoch=1000):
     """Produce one immutable ledger per issued panel. Independent checks consume the complete files."""
     started, cpu = perf_counter(), process_time()
-    if stage in ("development", "review"):
+    if stage == "forward_review":
+        panels = ("fit_diagnostic",)
+    elif stage == "continuous":
+        panels = ("fresh_continuous",)
+    elif stage == "historical_panel":
+        panels = ("monitor",)
+    elif stage in ("development", "review"):
         panels = DEVELOPMENT
     elif stage == "assessment":
         panels = MAIN
@@ -102,11 +111,16 @@ def issue(root, runs, output, *, stage, device, configurations, seeds, epoch=100
         panels = ("monitor",)
     else:
         raise ValueError("Unknown assessment stage")
-    if epoch != 1000 and stage != "review":
+    if epoch != 1000 and stage not in ("review", "forward_review"):
         raise ValueError("Primary releases must use raw epoch 1000")
     cases = list(inventory_panel(root, panels))
+    if stage == "forward_review":
+        cases = [case for case in cases if case[3]["stratum"].startswith("opposed_")]
+    elif stage == "historical_panel":
+        cases = [case for case in cases if case[3]["stratum"] == ("opposed_positive", "opposed_negative")[case[1] % 2]]
     records = {}
-    if stage == "assessment":
+    assay_stage = "assessment" if stage == "continuous" else stage
+    if assay_stage == "assessment":
         # The sole privileged input is used only by _assays for fixed_record.
         for role in panels:
             records.update({r["packet_id"]: r["fixed_record"] for r in
@@ -125,7 +139,7 @@ def issue(root, runs, output, *, stage, device, configurations, seeds, epoch=100
                     raise ValueError(f"Wrong checkpoint at {path}")
                 for panel, ordinal, snapshot, packet in cases:
                     noise = _seeds(panel, ordinal, packet["stratum"], seed)
-                    for assay, options in _assays(stage, configuration, seed, panel, ordinal, snapshot, packet, records):
+                    for assay, options in _assays(assay_stage, configuration, seed, panel, ordinal, snapshot, packet, records):
                         batch = generator.draw(snapshot, FieldPacket(tuple(packet["rows"])), seed=noise, **options)
                         batch.update(panel=panel, packet_id=packet["packet_id"], assay=assay,
                                      stratum=packet["stratum"], source_ordinal=ordinal)
@@ -148,7 +162,8 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("runs", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--stage", choices=("development", "review", "assessment", "finite", "historical"), required=True)
+    parser.add_argument("--stage", choices=("development", "review", "assessment", "finite", "historical",
+                                                   "forward_review", "continuous", "historical_panel"), required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--configurations", choices=CONFIGURATIONS, nargs="+", default=list(CONFIGURATIONS))
     parser.add_argument("--seeds", type=int, choices=(0, 1, 2), nargs="+", default=[0, 1, 2])

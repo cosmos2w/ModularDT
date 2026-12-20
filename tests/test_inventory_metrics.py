@@ -55,3 +55,31 @@ def test_equalization_and_paired_cluster_resampling():
     assert compared["strata"]["familiar_probe"]["gained"].item() == 2
     with pytest.raises(ValueError):
         paired_summary(rows, control[:-1], ["D8"])
+
+
+def test_solve_caps_include_retries_and_censor_failures_without_refilling():
+    from channelthermal.inverse.inventory_metrics import solver_budget
+    draws = _draws()
+    for i, draw in enumerate(draws):
+        draw.update(legal=i in (1, 2, 4, 5), physical_id=str(i), solver=None)
+        draw["pass"] = draw["legal"]
+    for i in (1, 2):
+        draws[i].update(physical_id="same", solver=dict(status="converged", attempts=[
+            dict(event="submitted"), dict(event="completed"), dict(event="submitted")]))
+    draws[4]["members"][0][0] += 1.
+    draws[4]["solver"] = dict(status="converged", attempts=[dict(event="submitted")])
+    draws[5].update(physical_hold=True, solver=dict(status="reused"))
+    draws[5]["members"][0][0] += 3.
+    metrics = solver_budget(draws)
+    assert metrics["distinct_slot_1"] == metrics["distinct_at_1"] == 0
+    assert metrics["distinct_at_2"] == metrics["distinct_slot_4"] == 1
+    assert metrics["distinct_at_4"] == metrics["restricted_first"] == 2
+    assert metrics["restricted_separated"] == metrics["attempts"] == 3
+    assert metrics["hit_at_2"] and not metrics["separated_at_2"]
+    for draw in draws:
+        draw["pass"] = False
+    miss = solver_budget(draws)
+    assert miss["restricted_first"] == miss["restricted_separated"] == 8
+    draws[1].update(solver=dict(status="reused"))
+    draws[1]["pass"] = True
+    assert solver_budget(draws)["restricted_first"] == 0

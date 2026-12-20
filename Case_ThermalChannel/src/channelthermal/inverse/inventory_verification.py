@@ -10,9 +10,11 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+import h5py
 import numpy as np
 
 from .inventory_bank import _open_archive, native_observations, read_physical, write_json, write_rows
+from .inventory_forward_train import read_native_observations
 from .inventory_geometry import POWER_ATOL, static_failures
 from .inventory_packets import OPERATIONS, check_packet, transport_covariance
 from .inventory_solver import SolveInput, physical_identity, solve_layouts
@@ -205,6 +207,20 @@ def _required_coordinates(source, rows):
 @lru_cache(maxsize=128)
 def _native(ref):
     archive_path, key = ref
+    if Path(archive_path).name == "packed_dataset.h5":
+        if len(key) != 4 or not key.isascii() or not key.isdigit():
+            raise ValueError("Packed native references require a literal four-digit TRAIN case ID")
+        with h5py.File(archive_path, "r") as archive:
+            observations, valid, members, reynolds = read_native_observations(archive, key)
+            runtime = json.loads(archive["cases"][key]["case_config_json"][()])["runtime"]
+            if runtime["converged_step"] != runtime["final_step"]:
+                raise ValueError(f"Packed TRAIN case {key} does not identify a converged final frame")
+            receipt = {
+                "archive": str(archive_path), "case_id": key, "settings": archive.attrs.get("settings"),
+                "actual_archive": str(Path(archive_path).resolve()), "source_format": "native_forward_train",
+                "step": runtime["final_step"], "final_time": runtime["final_time"], "worker_seconds": 0., "attempt": None,
+            }
+        return observations, valid, members, reynolds, receipt
     archive = _open_archive(archive_path)
     field, module, members = read_physical(ref, archive=archive)
     observations, valid = native_observations(field, module, members)

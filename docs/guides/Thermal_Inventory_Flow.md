@@ -44,6 +44,24 @@ python -m channelthermal.inverse.inventory_verification "$OUTPUT/draws.jsonl" "$
 
 The [verifier](../../Case_ThermalChannel/src/channelthermal/inverse/inventory_verification.py) seals the complete ledger before reading outcomes. It checks controls, copied axes, permissions, geometry and exact resource balance. It reuses eligible solved inputs and evaluates distinct legal changes. Rejections stay in the original draw positions. In `verification/scored.jsonl` the signed margins are in physical units. Every bound and support must pass. The [ensemble metrics](../../Case_ThermalChannel/src/channelthermal/inverse/inventory_metrics.py) measure separated pairs within one request and one model seed. Separation uses bounded assignment costs on position and power, including an unmatched-disk penalty. Equal counts and identical active sets are tracked separately.
 
+## Limit inverse fitting to existing Forward TRAIN cases
+
+Use the original packed global fields and the historical inverse FIT roster. The roster selects the 351 eligible Forward TRAIN IDs and 35 existing diagnostic IDs. It supplies no field label. Keep the input archive and prior runs read-only. Set `PACKED` to the native global HDF5 archive, `ROUND5` to the earlier response round with its `bank/` membership records, and `ROUND` to an empty case-owned output location.
+
+```bash
+python -m channelthermal.inverse.inventory_forward_train "$PACKED" "$ROUND5" "$ROUND/bank/forward_train"
+python -c 'from channelthermal.inverse.inventory_groups import build_forward_groups
+import sys
+build_forward_groups(sys.argv[1], workers=4)' "$ROUND/bank"
+python -m channelthermal.inverse.inventory_training "$ROUND" --forward-only
+```
+
+The [pair builder](../../Case_ThermalChannel/src/channelthermal/inverse/inventory_forward_train.py) requires the same global solver controls, including Reynolds number. Both layouts must fit both count-dependent power intervals. Counts may differ by one only when the larger total power is at most 1.10 times the smaller. Pairing uses minimum squared distance between disk centers in normalized box coordinates. For example, a correspondence between six and seven independently observed disks supplies one proposed birth. Reversing that correspondence supplies a proposed deletion. Both are weak layout-to-layout labels. Their inferred IDs do not establish which disks were physically installed or a response at constant total power.
+
+The [request builder](../../Case_ThermalChannel/src/channelthermal/inverse/inventory_groups.py) computes group changes on common native supports. It derives interval scales from same-count changes within this roster. Distinct requests, reversals, visit probabilities and repeated noise draws leave the number of independent physical observations unchanged. The trainer reads `training_tables/fitting/summary.json` to identify the selected roles. In forward-only mode both diagnostic streams use the same exposed FIT subset with different fixed draws. Neither is an independent estimate of physical performance.
+
+Before fitting, prepare the matching `capture/routes.h5` and `capture/schedule.json` from these cases alone. Keep independent capture files and evaluation requests outside that input archive. The same teacher runs once per source, with its internal normalization unchanged. Fit the generator's field and coordinate scales separately on the admitted TRAIN data. To inspect samples at a milestone use `channelthermal.inverse.inventory_assessment` with `--stage forward_review`. On the independent observation root use `--stage continuous` for the four task requests and `--stage historical_panel` for the separate signed check. The [budget metric](../../Case_ThermalChannel/src/channelthermal/inverse/inventory_metrics.py) replays the eight draws without replacement, counting retries, unordered duplicate designs and unreached requests.
+
 ## Fit and resume
 
 A prepared round root holds the owned bank, frozen source observations and compiled training tables. Run [training](../../tools/thermal_inventory_fit.py) with a new output directory for the first segment. For example, with `ROUND` and `RUNS` set to those locations, run the first command, inspect the saved review, then run the second command to resume the same lineage.

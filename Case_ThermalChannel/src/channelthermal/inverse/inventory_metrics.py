@@ -105,3 +105,50 @@ def paired_summary(first, second, columns, *, draws=2000, seed=20261219):
                              interval=np.percentile(resamples[-1], [2.5, 97.5], axis=0))
     return dict(columns=list(columns), strata=strata, effect=np.mean(effects, axis=0), seed_effect=np.mean(by_seed, axis=0),
                 interval=np.percentile(np.mean(resamples, axis=0), [2.5, 97.5], axis=0))
+
+
+def solver_budget(draws, *, threshold=.05):
+    """Replay one unscreened request under matched proposal and independent solve caps.
+
+    Each request starts with the allowed source and reference archive. Submitted
+    retries cost an attempt each. Charge a shared new solve once per request even
+    if another treatment issued the same design. A failed or exhausted stream
+    can never earn a time saving by censoring its misses.
+    """
+    if [draw["index"] for draw in draws] != list(range(8)):
+        raise ValueError("Budget comparison requires eight draws in issue order")
+    seen_jobs, passed = set(), {}
+    calls = 0
+    first = separated = None
+    metrics = {}
+    for slot, draw in enumerate(draws, 1):
+        solver = draw.get("solver")
+        if draw["legal"] and solver and not draw.get("physical_hold"):
+            key = draw["physical_id"]
+            if key not in seen_jobs:
+                seen_jobs.add(key)
+                attempts = sum(entry["event"] == "submitted" for entry in solver.get("attempts", ()))
+                if not attempts and solver["status"] != "reused":
+                    raise ValueError("New physical design lacks its solver attempt ledger")
+                calls += attempts
+            if draw["pass"]:
+                design = tuple(sorted(map(tuple, draw["members"])))
+                if design not in passed:
+                    if first is None:
+                        first = calls
+                    if separated is None and any(
+                        separation(previous, design)["distance"] > threshold for previous in passed
+                    ):
+                        separated = calls
+                    passed[design] = calls
+        if slot in (1, 2, 4, 8):
+            metrics[f"distinct_slot_{slot}"] = len(passed)
+            metrics[f"hit_slot_{slot}"] = int(bool(passed))
+            metrics[f"separated_slot_{slot}"] = int(separated is not None)
+    for cap in (1, 2, 4, 8):
+        metrics[f"distinct_at_{cap}"] = sum(n <= cap for n in passed.values())
+        metrics[f"hit_at_{cap}"] = int(first is not None and first <= cap)
+        metrics[f"separated_at_{cap}"] = int(separated is not None and separated <= cap)
+    metrics.update(attempts=calls, restricted_first=min(first if first is not None else 8, 8),
+                   restricted_separated=min(separated if separated is not None else 8, 8))
+    return metrics

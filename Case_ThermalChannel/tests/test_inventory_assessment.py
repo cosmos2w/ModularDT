@@ -42,3 +42,10 @@ def test_conditional_record_is_separate_and_does_not_copy_continuous_values():
     assert len(cases) == 6
     control = list(_assays("assessment", "Geometry_Field_Flow", 0, "fresh_continuous", 1, Snapshot(), packet, diagnostic))
     assert control == [("autonomous", {"trace": True})]
+
+
+def test_historical_evaluation_preserves_an_eight_draw_group_without_privilege():
+    packet = dict(stratum="opposed_positive", packet_id="historical")
+    cases = list(_assays("historical_panel", ROUTED, 0, "monitor", 2, None, packet, {}))
+    assert cases == [("autonomous", {})]
+    assert _seeds("monitor", 0, "opposed_positive", 0) != _seeds("fit_diagnostic", 0, "opposed_positive", 0)
