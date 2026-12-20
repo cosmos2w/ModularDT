@@ -149,7 +149,7 @@ class InventoryGenerator:
 
     @torch.inference_mode()
     def draw(self, snapshot, packet: FieldPacket, *, seed, count=8, treatment=None, keep_inventory=False,
-             supplied=None, zero_last=False, trace=False, method="euler", evaluations=8, slot_offset=0):
+             supplied=None, zero_last=False, trace=False, method="euler", evaluations=8, slot_offset=0, proposal_transform=None):
         """One autonomous call. Optional supplied masks and route interventions are diagnostics."""
         if zero_last and supplied is None:
             raise ValueError("The deterministic control requires a supplied record")
@@ -200,6 +200,12 @@ class InventoryGenerator:
         # A final FP64 projection removes integration roundoff before testing raw feasibility.
         z = np.einsum("bcij,bjc->bic", p, z)
         proposed = ref + z * scales
+        prior_active = active
+        if proposal_transform is not None:
+            if supplied is not None:
+                raise ValueError("Proposal transforms require an autonomous draw")
+            proposed, active, extra = proposal_transform(
+                snapshot, packet, final, active, proposed, uniforms["position_activity"][:, 1:], trace)
         integrated = perf_counter()
         draws = []
         for i in range(count):
@@ -219,6 +225,12 @@ class InventoryGenerator:
             )
             if trace:
                 result.update(encoded_path=paths.get(i, []), affine_reference=ref[i], normalized_proposal=z[i])
+            if proposal_transform is not None:
+                # The original probabilities and path describe only the sampled prior.
+                prior = {key: result.pop(key) for key in (
+                    "rank", "log_probability", "probabilities", "selected_probabilities",
+                    "encoded_path", "affine_reference", "normalized_proposal") if key in result}
+                result.update(prior=dict(prior, active=prior_active[i]), **extra[i])
             draws.append(_plain(result))
         finished = perf_counter()
         return _plain(dict(source_id=source["source_id"], family_id=source["family_id"], rows=packet.rows,
