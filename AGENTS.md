@@ -10,6 +10,15 @@
 - If the user says an explanation is unclear, start again with one small physical or numerical example. Do not repeat the same undefined terms, invent replacement labels, or add equations before explaining what the quantities mean. Equations and diagrams may support the explanation after that concrete meaning is clear.
 - Keep literal run names, code identifiers, schemas and historical scientific meanings intact; put a plain-language description beside them when needed. These communication rules do not authorize renaming artifacts, changing experiment semantics or rewriting historical evidence.
 
+# Unified model evaluation and adoption
+
+- Before changing training, plotting or resume behavior, read the training sections below and [Run artifacts and monitoring](docs/guides/Run_Artifacts_and_Monitoring.md) for recording order, checkpoint recovery and figure locations.
+- For new TRAIN, VALIDATION, TEST and diagnostic scoring, match approximately 10% of each authorized split across models by reproducible random selection or dataset order. Record the IDs. Full-population evaluation requires an explicit user request. Preserve TEST locks, training membership and historical panels. For Thermal validation follow [the development protocol](docs/guides/Thermal_Model_Development_Protocol.md).
+
+- Advance one shared model for the entire agreed task scope. Evaluate each candidate with one checkpoint and one operating recipe across the relevant cases, task families and difficulty levels. The shared model and recipe may adapt their actions to the input, request and constraints. Keep that adaptation inside the shared system.
+- Compare each complete candidate with the incumbent on matched evidence. Give difficult scenarios priority in the overall judgment and account for material regressions, reliability and cost. An overall advantage can justify adoption despite individual losses. State which tradeoffs support or prevent replacing the incumbent across the full scope.
+- Keep per-task winners, historical baselines and ablations as evidence about strengths, weaknesses and useful components. Never recommend routing different tasks to different models, checkpoints or separately selected operating recipes as the conclusion of a model comparison. Make one overall adoption decision. When no complete candidate earns adoption, state that result and name the changes supported for the next shared candidate.
+
 # Repository completion and upload rule
 
 - After a round of code revision, commit the durable changes and push the current non-default working branch. Fetch or inspect the remote branch before pushing, then verify the remote and local branch tips match. A local commit alone does not finish the round.
@@ -58,7 +67,7 @@
 
 - Begin final experiment reports with a plain-language account of what changed, then state gains, misses, measured evidence, and next steps separately for predictor, organizer, and inverse results. Distinguish completed measurements from startup checks, surrogate checks, and untested claims.
 - Include readable, visually inspected figures from saved numerical evidence for physical fields and residuals, actual interaction graphs/support, fidelity versus work, responses, and inverse designs or sample trails. Label data source, partition, checkpoint, units, controls, failures, and physical-reference limits. Keep generated figures and one-time renderers in ignored local paths under the upload rule above.
-- Retain only the most important result figures and remove superseded or redundant generated visual exports after validating the selected figures. Keep PDF as the default retained format; keep a small raster companion only when direct Markdown embedding is specifically required. Make the key figures easy to find in one short index.
+- Retain only the most important result figures and remove superseded or redundant generated visual exports after validating the selected figures. Retain PDF masters. For Markdown embeds use relative PNG previews and separate PDF links. For PDF-only delivery link the masters directly. Make the key figures easy to find in one short index.
 - Embed the selected figures directly in the Markdown report when the display format supports it. Immediately after each figure, give its quantitative description and a concise summary of what the measurement supports or misses. Check every local figure link; do not add generated figures to Git outside the approved README resource directory.
 - State whether sparse work and executor savings were actually measured; report full-access fallback separately. Do not interpret learned support as physical causality or sampler diversity as valid designs.
 
