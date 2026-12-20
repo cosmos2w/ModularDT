@@ -50,7 +50,7 @@ def recording_definitions(terms):
     }
 
 
-def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=False):
+def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=False, monitor_label=None):
     """Draw curves from the committed scalar history without evaluating the model."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -69,7 +69,7 @@ def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=Fals
         diagnostic = [record for record in held if record["partition"] == "training_diagnostic"]
         sampled = ("Sampled TRAIN", history)
         fixed_train = ("Familiar FIT requests" if exposed_fit else "Fixed TRAIN diagnostic", diagnostic)
-        dev = ("Withheld FIT request forms" if exposed_fit else "Development monitor", monitor)
+        dev = (monitor_label or ("Withheld FIT request forms" if exposed_fit else "Development monitor"), monitor)
         train_series = (sampled,) if exposed_fit else (sampled, fixed_train)
         validation_series = (fixed_train, dev) if exposed_fit else (dev,)
         validation_title = "Exposed FIT validation total" if exposed_fit else "Development monitor total"
