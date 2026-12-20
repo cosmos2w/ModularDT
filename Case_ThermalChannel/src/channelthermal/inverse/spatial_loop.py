@@ -64,12 +64,14 @@ def _identity(source):
 class Episode:
     """Keep the best edited return separate from the source and the exploration parent."""
 
-    def __init__(self, snapshot, goal, strategy, std, errors, factor_errors, *, keep_inventory=False):
+    def __init__(self, snapshot, goal, strategy, std, errors, factor_errors, *, keep_inventory=False,
+                 enable_preference=True):
         if strategy not in STRATEGIES:
             raise ValueError("Unknown spatial feedback strategy")
         self.goal, self.strategy = goal, strategy
         self.std, self.errors, self.factor_errors = map(np.asarray, (std, errors, factor_errors))
         self.keep_inventory = keep_inventory
+        self.enable_preference = enable_preference
         self.root = snapshot
         self.initial = self.parent = self.incumbent = State(snapshot, self.score(snapshot), -1, {})
         if not self.initial.score["available"]:
@@ -91,7 +93,7 @@ class Episode:
             raise ValueError("Eight proposal slots already consumed")
         start = perf_counter()
         step = issue_step(self.goal, self.initial.fields, self.parent.fields, self.alpha)
-        if self.strategy == NO_HINT:
+        if self.strategy == NO_HINT or not self.enable_preference:
             hint = dict(amplitude=0.)
         elif self.strategy == FIXED_HINT and self.rounds:
             active = ~np.asarray(self.initial.score["guards"]) & (np.asarray(self.initial.score["deficits"]) > 0)
@@ -182,7 +184,8 @@ class Episode:
                 previous = self.cache_parent
                 actual = observed_tiles(self.step, previous.fields, best.fields, self.std)
                 batch["observed_tiles"] = actual.tolist()
-                if set(previous.snapshot.source["member_ids"]) == set(best.snapshot.source["member_ids"]):
+                if (self.enable_preference and self.strategy != NO_HINT
+                        and set(previous.snapshot.source["member_ids"]) == set(best.snapshot.source["member_ids"])):
                     errors = [self.factor_errors[c] for c, _ in tile_keys(self.step)]
                     best.history = update_effort(self.step, self.hint, actual, errors, previous.history)
                 guard_loss = bool(np.any((np.array(previous.score["margins"]) - best.score["margins"]
@@ -197,12 +200,12 @@ class Episode:
         self.pending = None
 
 
-def run_episodes(episodes, generator, reader, seeds, batch_size=16):
+def run_episodes(episodes, generator, reader, seeds, batch_size=16, *, round_in_seed=True):
     """Batch independent episodes without sharing attempts, histories or candidate rankings."""
     for iteration in range(4):
         pending, counts = [], []
         for episode, seed in zip(episodes, seeds, strict=True):
-            needed = episode.issue(generator, [*seed, iteration])
+            needed = episode.issue(generator, [*seed, iteration] if round_in_seed else seed)
             pending.extend(needed)
             counts.append(len(needed))
         observations = []

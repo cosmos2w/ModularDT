@@ -52,6 +52,7 @@ class SpatialGuidance:
 
     def __init__(self, checkpoint, device):
         self.device = device
+        self.checkpoint = checkpoint
         self.model = None
         self.name = LOCAL
         if checkpoint is not None:
@@ -160,9 +161,9 @@ class ResponseGenerator:
     def load(cls, prior, response=None, device="cpu"):
         return cls(SpatialGenerator.load(prior, device=device), SpatialGuidance(response, device))
 
-    def draw(self, snapshot, condition, *, seed, count=8, trace=False):
+    def draw(self, snapshot, condition, *, seed, count=8, trace=False, keep_inventory=False, slot_offset=0):
         batch = self.prior.draw(snapshot, condition, seed=seed, count=count, trace=trace,
-                                proposal_transform=self.guidance)
+                                keep_inventory=keep_inventory, slot_offset=slot_offset, proposal_transform=self.guidance)
         batch.update(configuration=self.configuration, treatment=self.configuration,
                      prior_configuration=self.prior.configuration)
         return batch

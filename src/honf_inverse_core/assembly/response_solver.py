@@ -120,6 +120,42 @@ def _solve(objective, initial, lower, upper, constraints):
     return result.x, fit
 
 
+def interval_step(values, jacobian, lower, upper, basis, *, damping=0.025, radius=0.55):
+    """One damped step toward joint bands in an orthonormal free-coordinate basis.
+
+    Rows enter the objective if the trial motion crosses their bounds, including
+    guards already in range. The trust box applies in the original standardized
+    coordinates. Its intersection with the tangent space is solved jointly.
+    """
+    values, jacobian, lower, upper, basis = map(np.asarray, (values, jacobian, lower, upper, basis))
+    rank = basis.shape[1]
+    residual = values - np.clip(values, lower, upper)
+    zero = np.zeros(basis.shape[0])
+    if not rank or not np.any(residual):
+        return MotionSolution(zero, dict(success=True, evaluations=0, iterations=0,
+                                         status=0, trust_violation=0.))
+
+    projected = jacobian @ basis
+
+    def objective(coordinates):
+        predicted = values + projected @ coordinates
+        gap = predicted - np.clip(predicted, lower, upper)
+        return (0.5 * (gap @ gap + damping * (coordinates @ coordinates)),
+                gap @ projected + damping * coordinates)
+
+    active = np.any(np.abs(basis) > 1e-12, axis=1)
+    box = LinearConstraint(basis[active], -radius, radius)
+    coordinates, audit = _solve(objective, np.zeros(rank), -np.inf, np.inf, (box,))
+    motion = basis @ coordinates
+    peak = float(np.max(np.abs(motion), initial=0.))
+    audit["trust_violation"] = max(0., peak - radius)
+    if not np.isfinite(motion).all() or audit["trust_violation"] > PRIMAL_TOLERANCE:
+        audit.update(success=False, failure="invalid_interval_step")
+    elif not audit["success"]:
+        audit["failure"] = "interval_solver_unsuccessful"
+    return MotionSolution(motion if audit["success"] else None, audit)
+
+
 def _finish(
     region, fractions, fit, *, band_violation=0.0, response_leakage=0.0, additional_violation=0.0, include_power=True
 ):
