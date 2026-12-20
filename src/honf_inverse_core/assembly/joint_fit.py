@@ -10,7 +10,7 @@ from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.reproducibility import seed_all
 
 from .joint_network import JointFlow
-from .joint_objective import LOSS_TERMS, contributions, weights
+from .joint_objective import CLEARANCE, LOSS_TERMS, contributions, weights
 from .multiregion_fit import fit_multiregion, resolved_configuration
 from .multiregion_recording import plot_and_link, recording_definitions
 
@@ -23,8 +23,14 @@ BATCH_SOURCES = 16
 SEEDS = (0, 1, 2)
 
 
+def _terms(configuration):
+    return (*LOSS_TERMS, "clearance") if configuration == CLEARANCE else LOSS_TERMS
+
+
 def definitions(configuration):
-    result = recording_definitions(zip(LOSS_TERMS, weights(configuration != CONFIGURATIONS[0]), strict=True))
+    terms = _terms(configuration)
+    coefficients = weights(configuration != CONFIGURATIONS[0]) + ((.2 / 1.2,) if configuration == CLEARANCE else ())
+    result = recording_definitions(zip(terms, coefficients, strict=True))
     result["training_reduction"] = (
         "Average eight original compatible draws per source. Add at most one common-noise measured ordering term "
         "and one auxiliary draw. Missing comparisons and forced decisions contribute zero. Combine the saved "
@@ -50,7 +56,9 @@ def definitions(configuration):
     for table in ("training_columns", "validation_columns"):
         for column in result[table]:
             name = column["name"]
-            if name in LOSS_TERMS:
+            if name == "clearance":
+                column.update(meaning="Bounded pair and protected-site penetration averaged over both measured proposals")
+            elif name in terms:
                 column.update(meaning=f"Per-visited-source mean {name.replace('_', ' ')} contribution before outer weighting",
                               unit="nat" if name.endswith("discrete") else "dimensionless")
             elif name.endswith("_eligible"):
@@ -158,10 +166,11 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     count = data.size(split)
     order = torch.randperm(count, generator=generator).numpy() if training else torch.arange(count).numpy()
     coefficients = tuple(item["weight"] for item in definitions["loss_terms"])
-    if tuple(definitions["total_accumulation_order"]) != LOSS_TERMS:
+    terms = _terms(data.configuration)
+    if tuple(definitions["total_accumulation_order"]) != terms:
         raise ValueError("Recorded joint loss order differs from the executed objective")
-    sums = torch.zeros(len(LOSS_TERMS), dtype=torch.float64, device=device)
-    counts = torch.zeros(len(LOSS_TERMS), dtype=torch.int64, device=device)
+    sums = torch.zeros(len(terms), dtype=torch.float64, device=device)
+    counts = torch.zeros(len(terms), dtype=torch.int64, device=device)
     order_counts = torch.zeros((2, 3), dtype=torch.int64, device=device)
     norms = torch.zeros((), dtype=torch.float64, device=device)
     parameters = tuple(model.parameters())
@@ -190,8 +199,8 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
             updates += 1
     means = [value / count for value in sums.tolist()]
     row = dict(epoch=epoch, base_visits=count, total=sum(a * b for a, b in zip(means, coefficients, strict=True)))
-    row.update(zip(LOSS_TERMS, means, strict=True))
-    row.update({f"{name}_eligible": value for name, value in zip(LOSS_TERMS, counts.tolist(), strict=True)})
+    row.update(zip(terms, means, strict=True))
+    row.update({f"{name}_eligible": value for name, value in zip(terms, counts.tolist(), strict=True)})
     for prefix, summary in zip(("order", "weak_order"), order_counts.tolist(), strict=True):
         row.update({f"{prefix}_{name}": value for name, value in zip(("comparisons", "correct", "ties"), summary, strict=True)})
     if training:

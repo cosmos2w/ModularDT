@@ -10,6 +10,25 @@ LOSS_TERMS = (
     "auxiliary_measured_discrete", "auxiliary_measured_flow", "weak_discrete", "weak_flow", "weak_order",
 )
 SOURCE_MEASURED, AUXILIARY_MEASURED, AUXILIARY_TEACHER = range(3)
+CLEARANCE = "Routed_Guarded_Clearance"
+
+
+def clearance_loss(proposal, scales, final, constraints):
+    """Bound relative separation deficits for live pairs and protected locations."""
+    reference = constraints["reference"]
+    dims = reference.shape[-1]
+    positions = reference + (proposal * scales)[..., :dims]
+    positions = positions.clamp(constraints["lower"], constraints["upper"])
+    offset = positions[:, :, None] - positions[:, None, :]
+    gap = (1 - offset.norm(dim=-1) / constraints["spacing"]).relu()
+    live = final[:, :, None] & final[:, None, :]
+    pair = torch.where(live.triu(diagonal=1), gap.square(), 0.).sum((1, 2))
+    distance = (positions[:, :, None] - constraints["sites"][:, None]).norm(dim=-1)
+    deficit = (1 - distance / constraints["clearance"]).relu()
+    nearest = torch.where(constraints["required"][:, None], deficit, 0.).amax(-1)
+    site = torch.where(final, nearest.square(), 0.).sum(-1)
+    return -torch.expm1(-4 * (pair + site))
+
 
 
 def weights(use_order):
@@ -50,7 +69,7 @@ def order_score(difference, first, second):
     return 2 * (difference * (first - second)).sum((1, 2)) / (difference.square().sum((1, 2)) + 1e-8)
 
 
-def comparison(model, batch, *, return_trace=False):
+def comparison(model, batch, *, return_trace=False, return_proposal=False):
     """Integrate both demands on one discrete event and the same projected noise."""
     context = model.encode(batch["source"], batch["scales"])
     outcome = integrate(model, context, batch["final"], batch["active"], batch["reference"], batch["projector"],
@@ -60,7 +79,7 @@ def comparison(model, batch, *, return_trace=False):
     score = order_score(batch["difference"], first, second)
     if return_trace:
         return score, context, outcome
-    return score
+    return (score, proposal) if return_proposal else score
 
 
 def contributions(model, batch, kind):
@@ -82,7 +101,11 @@ def contributions(model, batch, kind):
                     weak & nll_ok, weak & flow_ok, missing)
         order = torch.zeros((2, 3), dtype=torch.int64, device=live.device)
     else:
-        score = comparison(model, batch)
+        if "separation" in batch:
+            score, proposal = comparison(model, batch, return_proposal=True)
+            penalty = clearance_loss(proposal, batch["scales"], batch["final"], batch["separation"])
+        else:
+            score = comparison(model, batch)
         loss = (0.5 - score).clamp_min(0).square()
         base = (origin == SOURCE_MEASURED) & live
         weak = (origin == AUXILIARY_TEACHER) & live
@@ -92,4 +115,9 @@ def contributions(model, batch, kind):
         eligible = (missing, missing, base, missing, missing, missing, missing, weak)
         order = torch.stack([torch.stack((mask.sum(), (mask & (score > 0)).sum(), (mask & (score == 0)).sum()))
                              for mask in (base, weak)])
+    if "separation" in batch:
+        # One vote per measured pair. Auxiliary teacher labels keep their original weight.
+        extra = torch.where(base, penalty.reshape(-1, 2).mean(-1), 0.) if kind == "order" else zero
+        values += (extra,)
+        eligible += (base if kind == "order" else missing,)
     return torch.stack(values, -1), torch.stack(eligible, -1), order

@@ -8,7 +8,7 @@ from honf_inverse_core.assembly.joint_fit import BatchEngine
 from honf_inverse_core.assembly.joint_network import JointFlow, integrate, model_dimensions, project
 from honf_inverse_core.assembly.joint_network_decisions import decisions
 from honf_inverse_core.assembly.joint_network_inputs import stack_joint_conditions
-from honf_inverse_core.assembly.joint_objective import AUXILIARY_TEACHER, compatible, weights
+from honf_inverse_core.assembly.joint_objective import AUXILIARY_TEACHER, clearance_loss, compatible, contributions, weights
 
 
 def condition(*, seed=0, reversal=False, reassociated=False, nodes=4, edge_repeats=1):
@@ -123,7 +123,8 @@ def test_weak_likelihood_does_not_train_inventory_choices():
 
 
 @pytest.mark.skipif("JOINT_QUALIFICATION_DEVICE" not in os.environ, reason="requires an explicitly selected CUDA device")
-def test_cuda_graph_matches_eager_updates():
+@pytest.mark.parametrize("penalize", [False, True])
+def test_cuda_graph_matches_eager_updates(penalize):
     device = torch.device(os.environ["JOINT_QUALIFICATION_DEVICE"])
     torch.cuda.set_device(device)
     torch.use_deterministic_algorithms(True)
@@ -148,12 +149,60 @@ def test_cuda_graph_matches_eager_updates():
                         time=torch.full((4,), 0.4, device=device), target=torch.zeros_like(batch["noise"]),
                         origin=torch.zeros(4, device=device, dtype=torch.long),
                         record_valid=torch.tensor([True, True, True, ordinal % 2 == 0], device=device))
+        coefficients = weights(True)
+        if penalize:
+            positive["separation"] = {}
+            batch["separation"] = constraints_for(batch)
+            coefficients = (*coefficients, .2 / 1.2)
         for engine, model, optimizer in ((eager, eager_model, eager_optimizer), (captured, captured_model, captured_optimizer)):
             engine.begin(tuple(model.parameters()))
-            engine.run(model, positive, "positive", weights(True), capture_ready=True)
-            engine.run(model, batch, "order", weights(True), capture_ready=True)
+            engine.run(model, positive, "positive", coefficients, capture_ready=True)
+            engine.run(model, batch, "order", coefficients, capture_ready=True)
             engine.gradients(tuple(model.parameters()))
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
             optimizer.step()
     assert captured.replayed_batches == 4
     assert all(torch.allclose(left, right, atol=5.e-7) for left, right in zip(eager_model.parameters(), captured_model.parameters()))
+
+
+def constraints_for(batch):
+    n = len(batch["final"])
+    xy = batch["noise"]
+    return dict(reference=torch.zeros_like(xy), lower=xy.new_tensor([-4., -4.]), upper=xy.new_tensor([4., 4.]),
+                spacing=xy.new_tensor(.2), clearance=xy.new_tensor(.1), sites=xy.new_zeros(n, 2, 2),
+                required=torch.ones((n, 2), device=xy.device, dtype=torch.bool))
+
+
+def test_bounded_clearance_uses_live_members_and_required_sites_only():
+    x = torch.tensor([[[0., 0.], [.1, 0.], [.1, 0.]]], requires_grad=True)
+    live = torch.tensor([[True, True, False]])
+    case = constraints_for(dict(noise=x, final=live))
+    case["required"].fill_(False)
+    loss = clearance_loss(x, torch.ones(2), live, case)
+    assert loss.item() == pytest.approx(1 - np.exp(-1))
+    loss.backward()
+    assert x.grad[0, 0, 0] > 0 and x.grad[0, 1, 0] < 0 and not x.grad[0, 2].any()
+    far = x.detach().clone()
+    far[0, 1, 0] = .4
+    assert clearance_loss(far, torch.ones(2), live, case).item() == 0
+    case["required"][0, 0] = True
+    case["sites"][0, 0, 0] = .05
+    assert clearance_loss(far, torch.ones(2), live, case).item() == pytest.approx(1 - np.exp(-1))
+
+
+def test_clearance_uses_measured_paired_samples_and_preserves_all_original_terms():
+    torch.manual_seed(8)
+    item = condition()
+    model = JointFlow(**model_dimensions(item, width=16, heads=4))
+    batch = comparison_batch([item, condition(reversal=True)] * 3)
+    batch["origin"][1] = AUXILIARY_TEACHER
+    batch["record_valid"][2] = False
+    original = contributions(model, batch, "order")[0]
+    batch["separation"] = constraints_for(batch)
+    batch["separation"]["spacing"].fill_(1.)
+    values, eligible, _ = contributions(model, batch, "order")
+    assert torch.equal(original, values[:, :-1])
+    assert eligible[:, -1].tolist() == [True, False, False]
+    assert 0 < values[0, -1] <= 1 and not values[1:, -1].any()
+    values[:, -1].sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())

@@ -9,6 +9,7 @@ from time import perf_counter, process_time
 import torch
 
 from honf_inverse_core.assembly.joint_fit import CONFIGURATIONS, SEEDS, train
+from honf_inverse_core.assembly.joint_objective import CLEARANCE
 from honf_inverse_core.assembly.response_fit import CONFIG_PATH
 
 PATHS = ("bank", "r9_bank", "capture", "response", "derivatives")
@@ -37,7 +38,7 @@ def main():
     parser.add_argument("run", type=Path)
     for key in PATHS:
         parser.add_argument("--" + key.replace("_", "-"), type=Path)
-    parser.add_argument("--configuration", choices=CONFIGURATIONS)
+    parser.add_argument("--configuration", choices=(*CONFIGURATIONS, CLEARANCE))
     parser.add_argument("--seed", type=int, choices=SEEDS)
     parser.add_argument("--device", required=True)
     parser.add_argument("--stop-after", type=int)

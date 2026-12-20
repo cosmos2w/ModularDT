@@ -11,11 +11,13 @@ import torch
 
 from honf_inverse_core.assembly.joint_network import JointFlow, model_dimensions
 from honf_inverse_core.assembly.joint_network_inputs import EDGE_KEYS, stack_joint_conditions
-from honf_inverse_core.assembly.joint_objective import AUXILIARY_MEASURED, AUXILIARY_TEACHER, SOURCE_MEASURED
+from honf_inverse_core.assembly.joint_objective import AUXILIARY_MEASURED, AUXILIARY_TEACHER, CLEARANCE, SOURCE_MEASURED
 
 from .inventory_encoding import CAPACITY, CENTER, RANGE, SLOTS, SourceSnapshot, encode_answer
 from .joint_bank import JointComparison, JointSampler, load_joint_bank
 from .joint_chart import chart
+from .inventory_geometry import LOWER, MIN_CENTER_DISTANCE, REQUIRED_FLUID_DISTANCE, UPPER
+from .spatial_conditions import XY
 from .joint_encoding import JointEncoder
 from .spatial_guidance import SpatialGuidance
 from .spatial_reader import SpatialCapture
@@ -85,6 +87,24 @@ def _tensors(answers, permutations):
 def _to_device(batch, device):
     return {key: _to_device(value, device) if isinstance(value, dict) else value.to(device, non_blocking=True)
             for key, value in batch.items()}
+
+
+def _separation(answers, visits, permutations):
+    """Use the service chart after box projection and the request's original fluid mask."""
+    shape = len(answers)
+    reference = np.stack([a["physical_reference"][:, :2] for a in answers])
+    protected = [v.condition.required_sites for v in visits]
+    width = max(1, max(map(len, protected)))
+    # Keep graph shapes stable for common support sizes. Padded sites never bind.
+    sites = np.zeros((shape, max(256, width), 2), dtype=np.float32)
+    required = np.zeros(sites.shape[:2], bool)
+    for i, indices in enumerate(protected):
+        sites[i, :len(indices)] = XY[list(indices)]
+        required[i, :len(indices)] = True
+    return dict(reference=torch.from_numpy(reference[np.arange(shape)[:, None], permutations].astype("f")),
+                lower=torch.tensor(LOWER[:2], dtype=torch.float32), upper=torch.tensor(UPPER[:2], dtype=torch.float32),
+                spacing=torch.tensor(MIN_CENTER_DISTANCE), clearance=torch.tensor(REQUIRED_FLUID_DISTANCE),
+                sites=torch.from_numpy(sites), required=torch.from_numpy(required))
 
 
 def _padding(packet):
@@ -287,6 +307,10 @@ class JointTraining:
             del batch["target"]
         else:
             batch.update(event=event, time=torch.as_tensor(time, dtype=torch.float32))
+        if self.configuration == CLEARANCE:
+            batch["separation"] = _separation(answers, visits, permutations) if paired else {}
+            if paired and batch["separation"]["sites"].shape[1] > 256:
+                captured = False
         return batch, captured
 
     @staticmethod

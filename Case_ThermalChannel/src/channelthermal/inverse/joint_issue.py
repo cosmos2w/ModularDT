@@ -10,6 +10,7 @@ from time import perf_counter
 import torch
 
 from honf_inverse_core.assembly.joint_fit import CONFIGURATIONS, SEEDS
+from honf_inverse_core.assembly.joint_objective import CLEARANCE
 
 from .inventory_bank import read_rows, write_json
 from .inventory_encoding import SourceSnapshot
@@ -41,7 +42,7 @@ def _case(panel, configuration, strategy):
     if strategy is not None:
         raise ValueError("Only episode panels use a feedback strategy")
     methods = {
-        **{name: (*CONFIGURATIONS, SHORTENED, LINEAR) for name in PRIMARY},
+        **{name: (*CONFIGURATIONS, CLEARANCE, SHORTENED, LINEAR) for name in PRIMARY},
         "conservation": (GUARDED, "Routed_Ordered_Flow", "Routed_Nominal_Augmentation", SHORTENED),
         "opposed_temperature": (GUARDED, SHORTENED),
         "voluntary_inventory": (GUARDED,),
@@ -120,7 +121,7 @@ def main():
     parser.add_argument("r9", type=Path)
     parser.add_argument("r1", type=Path)
     parser.add_argument("--device", required=True)
-    parser.add_argument("--configuration", required=True, choices=(*CONFIGURATIONS, SHORTENED, LINEAR, REPLAY))
+    parser.add_argument("--configuration", required=True, choices=(*CONFIGURATIONS, CLEARANCE, SHORTENED, LINEAR, REPLAY))
     parser.add_argument("--seed", required=True, type=int, choices=SEEDS)
     parser.add_argument("--panel", required=True, choices=(*PAIRS, *EPISODE_PANELS))
     parser.add_argument("--strategy", choices=(REPEAT, NO_HINT))
