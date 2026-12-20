@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 
-from honf_inverse_core.assembly.spatial_conditions import condition_values, passes
+from honf_inverse_core.assembly.spatial_conditions import condition_values, passes, row_levels
 from .inventory_encoding import SourceSnapshot
 from .inventory_solver import physical_identity
 from .spatial_feedback import allocate, observed_tiles, tile_keys, update_effort
@@ -35,7 +35,7 @@ class State:
         return rank(self.score, self.slot)
 
 
-def _fixed_preference(step, initial, hint, factor, std):
+def _fixed_preference(step, initial, hint, factor, std, current):
     if not factor or not hint["amplitude"]:
         return step, dict(amplitude=0.)
     values = {(site, c): value * factor for (c, sites), value in
@@ -45,8 +45,16 @@ def _fixed_preference(step, initial, hint, factor, std):
         terms = tuple(replace(t, preference=tuple(float(values[t.site, c] * std[c]) for c in t.factors))
                       for t in row.terms)
         rows.append(replace(row, terms=terms, hint_strength=float(hint["amplitude"] * factor)))
-    return replace(step, rows=tuple(rows)), dict(amplitude=float(hint["amplitude"] * factor),
-                                                standardized=(np.asarray(hint["standardized"]) * factor).tolist())
+    # This diagnostic uses the new frozen field, without optimizing the retained direction.
+    proposal = np.array(current, dtype=np.float64, copy=True)
+    for (site, c), change in values.items():
+        proposal[site, c] += change * std[c]
+    nominal = [(row_levels(r, proposal) - row_levels(r, current)) / r.scale for r in rows]
+    return replace(step, rows=tuple(rows)), dict(
+        amplitude=float(hint["amplitude"] * factor),
+        standardized=(np.asarray(hint["standardized"]) * factor).tolist(),
+        nominal=np.asarray(nominal).tolist(),
+    )
 
 
 def _identity(source):
@@ -89,7 +97,8 @@ class Episode:
             active = ~np.asarray(self.initial.score["guards"]) & (np.asarray(self.initial.score["deficits"]) > 0)
             remaining = np.any(np.asarray(self.parent.score["deficits"])[active] > 0)
             factor = min(2., self.parent.score["worst"] / self.initial.score["worst"]) if remaining else 0.
-            step, hint = _fixed_preference(step, self.first_step, self.first_hint, factor, self.std)
+            step, hint = _fixed_preference(step, self.first_step, self.first_hint, factor, self.std,
+                                           self.parent.fields)
         else:
             step, hint = allocate(step, self.parent.fields, self.std, history=self.parent.history)
         if not self.rounds:

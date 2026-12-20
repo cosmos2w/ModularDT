@@ -136,6 +136,9 @@ class Assessment:
         cross = {"upstream": "downstream", "downstream": "upstream",
                  "opposed_positive": "opposed_negative", "opposed_negative": "opposed_positive"}
         other = self.request(record, cross[record["task"]])[1] if record["task"] in cross else None
+        if record["strategy"] and goal is not None and base is not None:
+            record["physical_initial"] = assess(goal, base[0], base[0], source["members"], source["members"],
+                                                initial_valid=base[1], valid=base[1])
         fields = {-1: base}
         initial_key = physical_identity(source["members"], source["reynolds"])
         charged = {initial_key}

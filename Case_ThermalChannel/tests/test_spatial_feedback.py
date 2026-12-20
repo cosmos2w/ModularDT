@@ -177,3 +177,37 @@ def test_physical_and_structural_pass_are_independent():
     y[:, 1] += 1.
     moved = assess(goal, field, field + 1., x, y)
     assert moved["passed"]
+
+
+def test_fixed_preference_recomputes_full_product_on_current_field():
+    from channelthermal.inverse.spatial_loop import _fixed_preference
+
+    initial = np.ones((8192, 5))
+    current = initial.copy()
+    current[:, 4] += .3
+    goal = Goal(compile_condition([replace(legacy_functional("transport"), low=.5, high=1.5)]))
+    first, hint = allocate(goal.physical, initial, np.ones(5))
+    step = issue_step(goal, initial, current)
+    fixed, report = _fixed_preference(step, first, hint, .75, np.ones(5), current)
+    proposed = current.copy()
+    for (factor, sites), z in zip(tile_keys(first), hint["standardized"], strict=True):
+        proposed[list(sites), factor] += .75 * z
+    expected = condition_values(fixed, proposed, initial=current) / goal.scales
+    np.testing.assert_allclose(report["nominal"], expected, atol=1.e-12)
+    np.testing.assert_allclose(report["standardized"], .75 * np.array(hint["standardized"]))
+
+
+def test_live_inventory_options_include_survivor_choices(monkeypatch):
+    from channelthermal.inverse.inventory_service import InventoryGenerator
+    from channelthermal.inverse.spatial_service import SpatialGenerator
+
+    monkeypatch.setattr(InventoryGenerator, "draw", lambda *args, **kwargs: {})
+    source = dict(_source(), power_mode="bounded")
+    start, = _Read().read(["start"], [source["members"]], [70.], [source["member_ids"]])
+    snapshot = SourceSnapshot(source, start)
+    step = compile_condition([linear_row([0], 4, low=.5, high=1.)])
+    generator = SpatialGenerator.__new__(SpatialGenerator)
+    free = generator.draw(snapshot, step)
+    fixed = generator.draw(snapshot, step, keep_inventory=True)
+    assert free["inventory_options"] == [True, True, True, True] and free["inventory_choices"] == 6
+    assert fixed["inventory_options"] == [True, False, False, False] and fixed["inventory_choices"] == 1

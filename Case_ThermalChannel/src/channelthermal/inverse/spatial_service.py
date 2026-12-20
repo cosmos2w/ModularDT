@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from honf_inverse_core.assembly.spatial_conditions import SpatialCondition
+from .inventory_encoding import resource_masks
 from .inventory_service import InventoryGenerator
 from .spatial_reader import POSITIONS
 
@@ -70,7 +71,13 @@ class SpatialGenerator(InventoryGenerator):
             raise ValueError("No valid clearance for this condition")
         if any(not field.valid[site, factor] for site, factor in packet.required_factors):
             raise ValueError("Unavailable requested field")
-        return super().draw(snapshot, _Packet(packet), **kwargs)
+        eligible = resource_masks(snapshot.source)
+        if kwargs.get("keep_inventory"):
+            eligible[1:] = False
+        batch = super().draw(snapshot, _Packet(packet), **kwargs)
+        batch["inventory_options"] = eligible.any(axis=1).tolist()
+        batch["inventory_choices"] = int(eligible.sum())
+        return batch
 
 
 def next_source(source, draw, capture_id):

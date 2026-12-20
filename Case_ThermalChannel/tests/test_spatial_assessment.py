@@ -56,3 +56,27 @@ def test_solver_failure_and_duplicate_call_accounting():
     assert [d["solver_call"] for d in draws] == [False, False, True, False]
     assert [d["status"] for d in draws] == ["illegal", "verified", "unverified", "unverified"]
     assert not any(d["passed"] for d in draws)
+
+
+def test_episode_uses_physical_initial_for_gain_and_scores_hold():
+    from channelthermal.inverse.spatial_service import _Packet
+
+    members = [[2., 2., 1.], [4., 3., 1.]]
+    source = dict(members=members, member_ids=["first", "last"], reynolds=90.)
+    goal = Goal(compile_condition([linear_row([0], 4, low=.5, high=1.5)]))
+    row, = goal.physical.rows
+    support = dict(terms=[(t.site, t.factors, t.weight, t.reference, None) for t in row.terms],
+                   required_sites=row.required_sites, required_factors=row.required_factors)
+    draw = dict(index=0, legal=True, members=members, member_ids=source["member_ids"],
+                physical_id=physical_identity(members, 90.))
+    batch = dict(draws=[draw], parent=-1, rows=_Packet(goal.physical).rows, condition=[support],
+                 required_sites=row.required_sites)
+    record = dict(family_id="held_example", task="shifted_delivery", strategy="Revise_Spatial_Preference",
+                  initial={"worst": 2.}, rounds=[batch])
+    scorer = Assessment.__new__(Assessment)
+    scorer.scales = {"field_std": [1.] * 5}
+    fields = np.zeros((8192, 5))
+    scorer._score_record(record, source, goal, (fields, np.ones_like(fields, bool)), {"cases": {}})
+    assert record["physical_initial"]["worst"] == .5 and record["initial"]["worst"] == 2.
+    assert not draw["passed"] and not draw["solver_call"] and not draw["step_pass"]
+    assert draw["physical_step"] == [0.] and draw["physical_tiles"] == [0.]
