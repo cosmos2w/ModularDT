@@ -155,8 +155,10 @@ class _AddressCapture:
 class InventoryReader(MultiregionReader):
     """Capture actual M and E address paths during one full native read per layout."""
 
+    capture_type = _AddressCapture
+
     def read(self, keys, members, reynolds, member_ids):
-        captured = _AddressCapture(self.native._capture_targets)
+        captured = self.capture_type(self.native._capture_targets)
         with observe_applied_address_reads(captured):
             observations = super().read(keys, members, reynolds, member_ids)
         start = perf_counter()

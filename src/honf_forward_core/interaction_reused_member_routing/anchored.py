@@ -1442,6 +1442,9 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             path_columns = (reads, packed["anchors"], rid, packed["members"], packed["original"],
                             packed["is_module"], beta, union_index, coalesced)
             address_observer(prepared, query, *(column.detach() for column in path_columns))
+            observe_message = getattr(address_observer, "observe_receiver_message", None)
+            if observe_message is not None and message is not None:
+                observe_message(prepared, query, message.detach(), *(column.detach() for column in path_columns))
         row_contexts = {} if getattr(self, "_uses_hyperedge_rows", False) else None
         for role_index, role in enumerate(("M", "E")):
             role_selected = ((um < prepared.scene.num_modules) if role == "M" else (um >= prepared.scene.num_modules))

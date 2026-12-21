@@ -1,0 +1,67 @@
+"""Fit or resume a Thermal field-edit flow with a fixed original source membership."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from time import perf_counter, process_time
+
+import torch
+
+from honf_inverse_core.assembly.field_fit import CONFIGURATIONS, train
+from honf_inverse_core.assembly.response_fit import CONFIG_PATH
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    for key in ("bank", "r9", "normalization_path", "response", "derivatives"):
+        parser.add_argument("--" + key.replace("_", "-"), type=Path)
+    parser.add_argument("--configuration", choices=CONFIGURATIONS)
+    parser.add_argument("--seed", type=int, choices=(0, 1, 2))
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--stop-after", type=int)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--technical", action="store_true", default=None)
+    parser.add_argument("--disable-progress", action="store_true")
+    args = parser.parse_args()
+    recipe = {key: str(value.resolve(strict=True)) if isinstance(value, Path) else value
+              for key, value in vars(args).items()
+              if key not in ("run", "device", "stop_after", "resume", "disable_progress")}
+    if args.resume:
+        saved = json.loads((args.run / CONFIG_PATH).read_text())
+        for key, value in recipe.items():
+            if value is not None and saved[key] != value:
+                parser.error(f"Incompatible resume argument {key}: {value} vs {saved[key]}")
+            recipe[key] = saved[key]
+    if any(recipe[key] is None for key in ("bank", "r9", "normalization_path", "configuration", "seed")):
+        parser.error("New fits require bank, r9, normalization path, configuration and seed")
+    assisted = recipe["configuration"] == "Derivative_Assisted_Field_Edit_Flow"
+    if any((recipe[key] is not None) != assisted for key in ("response", "derivatives")):
+        parser.error("Only the derivative-assisted control accepts and requires response and derivatives")
+    technical = bool(recipe.pop("technical"))
+    if technical and args.stop_after is None:
+        parser.error("Technical recovery checks require a stop epoch")
+    started, cpu = perf_counter(), process_time()
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        device = torch.device("cuda", torch.cuda.current_device()) if device.index is None else device
+        torch.cuda.set_device(device)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    from channelthermal.inverse.field_fit_data import FieldTraining
+
+    data = FieldTraining(**recipe, run=args.run, device=device, technical=technical)
+    outcome = train(data, run=args.run, device=device, stop_after=args.stop_after, resume=args.resume,
+                    technical=technical, disable_progress=args.disable_progress, started=started)
+    receipt = dict(outcome, cpu_seconds=process_time() - cpu, device=str(device),
+                   new_epochs=outcome["epoch"] - outcome["start_epoch"])
+    with (args.run / "logs/process_costs.jsonl").open("a") as stream:
+        print(json.dumps(receipt, allow_nan=False), file=stream)
+    print(json.dumps(receipt, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

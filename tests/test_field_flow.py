@@ -1,0 +1,218 @@
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import torch
+
+from honf_inverse_core.assembly.field_encoding import (
+    DERIVATIVE,
+    GEOMETRY,
+    REASSIGNED,
+    FieldDerivatives,
+    FieldObservation,
+    FieldPaths,
+    FieldPreference,
+    FieldRequest,
+    FieldScene,
+    prepare_field_scene,
+)
+from honf_inverse_core.assembly.field_flow import FieldFlow, integrate_field_flow, stack_field_conditions
+from honf_inverse_core.assembly.field_objective import (
+    FlowMatchingBatch,
+    PairedFieldBatch,
+    field_edit_objective,
+    paired_kernel_loss,
+)
+from honf_inverse_core.assembly.joint_coordinates import tangent
+from honf_inverse_core.assembly.spatial_conditions import SpatialRow, SpatialTerm, compile_rows
+
+
+@pytest.fixture
+def scene():
+    rng = np.random.default_rng(15)
+    n, receivers, sites = 3, 4, 7
+    positions = rng.uniform(size=(sites, 3))
+    observed = FieldObservation(rng.uniform(size=(sites, 2)), np.ones((sites, 2), bool),
+                                positions, np.geomspace(.25, 4., sites))
+    member_positions = rng.uniform(size=(n, 3))
+    receiver_positions = rng.uniform(size=(receivers, 3))
+    members = rng.uniform(size=(n, 4))
+    free = np.array([[True, False], [True, True], [True, True]])
+    scales = np.full((n, 2), [.17, .45])
+    equality = [np.tile([1., 0.], (n, 1))]
+    paths = np.array([[site, receiver, donor] for site in range(sites)
+                      for receiver in range(receivers) for donor in range(n + receivers)])
+    weights = rng.uniform(.001, .05, size=len(paths))
+    coefficients = rng.normal(size=(receivers, n, 3))
+    return FieldScene(observed, members, member_positions, free, scales, tangent(free, scales, equality),
+                      receiver_positions, FieldPaths(paths, weights, coefficients))
+
+
+@pytest.fixture
+def requests():
+    row = SpatialRow((SpatialTerm(1, (0,), -.2), SpatialTerm(3, (0,), .8)), "measurement", 1., -.2, .4)
+    guard = SpatialRow((SpatialTerm(5, (0,), 1.),), "measurement", .1, -.1, .2, role="guard")
+    hard = compile_rows((row, guard))
+    preferred = FieldPreference((1, 3, 4), 1, [1., -.8, .2], [1., .1, 2.], scale=.7)
+    return FieldRequest(hard, (preferred,)), FieldRequest(hard, (replace(preferred, desired=-preferred.desired),))
+
+
+def _permuted(scene, owners, receivers):
+    owner_index = np.argsort(owners)
+    receiver_index = np.argsort(receivers)
+    indices = scene.paths.indices.copy()
+    indices[:, 1] = receiver_index[indices[:, 1]]
+    donor_index = np.r_[owner_index, receiver_index + len(owners)]
+    indices[:, 2] = donor_index[indices[:, 2]]
+    coordinates = (2 * owners[:, None] + np.arange(2)).ravel()
+    return replace(
+        scene, members=scene.members[owners], member_positions=scene.member_positions[owners],
+        scales=scene.scales[owners], free=scene.free[owners], receivers=scene.receivers[receivers],
+        projector=scene.projector[np.ix_(coordinates, coordinates)],
+        paths=replace(scene.paths, indices=indices, contrasts=scene.paths.contrasts[receivers][:, owners]),
+    )
+
+
+@torch.no_grad()
+def test_same_noise_profile_reversal_and_equivariance(scene, requests):
+    torch.manual_seed(1)
+    prepared = prepare_field_scene(scene)
+    first, second = requests
+    owners = np.array([2, 0, 1])
+    receivers = np.array([2, 0, 3, 1])
+    permuted = prepare_field_scene(_permuted(scene, owners, receivers))
+    permuted_request = replace(first, hard=replace(first.hard, rows=tuple(reversed(first.hard.rows))))
+    packets = [prepared.pack(first), prepared.pack(second), permuted.pack(permuted_request)]
+    stacked = stack_field_conditions(packets, owners=5)
+    model = FieldFlow.from_conditions(stacked, width=16).eval()
+    noise = torch.randn(2, 5, 2)
+    mapped_noise = noise.clone()
+    mapped_noise[:, :3] = noise[:, owners]
+    combined = torch.stack((noise, noise, mapped_noise))
+    proposed, path, velocity = integrate_field_flow(model, stacked, combined, return_trace=True)
+    assert path.shape == (3, 2, 9, 5, 2)
+    assert velocity.shape == (3, 2, 8, 5, 2)
+    assert torch.equal(path[0, :, 0], path[1, :, 0])
+    assert (proposed[0] - proposed[1]).abs().max() > 1.e-5
+    torch.testing.assert_close(proposed[0, :, owners], proposed[2, :, :3])
+    assert not proposed[:, :, 3:].any()
+    assert not proposed[:2, :, 0, 1].any()
+    torch.testing.assert_close(proposed[:, :, :3, 0].sum(-1), torch.zeros(3, 2), atol=1e-6, rtol=0)
+    reversed_batch = stack_field_conditions(packets[::-1], owners=5)
+    repeated = integrate_field_flow(model, reversed_batch, combined.flip(0))
+    torch.testing.assert_close(proposed, repeated.flip(0))
+
+
+@torch.no_grad()
+def test_geometry_with_ragged_counts_and_zero_rank(scene, requests):
+    first, second = requests
+    full = prepare_field_scene(replace(scene, paths=None), GEOMETRY)
+    locked = prepare_field_scene(replace(
+        scene, members=scene.members[:1], member_positions=scene.member_positions[:1],
+        free=np.zeros((1, 2), bool), scales=np.ones((1, 2)), projector=np.zeros((2, 2)),
+        receivers=scene.receivers[:0], paths=None,
+    ), GEOMETRY)
+    packet = locked.pack(second)
+    batch = stack_field_conditions([full.pack(first), packet])
+    model = FieldFlow.from_conditions(batch, width=16).eval()
+    noise = torch.randn(2, 3, 2)
+    proposals, trace, velocity = integrate_field_flow(model, batch, noise, return_trace=True)
+    assert batch["rank"].tolist() == [4, 0]
+    assert torch.isfinite(proposals).all()
+    assert not trace[1].any() and not velocity[1].any()
+    with pytest.raises(ValueError, match="Applied paths are unavailable"):
+        prepare_field_scene(replace(scene, paths=None))
+
+
+def test_equivalent_polynomial_scaling_and_sparse_preference(scene, requests):
+    prepared = prepare_field_scene(scene)
+    shifted = SpatialRow((SpatialTerm(2, (0, 1), 2., reference=3.),), "product", 3., .5, 1.5)
+    expanded = SpatialRow((SpatialTerm(2, (0, 1), 8.), SpatialTerm(2, (0,), -24.)), "product", 12., 2., 6.)
+    preference = requests[0].preferences
+    packet1 = prepared.pack(FieldRequest(compile_rows([shifted]), preference))
+    packet2 = prepared.pack(FieldRequest(compile_rows([expanded]), preference))
+    np.testing.assert_allclose(packet1.rows, packet2.rows)
+    np.testing.assert_allclose(packet1.atoms, packet2.atoms)
+    np.testing.assert_allclose(packet1.atom_mass, packet2.atom_mass)
+    np.testing.assert_array_equal(packet1.edge_index, packet2.edge_index)
+    np.testing.assert_allclose(packet1.edge_map.toarray(), packet2.edge_map.toarray())
+
+    zero = (replace(preference[0], desired=0., projection="full", specified_mean=True),)
+    absent = prepared.pack(FieldRequest(compile_rows([shifted])))
+    explicit = prepared.pack(FieldRequest(compile_rows([shifted]), zero))
+    assert len(absent.rows) == 1 and len(explicit.rows) == 2
+    assert explicit.atom_mass.sum() > absent.atom_mass.sum()
+    with pytest.raises(ValueError, match="Conflicting assignments"):
+        FieldRequest(compile_rows([shifted]), preference + zero)
+
+
+def test_missing_support_and_unavailable_derivatives(scene, requests):
+    observed = replace(scene.observation, valid=np.zeros_like(scene.observation.valid))
+    source = replace(scene, observation=observed)
+    packed = prepare_field_scene(source).pack(requests[0])
+    assert not packed.atom_mass.any()
+    assert not packed.edge_index.size
+    empty = stack_field_conditions([packed])
+    model = FieldFlow.from_conditions(empty, width=16)
+    assert torch.isfinite(integrate_field_flow(model, empty, torch.ones(1, 3, 2))).all()
+    der = FieldDerivatives(np.ones((2, 3, 2)), np.array([True, False]))
+    with pytest.raises(ValueError, match="exclusive"):
+        prepare_field_scene(scene).pack(requests[0], derivative=der)
+    baseline = prepare_field_scene(scene).pack(requests[0])
+    assisted = prepare_field_scene(scene, DERIVATIVE).pack(requests[0], derivative=der)
+    np.testing.assert_array_equal(baseline.atoms, assisted.atoms)
+    assert not baseline.derivative_available.any()
+    assert assisted.derivative_available.tolist() == [True, False, False]
+    geometry = prepare_field_scene(scene, GEOMETRY).pack(requests[0])
+    reassigned = prepare_field_scene(scene, REASSIGNED).pack(requests[0])
+    assert not geometry.source.contrast_valid.any()
+    # Only the two owners with the same locks exchange coefficients.
+    np.testing.assert_array_equal(reassigned.source.contrast, baseline.source.contrast[:, [0, 2, 1]])
+    native = baseline.source.paths.reshape((-1, 7)).toarray()
+    changed = reassigned.source.paths.reshape((-1, 7)).toarray()
+    np.testing.assert_allclose(native[:, [0, 2, 1, 3, 4, 5, 6]], changed)
+
+
+def test_paired_kernel_matches_direct_two_draw_inner_product():
+    proposals = torch.tensor([[[[[-1.]], [[.4]]], [[[1.5]], [[-.7]]]]], dtype=torch.float64, requires_grad=True)
+    actions = torch.tensor([[[[-1.]], [[0.]], [[1.]]]], dtype=torch.float64)
+    probabilities = torch.tensor([[[.5, 0., .5], [0., 1., 0.]]], dtype=torch.float64)
+    signed, descriptive = paired_kernel_loss(proposals, actions, probabilities, torch.ones(1))
+    trial_left = torch.cat((proposals[0, 0, :, 0, 0], actions[0, :, 0, 0]))
+    trial_right = torch.cat((proposals[0, 1, :, 0, 0], actions[0, :, 0, 0]))
+    weights = torch.cat((proposals.new_tensor([1., -1.]), probabilities[0, 1] - probabilities[0, 0]))
+    delta = trial_left[:, None] - trial_right
+    kernel = torch.exp(-.5 * (delta[..., None] / proposals.new_tensor([.25, 1., 4.])).square()).mean(-1)
+    torch.testing.assert_close(signed[0], weights @ kernel @ weights)
+    assert descriptive.item() >= 0.
+    signed.backward()
+    assert proposals.grad.abs().sum() > 0.
+    opposing = torch.tensor([[[[[-1.]], [[1.]]], [[[1.]], [[-1.]]]]])
+    signs, desc = paired_kernel_loss(opposing, actions.float(), probabilities.float().mean(1, keepdim=True).expand(-1, 2, -1),
+                                    torch.ones(1))
+    assert signs.item() < 0.
+    torch.testing.assert_close(desc, torch.zeros_like(desc))
+
+
+def test_source_balanced_loss_and_contrast_gradient(scene, requests):
+    torch.manual_seed(33)
+    source = prepare_field_scene(scene)
+    conditions = stack_field_conditions([source.pack(request) for request in requests])
+    model = FieldFlow.from_conditions(conditions, width=16)
+    noise = torch.randn(2, 2, 3, 2)
+    flow = FlowMatchingBatch(conditions, torch.randn(2, 3, 2), noise[:, 0], torch.rand(2),
+                             torch.tensor([False, True]), torch.tensor([1., .25]))
+    pairs = PairedFieldBatch(conditions, torch.randn(1, 3, 3, 2),
+                             torch.tensor([[[.5, 0., .5], [0., 1., 0.]]]), noise[:1],
+                             torch.tensor([True]), torch.tensor([.15]))
+    result = field_edit_objective(model, flow, pairs, sources=3)
+    result.total.backward()
+    assert result.measured_pair.item() == 0.
+    assert result.weak_pair.isfinite()
+    assert torch.count_nonzero(model.contrast.weight.grad)
+    assert torch.count_nonzero(model.site.weight.grad)
+    changed = field_edit_objective(model, replace(flow, weight=torch.ones(2)), replace(pairs, weight=torch.ones(1)),
+                                   sources=1)
+    torch.testing.assert_close(result.measured_flow, changed.measured_flow / 3)
+    torch.testing.assert_close(result.weak_flow, .25 * changed.weak_flow / 3)
+    torch.testing.assert_close(result.weak_pair, .15 * changed.weak_pair / 3)
