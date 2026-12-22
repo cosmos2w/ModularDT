@@ -209,6 +209,11 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     if config.get("include_unguarded_preferences"):
         metrics["training_reduction"] += " Include unguarded preference pairs only in supplementary training replay."
         metrics["validation_reduction"] += " The replay monitor uses only the original guarded preference pairs."
+    if config.get("include_protected_reversals"):
+        metrics["training_reduction"] += (
+            " Include protected multi-demand hard reversals in the replay mean with their original progress rules."
+        )
+        metrics["validation_reduction"] += " Exclude supplementary hard reversals from the replay monitor."
     batches = None
     if mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,

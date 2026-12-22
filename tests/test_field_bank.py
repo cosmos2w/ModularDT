@@ -270,3 +270,26 @@ def test_balanced_rays_share_conserved_projection_and_leave_locks_fixed():
         np.testing.assert_allclose(first.values + second.values, 2 * origin)
         assert first.values[:, 0].sum() == pytest.approx(origin[:, 0].sum())
         np.testing.assert_array_equal(first.values[~free], origin[~free])
+
+
+def test_hard_replay_retains_two_sided_progress_and_requires_a_guard():
+    from types import SimpleNamespace
+    from honf_inverse_core.assembly.field_replay import protected_reversals
+
+    first = AnswerDistribution(np.arange(2), np.array([1., 0.]), .5, np.ones(2), np.ones(2),
+                               np.ones(2), np.zeros(2), True, False)
+    answers = first, replace(first, probabilities=np.array([0., 1.]), weight=.75)
+    questions = sampling_questions({}, {"hard_reversal": [((k, k + 1), answers) for k in (0, 2, 4)]},
+                                   np.arange(2).reshape(2, 1, 1), ("move", "transfer"))
+
+    def request(*roles):
+        rows = tuple(SimpleNamespace(role=role) for role in roles)
+        return SimpleNamespace(hard=SimpleNamespace(rows=rows))
+
+    requests = [request("demand", "guard")] * 2 + [request("demand", "demand")] * 2
+    requests += [request("demand", "demand", "guard")] * 2
+    [(parent, visit)] = list(protected_reversals(3, requests, questions))
+    (example,) = visit.pairs
+    assert parent == 3 and example.request_indices == (4, 5)
+    assert example.progress and example.weak and example.weight == .5
+    np.testing.assert_array_equal(example.probabilities, np.eye(2))

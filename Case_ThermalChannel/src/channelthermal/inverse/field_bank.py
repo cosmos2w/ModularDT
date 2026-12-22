@@ -329,6 +329,12 @@ class FieldBank:
                   if include_unguarded else self.focused_preferences(index))
         return focused_examples(index, table.weak, groups, neutral=self.neutral_preference)
 
+    def protected_reversals(self, index):
+        from honf_inverse_core.assembly.field_replay import protected_reversals
+
+        table = self._get(index)
+        return protected_reversals(index, table.requests, table.weak)
+
     def _visit(self, index, sampler, *, monitor):
         table = self._get(index)
         focus = ()

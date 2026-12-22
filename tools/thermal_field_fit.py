@@ -26,6 +26,8 @@ def main():
                         help="Add balanced paired draws to each source batch or update separately after it")
     parser.add_argument("--include-unguarded-preferences", action="store_true", default=None,
                         help="Expand training replay only, keeping guarded ordinary visits and monitoring")
+    parser.add_argument("--include-protected-reversals", action="store_true", default=None,
+                        help="Also replay weak paired hard demands under protection during training")
     parser.add_argument("--weak-velocity-weight", type=float, help="Override the outer weak velocity coefficient")
     parser.add_argument("--seed", type=int, choices=(0, 1, 2))
     parser.add_argument("--device", required=True)
@@ -41,7 +43,7 @@ def main():
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
             if key in ("teaching", "receiver_values", "bridge_time_schedule", "weak_velocity_weight",
-                       "preference_replay", "include_unguarded_preferences") and key not in saved and value is None:
+                       "preference_replay", "include_unguarded_preferences", "include_protected_reversals") and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")
@@ -54,7 +56,7 @@ def main():
             parser.error("Conditional replay and velocity weights require paired velocity")
     except ValueError as error:
         parser.error(str(error))
-    if recipe["include_unguarded_preferences"] and not recipe["preference_replay"]:
+    if (recipe["include_unguarded_preferences"] or recipe["include_protected_reversals"]) and not recipe["preference_replay"]:
         parser.error("Expanding coverage requires preference replay")
     assisted = recipe["configuration"] == "Derivative_Assisted_Field_Edit_Flow"
     if any((recipe[key] is not None) != assisted for key in ("response", "derivatives")):

@@ -24,6 +24,18 @@ def focused_examples(source, questions, groups, *, neutral):
         yield source, FieldVisit((), (example,), {})
 
 
+def protected_reversals(source, requests, questions):
+    """Reuse paired hard laws with simultaneous demands under protection, including partial progress."""
+    groups = questions.paired.get("hard_reversal", ())
+    pairs = dict(item for group in groups for item in group)
+    for indices, answers in sorted(pairs.items()):
+        rows = requests[indices[0]].hard.rows
+        if not any(row.role == "guard" for row in rows) or sum(row.role == "demand" for row in rows) < 2:
+            continue
+        example = _paired_example(questions, indices, answers, True, "hard_reversal")
+        yield source, FieldVisit((), (example,), {})
+
+
 def replay_batch(batch, *, seed, epoch, index, offset, monitor):
     """Regenerate draws directly from their epoch address. Monitor draws never advance."""
     device = batch.weight.device
