@@ -1,0 +1,68 @@
+"""Private conditional velocity targets for paired field requests."""
+
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+
+from .joint_network import project
+
+
+@dataclass(frozen=True)
+class PairedBridgeDraws:
+    time: torch.Tensor
+    uniforms: torch.Tensor
+    oriented_probabilities: torch.Tensor | None = None
+    neutral: torch.Tensor | None = None
+
+
+class BridgeTargets(NamedTuple):
+    state: torch.Tensor
+    difference: torch.Tensor
+    overlap: torch.Tensor
+    oriented_energy: torch.Tensor
+
+
+@torch.no_grad()
+def bridge_targets(projector, rank, actions, probabilities, noise, draws):
+    """Condition the two answer laws on the same Gaussian bridge state.
+
+    Projectors come from the checked standardized scene chart. Projecting
+    standard normal noise gives unit covariance in the projector's range.
+    The Gaussian normalizer is common to both signs at a given time.
+    """
+    origin = project(projector, noise)
+    if actions.shape[1] == 0:
+        return BridgeTargets(origin, torch.zeros_like(origin),
+                             origin.new_zeros(origin.shape[:2]), origin.new_zeros(origin.shape[:2]))
+    law = probabilities if draws.oriented_probabilities is None else draws.oriented_probabilities
+    mass = law.sum(-1, keepdim=True)
+    eligible = (mass[:, :, 0] > 0).all(-1) & (rank > 0)
+    law = law / torch.where(mass > 0, mass, 1.)
+    support = (law > 0).any(1)
+    actions = project(projector, actions.masked_fill(~support[..., None, None], 0.))
+
+    # Draw from the equal mixture. Scaling by the final cumulative mass keeps
+    # trailing zero-mass entries out even when probabilities round in storage.
+    cumulative = law.mean(1).cumsum(-1, dtype=torch.float64)
+    thresholds = draws.uniforms.to(cumulative.dtype) * cumulative[:, -1:]
+    indices = torch.searchsorted(cumulative, thresholds, right=True).clamp_max(actions.shape[1] - 1)
+    selected = actions.gather(1, indices[..., None, None].expand_as(origin))
+    time = draws.time[:, None, None, None]
+    scale = 1. - time
+    state = scale * origin + time * selected
+    state = torch.where(eligible[:, None, None, None], state, origin)
+
+    residual = (state[:, :, None] - time[:, :, None] * actions[:, None]) / scale[:, :, None]
+    log_scores = law[:, None].log() - .5 * residual.square().sum((-1, -2))[:, :, None]
+    log_density = log_scores.logsumexp(-1)
+    log_posterior = (log_scores - log_density[..., None]).masked_fill(~eligible[:, None, None, None], -torch.inf)
+    means = log_posterior.exp() @ actions.flatten(-2)[:, None]
+    oriented = (means[:, :, 0] - means[:, :, 1]).reshape_as(origin) / scale
+    energy = oriented.square().sum((-1, -2)) / rank.clamp_min(1)[:, None]
+    log_ratio = log_density[:, :, 0] - log_density[:, :, 1]
+    overlap = 2. * (-log_ratio.abs()).sigmoid()
+    overlap = torch.where(draws.time[:, None] == 0, 1., overlap)
+    overlap = torch.where(eligible[:, None], overlap, 0.)
+    difference = oriented if draws.neutral is None else oriented.masked_fill(draws.neutral[:, None, None, None], 0.)
+    return BridgeTargets(state, difference, overlap, energy)

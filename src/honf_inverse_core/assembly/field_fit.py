@@ -8,7 +8,7 @@ import torch
 from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.reproducibility import seed_all
 
-from .field_encoding import CONFIGURATIONS
+from .field_recipes import CONFIGURATIONS
 from .field_objective import FIELD_LOSS_NAMES as TERMS, FIELD_LOSS_WEIGHTS as WEIGHTS
 from .multiregion_fit import fit_multiregion, resolved_configuration
 from .multiregion_recording import plot_and_link, recording_definitions
@@ -22,8 +22,16 @@ DIAGNOSTICS = {
 }
 
 
-def definitions():
-    result = recording_definitions(zip(TERMS, WEIGHTS, strict=True))
+def _loss_spec(velocity):
+    if not velocity:
+        return TERMS, WEIGHTS
+    from .field_objective import FIELD_VELOCITY_LOSS_NAMES, FIELD_VELOCITY_LOSS_WEIGHTS
+    return TERMS + FIELD_VELOCITY_LOSS_NAMES, WEIGHTS + FIELD_VELOCITY_LOSS_WEIGHTS
+
+
+def definitions(*, velocity=False, focused=False):
+    terms, weights = _loss_spec(velocity)
+    result = recording_definitions(zip(terms, weights, strict=True))
     result.update(
         training_reduction="Mean across source visits. Divide measured flow by eight and weak flow by four. "
                            "One pair per fidelity at most. Empty slots contribute zero. Apply weak question mass "
@@ -32,10 +40,19 @@ def definitions():
                              "diagnostics only. No inverse DEV, TEST or independent verification examples.",
         selection="Minimum exposed FIT diagnostic total for inspection. Comparisons use raw terminal weights.",
     )
+    if velocity:
+        result["training_reduction"] += (
+            " Compare both velocities at a common mixture state, averaging two draws per pair."
+            " Weight by density overlap and divide by 0.01 plus squared reference change per free rank."
+            " Use the oriented reference for the denominator even for neutral supervision."
+        )
+    if focused:
+        result["training_columns"].append(dict(name="clipped_fraction", dtype="float", unit="fraction",
+            meaning="Fraction of training batches with pre-clip parameter gradient norm above the limit"))
     for table in ("training_columns", "validation_columns"):
         for column in result[table]:
             name = column["name"]
-            if name in TERMS:
+            if name in terms:
                 column["meaning"] = f"Mean {name.replace('_', ' ')} per visited source before outer weighting"
             elif name.endswith("_eligible"):
                 column["meaning"] = "Number of eligible sampled draws or paired comparisons"
@@ -49,16 +66,19 @@ def definitions():
 def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, device, optimizer=None,
               generator=None, trainable=(), gradient_clip=1., capture_gradients=False):
     """Preserve one optimizer update per source batch, including a shorter last batch."""
-    if (tuple(definitions["total_accumulation_order"]) != TERMS
-            or tuple(t["weight"] for t in definitions["loss_terms"]) != WEIGHTS):
+    terms, weights = _loss_spec(data.recipe.velocity)
+    components_count = len(terms) + 2
+    if (tuple(definitions["total_accumulation_order"]) != terms
+            or tuple(t["weight"] for t in definitions["loss_terms"]) != weights):
         raise ValueError("Saved field objective or accumulation order changed")
     training = optimizer is not None
     model.train(training)
     count = data.size(split)
     order = torch.randperm(count, generator=generator) if training else torch.arange(count)
-    sums = torch.zeros(len(TERMS) + len(DIAGNOSTICS), dtype=torch.float64, device=device)
-    eligible = torch.zeros(len(TERMS), dtype=torch.int64, device=device)
+    sums = torch.zeros(len(terms) + len(DIAGNOSTICS), dtype=torch.float64, device=device)
+    eligible = torch.zeros(len(terms), dtype=torch.int64, device=device)
     norms = torch.zeros((), dtype=torch.float64, device=device)
+    clipped = torch.zeros((), dtype=torch.int64, device=device)
     updates, seen = 0, 0
     gradient_squares = {}
     for indices in order.split(batch_size):
@@ -72,30 +92,40 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                 values.total.backward()
         with torch.no_grad():
             seen += size
-            components = [getattr(values, key) for key in (*TERMS, "measured_discrepancy", "weak_discrepancy")]
-            sums[:6] += torch.stack(components).double() * size
+            components = [getattr(values, key) for key in (*terms, "measured_discrepancy", "weak_discrepancy")]
+            sums[:components_count] += torch.stack(components).double() * size
             for index, batch in enumerate((flow, pairs)):
                 if batch is None:
                     continue
                 live = batch.weight > 0
                 eligible[index] += (live & ~batch.weak).sum()
                 eligible[index + 2] += (live & batch.weak).sum()
-                sums[index + 6] += (batch.weight * batch.weak).sum(dtype=torch.float64) / (4 if index == 0 else 1)
+                sums[index + components_count] += (batch.weight * batch.weak).sum(dtype=torch.float64) / (4 if index == 0 else 1)
+            if data.recipe.velocity and pairs is not None:
+                live = ((pairs.weight > 0) & (pairs.conditions["rank"][::2] > 0)
+                        & (pairs.probabilities.sum(-1) > 0).all(1))
+                eligible[4] += (live & ~pairs.weak).sum()
+                eligible[5] += (live & pairs.weak).sum()
             if training:
                 if capture_gradients:
                     for name, parameter in trainable:
                         if parameter.grad is not None:
                             group = name.partition(".")[0]
                             gradient_squares[group] = gradient_squares.get(group, 0) + parameter.grad.square().sum()
-                norms += torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                norms += norm
+                if data.recipe.focus:
+                    clipped += norm > gradient_clip
                 optimizer.step()
                 updates += 1
     if seen != count:
         raise ValueError("An epoch must use the entire declared source order exactly once")
-    row = dict(zip((*TERMS, *DIAGNOSTICS), (sums / count).tolist(), strict=True))
-    row.update(epoch=epoch, base_visits=count, total=sum(row[key] * w for key, w in zip(TERMS, WEIGHTS, strict=True)))
-    row.update({f"{key}_eligible": value for key, value in zip(TERMS, eligible.tolist(), strict=True)})
+    row = dict(zip((*terms, *DIAGNOSTICS), (sums / count).tolist(), strict=True))
+    row.update(epoch=epoch, base_visits=count, total=sum(row[key] * w for key, w in zip(terms, weights, strict=True)))
+    row.update({f"{key}_eligible": value for key, value in zip(terms, eligible.tolist(), strict=True)})
     if training:
+        if data.recipe.focus:
+            row.update(clipped_fraction=clipped.item() / updates)
         row.update(optimizer_updates=updates, learning_rate=optimizer.param_groups[0]["lr"],
                    gradient_norm=norms.item() / updates)
     gradients = {key: math.sqrt(value.item() / updates) for key, value in gradient_squares.items()}
@@ -114,10 +144,17 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
                                     recipe="field_conditioned_continuous_action_flow")
     config.update(batch_size=16, technical_limit=100, technical_review_every_epoch=False,
                   review_epochs=[2, 100, 500, 1000] if technical else [100, 500, 1000], **data.input_paths)
+    objective = field_edit_objective
+    metrics = definitions(velocity=data.recipe.velocity, focused=bool(data.recipe.focus))
+    review = None
+    if data.recipe.focus:
+        from .field_gradients import review_field_gradients
+        objective = partial(field_edit_objective, paired_velocity=data.recipe.velocity)
+        review = partial(review_field_gradients, objective=objective, definitions=metrics)
     return fit_multiregion(
-        model.to(device), field_edit_objective, data, terms=None, config=config, run=run, stop_after=stop_after,
+        model.to(device), objective, data, terms=None, config=config, run=run, stop_after=stop_after,
         resume=resume, disable_progress=disable_progress, process_started=started, epoch_fn=fit_epoch,
-        definitions=definitions(), checkpoint_schema=CHECKPOINT_SCHEMA,
+        definitions=metrics, checkpoint_schema=CHECKPOINT_SCHEMA, review_diagnostics=review,
         plotter=partial(plot_and_link, exposed_fit=True, monitor_label="Fixed exposed FIT requests"),
     )
 

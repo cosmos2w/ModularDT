@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from honf_inverse_core.assembly.field_bank import (
-    FieldAlternative, FieldChangeMargins, FieldExampleJoin, join_examples, total_variation,
+    AnswerDistribution, FieldAlternative, FieldChangeMargins, FieldExampleJoin, join_examples, total_variation,
 )
-from honf_inverse_core.assembly.field_bank_sampling import FieldVisitSampler, sampling_questions
+from honf_inverse_core.assembly.field_bank_sampling import (
+    FieldVisitSampler, FocusedPreference, focused_preference_groups, sampling_questions,
+)
 from honf_inverse_core.assembly.field_encoding import FieldObservation, FieldPreference, FieldRequest
 from honf_inverse_core.assembly.field_interventions import (
     EditGroup, InterventionFamily, InterventionSpace, balanced_interventions,
@@ -100,6 +102,127 @@ def test_empirical_owner_exclusions_and_progress_pair():
     a, b = joined.pair(positive, negative)
     assert a.progress and b.progress
     assert a.indices.tolist() == [1] and b.indices.tolist() == [2]
+
+
+def test_partial_preference_reversal_keeps_hard_confidence_and_common_projections():
+    parent = observation(np.zeros((2, 2)))
+    guard = SpatialRow((SpatialTerm(0, (1,), 1.),), "protected quantity", 1., -1., 1., role="guard")
+    preferences = (FieldPreference((0,), 0, .75, 1., projection="scalar"),
+                   FieldPreference((1,), 1, .5, 1., projection="scalar"))
+    left = FieldRequest(compile_rows((guard,)), preferences)
+    right = replace(left, preferences=tuple(replace(pref, desired=-pref.desired) for pref in preferences))
+    classes = ("movement", "movement", "hold", "transfer", "outside guard")
+    valid = parent.valid.copy()
+    valid[1, 1] = False
+    alternatives = [FieldAlternative(str(i), np.array([[value, protected], [0., 0.]]),
+                                     valid if i == 0 else parent.valid, classes[i])
+                    for i, (value, protected) in enumerate(zip((1., .96, 0., -1., 1.3), (.88, .2, 0., .2, 1.1)))]
+
+    class Margin:
+        def row(self, row, owners):
+            return .1
+
+        def component(self, sites, factor, weights, owners):
+            return .23
+
+    join = FieldExampleJoin(parent, alternatives, margin=Margin())
+    assert join.pair(left, right, preference_only=True) is None
+    recovered = join.preference_reversal(left, right)
+    assert recovered.unavailable_components == 1
+    np.testing.assert_array_equal(recovered.base.indices, [0, 1, 2, 3])
+    np.testing.assert_array_equal(recovered.base.confidence, [.5, 1., 1., 1.])
+    np.testing.assert_allclose(recovered.base.probabilities, np.array([1., 2., 4., 4.]) / 11.)
+    expected = np.array([[0., 0., .5, 1.], [0., 0., .5, 1.], [0., 0., 0., .5], [0., 0., 0., 0.]])
+    np.testing.assert_array_equal(recovered.votes, expected)
+    assert recovered.gaps[0, 0, 2] > 0 and recovered.strong_gaps[0, 0, 2] < 0
+    positive, negative = recovered.answers
+    base = recovered.base.probabilities
+    assert positive.weight == negative.weight == recovered.base.weight
+    assert positive.probabilities.sum() == pytest.approx(1.)
+    assert negative.probabilities.sum() == pytest.approx(1.)
+    assert min((positive.probabilities / base).min(), (negative.probabilities / base).min()) >= .25
+    np.testing.assert_allclose((positive.probabilities + negative.probabilities) / 2., base, rtol=0, atol=1e-16)
+    assert recovered.total_variation == pytest.approx(total_variation(positive, negative))
+
+    exchanged = join.preference_reversal(right, left)
+    np.testing.assert_array_equal(exchanged.votes, expected.T)
+    np.testing.assert_array_equal(exchanged.answers[0].probabilities, negative.probabilities)
+    unseen = join.preference_reversal(replace(left, preferences=left.preferences[1:]),
+                                      replace(right, preferences=right.preferences[1:]))
+    assert unseen.unavailable_components == 1 and not unseen.votes.any() and unseen.total_variation == 0.
+    assert join.preference_reversal(left, right, eligible=[True, False, False, False, False]) is None
+    with pytest.raises(ValueError, match="opposite"):
+        join.preference_reversal(left, left)
+
+
+def test_focused_visits_displace_one_weak_slot_and_neutralize_only_its_labels():
+    base = AnswerDistribution(np.arange(3), np.ones(3) / 3., 1., np.ones(3) / 3., np.ones(3) / 3.,
+                              np.ones(3), np.zeros(3), False, False)
+    positive = replace(base, probabilities=np.array([.55, .25, .2]), weight=.75)
+    negative = replace(base, probabilities=np.array([.15, .25, .6]), weight=.5)
+    second_single = replace(negative, weight=1.)
+    questions = sampling_questions({"independent": ((0, base),)},
+                                   {kind: (((0, 1), (positive, negative)),)
+                                    for kind in ("hard_reversal", "preference")},
+                                   np.arange(3).reshape(3, 1, 1), ("hold", "move", "transfer"))
+
+    def choice(start, witness):
+        return FocusedPreference((start, start + 1), witness, (positive, negative), (positive, second_single))
+
+    focus = focused_preference_groups((
+        ("bounded", choice(2, (0, 1))), ("bounded", choice(4, (0, 1))),
+        ("bounded", choice(6, (0, 2))), ("fixed", choice(8, (1, 2))),
+    ))
+    baseline, sampler, control = [FieldVisitSampler(23) for _ in range(3)]
+    focused_by_pair = {}
+    bounded_witnesses = []
+    for epoch in range(1, 65):
+        if epoch == 18:
+            restored = FieldVisitSampler(23)
+            restored.load_state_dict(sampler.state_dict())
+            sampler = restored
+        original = baseline.visit(5, questions, questions)
+        focused = sampler.visit(5, questions, questions, focus=focus)
+        neutral = control.visit(5, questions, questions, focus=focus, neutral=True)
+        assert len(focused.flows) == len(neutral.flows) == 12
+        assert len(focused.pairs) == len(neutral.pairs) == 2
+        assert focused.pairs[0].request_indices == original.pairs[0].request_indices
+        np.testing.assert_array_equal(focused.pairs[0].probabilities, original.pairs[0].probabilities)
+        for slot, (old, new, pooled) in enumerate(zip(original.flows, focused.flows, neutral.flows, strict=True)):
+            if epoch % 4 != 2 or slot != 10:
+                assert (new.request_index, new.answer_index, new.weight) == (old.request_index, old.answer_index, old.weight)
+                assert (pooled.request_index, pooled.answer_index, pooled.weight) == (old.request_index, old.answer_index, old.weight)
+        if epoch % 4 != 2:
+            assert focused.displacement is None and neutral.displacement is None
+            np.testing.assert_array_equal(neutral.pairs[1].probabilities, original.pairs[1].probabilities)
+            continue
+
+        pair, pooled = focused.pairs[1], neutral.pairs[1]
+        displaced = focused.displacement
+        assert pair.kind == "preference" and pair.request_indices == pooled.request_indices
+        assert pair.weight == pooled.weight == .5
+        assert displaced.single.request_index == original.flows[10].request_index
+        assert displaced.single.answer_index == original.flows[10].answer_index
+        assert displaced.fallback and focused.audit["weak_fallback"] == original.audit["weak_fallback"] - 1
+        assert displaced.pair.request_indices == original.pairs[1].request_indices
+        np.testing.assert_array_equal(pooled.oriented_probabilities, pair.probabilities)
+        np.testing.assert_array_equal(pooled.probabilities, np.broadcast_to(pair.probabilities.mean(axis=0), (2, 3)))
+        assert focused.flows[10].request_index == neutral.flows[10].request_index == pair.request_indices[displaced.orientation]
+        assert neutral.flows[10].weight == .875
+        mixed = (.75 * positive.probabilities + second_single.probabilities) / 1.75
+        assert neutral.flows[10].sampling_probability == mixed[neutral.flows[10].answer_index]
+        focused_by_pair.setdefault(pair.request_indices, []).append(displaced.orientation)
+        if epoch % 8 == 2:
+            assert pair.request_indices[0] < 8
+            bounded_witnesses.append(displaced.witness)
+        else:
+            assert pair.request_indices == (8, 9)
+    assert len(focused_by_pair) == 4
+    assert all(all(a != b for a, b in zip(signs, signs[1:])) for signs in focused_by_pair.values())
+    assert all(first != second for first, second in zip(bounded_witnesses[::2], bounded_witnesses[1::2], strict=True))
+    state = sampler.state_dict()
+    sampler.visit(5, questions, questions, monitor=True, focus=focus)
+    assert sampler.state_dict() == baseline.state_dict() == control.state_dict() == state
 
 
 def test_weighted_support_and_reproducible_balanced_visit():

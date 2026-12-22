@@ -1,7 +1,7 @@
 """Join same-source measured and frozen alternatives to field requests."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -42,6 +42,19 @@ class AnswerDistribution:
             raise ValueError("A supported question and a uniform in [0, 1) are required")
         position = np.searchsorted(np.cumsum(self.probabilities), uniform, side="right")
         return int(self.indices[min(position, len(self.indices) - 1)])
+
+
+@dataclass(frozen=True, slots=True)
+class PreferenceReversal:
+    """Two preference laws on the same hard support and their private evidence."""
+
+    base: AnswerDistribution
+    answers: tuple[AnswerDistribution, AnswerDistribution]
+    votes: np.ndarray
+    gaps: np.ndarray
+    strong_gaps: np.ndarray
+    unavailable_components: int
+    total_variation: float
 
 
 class FieldChangeMargins:
@@ -168,33 +181,40 @@ def _preference_basis(pref, observation):
     return tuple(components)
 
 
-def _discrepancy_bounds(field_delta, observed, indices, request, observation, margin, excluded_owners):
-    lows, middles, highs, strong_lows, strong_highs = [], [], [], [], []
+def _preference_mismatches(field_delta, observed, indices, request, observation, margin, excluded_owners):
     for pref in request.preferences:
         sites, factor = list(pref.sites), pref.factor
         for weights, target in _preference_basis(pref, observation):
             active = np.abs(weights) > 1e-14
             available = observed[indices[:, None], sites, factor][:, active].all(axis=1)
             if not available.all():
+                yield None
                 continue
-            if margin is None:
-                error = 0.
-            else:
-                error = margin.component(sites, factor, weights, excluded_owners)
-                if not np.isfinite(error):
-                    continue
+            error = 0. if margin is None else margin.component(sites, factor, weights, excluded_owners)
+            if not np.isfinite(error):
+                yield None
+                continue
             change = field_delta[indices[:, None], sites, factor] @ weights
-            mismatch = np.abs(change - target) / pref.scale
-            uncertainty = error / pref.scale
-            lows.append(np.square(np.maximum(0., mismatch - uncertainty)))
-            middles.append(np.square(mismatch))
-            highs.append(np.square(mismatch + uncertainty))
-            strong_lows.append(np.square(np.maximum(0., mismatch - 1.5 * uncertainty)))
-            strong_highs.append(np.square(mismatch + 1.5 * uncertainty))
+            yield np.abs(change - target) / pref.scale, error / pref.scale
+
+
+def _bound_mismatches(components):
+    lows, middles, highs, strong_lows, strong_highs = [], [], [], [], []
+    for mismatch, uncertainty in components:
+        lows.append(np.square(np.maximum(0., mismatch - uncertainty)))
+        middles.append(np.square(mismatch))
+        highs.append(np.square(mismatch + uncertainty))
+        strong_lows.append(np.square(np.maximum(0., mismatch - 1.5 * uncertainty)))
+        strong_highs.append(np.square(mismatch + 1.5 * uncertainty))
     if not middles:
         return None
     return tuple(np.minimum(1., np.mean(array, axis=0) / 4.)
                  for array in (lows, middles, highs, strong_lows, strong_highs))
+
+
+def _discrepancy_bounds(field_delta, observed, indices, request, observation, margin, excluded_owners):
+    components = _preference_mismatches(field_delta, observed, indices, request, observation, margin, excluded_owners)
+    return _bound_mismatches(component for component in components if component is not None)
 
 
 def _distribution(indices, classes, confidence, discrepancy, progress, tilt_available):
@@ -254,8 +274,6 @@ class FieldExampleJoin:
 
     def row_scores(self, request):
         """Expose aligned private exact hard measurement changes for coverage accounting."""
-        from dataclasses import replace
-
         hard = request.hard
         public = _support_valid(self.observation.values, self.observation.valid, hard.required_sites, hard.required_factors)
         supported = _support_valid(self.fields, self.valid, hard.required_sites, hard.required_factors) & public
@@ -328,6 +346,46 @@ class FieldExampleJoin:
             first = _distribution(first.indices, classes, confidence, first.discrepancy, False, True)
             second = _distribution(second.indices, classes, confidence, second.discrepancy, False, True)
         return first, second
+
+    def preference_reversal(self, left, right, *, eligible=None):
+        """Reweight the hard law using only orderings that reverse for opposite preferences."""
+        def details(pref):
+            return pref.sites, pref.factor, pref.scale, pref.projection, pref.specified_mean
+
+        if (left.hard != right.hard or not left.preferences or len(left.preferences) != len(right.preferences)
+                or any(details(a) != details(b) or not np.array_equal(a.importance, b.importance)
+                       or not np.array_equal(a.desired, -b.desired)
+                       for a, b in zip(left.preferences, right.preferences, strict=True))):
+            raise ValueError("Preference reversals require identical hard rows and opposite matching preferences")
+        base = self.join(replace(left, preferences=()), eligible=eligible)
+        size = len(base.indices)
+        if size < 2:
+            return None
+
+        def components(request):
+            return _preference_mismatches(self._delta, self._common, base.indices, request, self.observation,
+                                          self.margin, self.excluded_owners)
+
+        pairs = tuple(zip(components(left), components(right), strict=True))
+        common = [(a, b) for a, b in pairs if a is not None and b is not None]
+        unavailable = len(pairs) - len(common)
+        if not common:
+            gaps = np.full((2, size, size), np.nan)
+            return PreferenceReversal(base, (base, base), np.zeros((size, size)), gaps, gaps, unavailable, 0.)
+
+        bounds = tuple(_bound_mismatches(projections) for projections in zip(*common, strict=True))
+        low, middle, high, strong_low, strong_high = map(np.stack, zip(*bounds, strict=True))
+        gaps = low[:, None, :] - high[:, :, None]
+        strong_gaps = strong_low[:, None, :] - strong_high[:, :, None]
+        robust = high[:, :, None] < low[:, None, :] - 1e-12
+        strong = strong_high[:, :, None] < strong_low[:, None, :] - 1e-12
+        votes = .5 * ((robust[0] & robust[1].T).astype(float) + (strong[0] & strong[1].T))
+        weights = base.probabilities
+        shift = .75 * weights * ((votes - votes.T) @ weights)
+        first = replace(base, probabilities=weights + shift, discrepancy=middle[0], tilt_available=bool(votes.any()))
+        second = replace(first, probabilities=weights - shift, discrepancy=middle[1])
+        return PreferenceReversal(base, (first, second), votes, gaps, strong_gaps, unavailable,
+                                  float(np.abs(shift).sum()))
 
 
 def join_examples(observation, request, alternatives, *, margin=None, eligible=None, progress=False, excluded_owners=()):

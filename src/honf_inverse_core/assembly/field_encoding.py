@@ -9,15 +9,10 @@ from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
+from .field_recipes import (
+    LEGACY as CONFIGURATIONS, DERIVATIVE, GEOMETRY, LIMITED, ORGANIZED, REASSIGNED, public_treatment,
+)
 from .spatial_conditions import SpatialCondition, coefficients
-
-
-ORGANIZED = "Organized_Field_Edit_Flow"
-GEOMETRY = "Geometry_Field_Edit_Flow"
-REASSIGNED = "Reassigned_Member_Field_Edit_Flow"
-LIMITED = "Limited_Response_Field_Edit_Flow"
-DERIVATIVE = "Derivative_Assisted_Field_Edit_Flow"
-CONFIGURATIONS = (ORGANIZED, GEOMETRY, REASSIGNED, LIMITED, DERIVATIVE)
 
 
 def _readonly(value, dtype=None):
@@ -505,6 +500,4 @@ def _row_features(low=0., high=0., has_low=False, has_high=False, low_closed=Fal
 
 
 def prepare_field_scene(scene, treatment=ORGANIZED, *, key=""):
-    if treatment not in CONFIGURATIONS:
-        raise ValueError(f"Unknown field edit configuration {treatment!r}")
-    return PreparedFieldScene(scene, treatment, key)
+    return PreparedFieldScene(scene, public_treatment(treatment), key)

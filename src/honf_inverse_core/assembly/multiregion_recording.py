@@ -103,6 +103,7 @@ def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=Fals
                     axis.set_yscale("log")
                 else:
                     axis.set_yscale("symlog", linthresh=0.001)
+                    axis.set_ylabel("Signed symlog", fontsize=8)
                 if len(series) > 1:
                     axis.legend(fontsize=7)
                 if len(history) == 1:

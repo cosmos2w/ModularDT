@@ -1,0 +1,47 @@
+"""Inspect competing terms on the same fixed FIT draws without updating the model."""
+
+from collections import defaultdict
+from itertools import combinations
+
+import torch
+
+
+def _term_gradients(model, losses, weights):
+    parameters = {name: value for name, value in model.named_parameters() if value.requires_grad}
+    vectors, report = {}, {}
+    for name, loss in losses.items():
+        gradients = torch.autograd.grad(loss, tuple(parameters.values()), allow_unused=True, retain_graph=True)
+        blocks = defaultdict(list)
+        for (key, parameter), grad in zip(parameters.items(), gradients, strict=True):
+            blocks[key.partition(".")[0]].append((grad if grad is not None else torch.zeros_like(parameter)).flatten())
+        grouped = {key: torch.cat(parts).double() for key, parts in blocks.items()}
+        vector = vectors[name] = torch.cat(tuple(grouped.values()))
+        norm = float(vector.norm())
+        raw = float(loss.detach())
+        report[name] = dict(raw=raw, weighted=weights[name] * raw, norm=norm,
+                            weighted_norm=weights[name] * norm,
+                            block_norms={key: float(value.norm()) for key, value in grouped.items()})
+    cosines = {}
+    for first, second in combinations(vectors, 2):
+        denom = report[first]["norm"] * report[second]["norm"]
+        cosines[f"{first}_vs_{second}"] = float(vectors[first] @ vectors[second]) / denom if denom else None
+    return dict(terms=report, cosines=cosines,
+                combined_norm=float(sum(weights[key] * vector for key, vector in vectors.items()).norm()))
+
+
+def review_field_gradients(model, data, epoch, *, objective, definitions):
+    """Separate fixed diagnostic visits from the provider's sampler and validation."""
+    weights = {item["name"]: item["weight"] for item in definitions["loss_terms"]}
+    device = next(model.parameters()).device
+    indices = list(range(min(16, data.size("monitoring"))))
+    review = {}
+    with torch.enable_grad():
+        for visit, family in enumerate(("hard_reversal", "preference")):
+            flow, pairs = data.diagnostic_batch(indices, visit=visit, device=device)
+            values = objective(model, flow, pairs, sources=len(indices), pair_diagnostics=True)
+            losses = {key: getattr(values, key) for key in weights}
+            stats = _term_gradients(model, losses, weights)
+            stats["paired_components"] = {k: float(v.detach()) for k, v in values.pair_diagnostics.items()}
+            stats["fixed_monitor_indices"] = indices
+            review[family] = stats
+    return {"fixed_fit_gradients": review}

@@ -9,6 +9,7 @@ import numpy as np
 
 from honf_inverse_core.assembly.field_encoding import DERIVATIVE, LIMITED
 from honf_inverse_core.assembly.field_flow import FieldFlow, field_model_dimensions, stack_field_conditions
+from honf_inverse_core.assembly.field_recipes import DONOR_CONTROL, field_recipe
 from honf_inverse_core.assembly.field_visits import pack_visits, visit_noise
 
 from .field_bank import FieldBank
@@ -24,10 +25,18 @@ EXPOSURE = np.dtype([
     ("probability", "<f8", (12,)), ("weight", "<f8", (12,)), ("fallback", "<i4", (2,)),
     ("paired_requests", "<i4", (2, 2)), ("pair_mass", "<f8", (2,)), ("progress", "?", (2,)),
 ])
+FOCUSED_EXPOSURE = np.dtype(EXPOSURE.descr + [
+    ("focused_orientation", "i1"), ("witness", "<i4", (2,)),
+    ("displaced_request", "<i4"), ("displaced_answer", "<i4"), ("displaced_probability", "<f8"),
+    ("displaced_weight", "<f8"), ("displaced_fallback", "?"),
+    ("displaced_paired_requests", "<i4", (2,)), ("displaced_pair_mass", "<f8"),
+    ("focused_spatial_distance", "<f8"), ("displaced_spatial_distance", "<f8"),
+    ("focused_pair_wide_probability", "<f8", (2,)), ("displaced_pair_wide_probability", "<f8", (2,)),
+])
 
 
-def _exposure(source, visit):
-    record = np.zeros((), EXPOSURE)
+def _exposure(source, visit, distances=None):
+    record = np.zeros((), EXPOSURE if distances is None else FOCUSED_EXPOSURE)
     record["source"] = source
     record["request"] = record["answer"] = record["paired_requests"] = -1
     slot = [0, 8]
@@ -45,7 +54,36 @@ def _exposure(source, visit):
         record["pair_mass"][j] = item.weight
         record["progress"][j] = item.progress
     record["fallback"] = [visit.audit.get(key, 0) for key in ("fallback", "weak_fallback")]
+    if distances is not None:
+        record["focused_orientation"] = record["witness"] = -1
+        record["displaced_request"] = record["displaced_answer"] = record["displaced_paired_requests"] = -1
+        if visit.displacement is not None:
+            _record_displacement(record, visit, distances)
     return record
+
+
+def _record_displacement(record, visit, distances):
+    displaced = visit.displacement
+    single = displaced.single
+    record["focused_orientation"] = displaced.orientation
+    record["witness"] = displaced.witness
+    record["displaced_request"] = single.request_index
+    record["displaced_answer"] = single.answer_index
+    record["displaced_probability"] = single.sampling_probability
+    record["displaced_weight"] = single.weight
+    record["displaced_fallback"] = displaced.fallback
+    # The preference stratum is the third weak single slot.
+    record["focused_spatial_distance"] = distances[record["answer"][10]]
+    record["displaced_spatial_distance"] = distances[single.answer_index]
+
+    def wide_probability(pair):
+        return pair.probabilities @ (distances[list(pair.answer_indices)] > .10)
+
+    record["focused_pair_wide_probability"] = wide_probability(next(pair for pair in visit.pairs if pair.weak))
+    if displaced.pair is not None:
+        record["displaced_paired_requests"] = displaced.pair.request_indices
+        record["displaced_pair_mass"] = displaced.pair.weight
+        record["displaced_pair_wide_probability"] = wide_probability(displaced.pair)
 
 
 def _inventory_identity(root, source_count):
@@ -66,10 +104,13 @@ def _inventory_identity(root, source_count):
 
 class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
-                 response=None, derivatives=None):
+                 response=None, derivatives=None, teaching=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
+        if teaching is not None:
+            self.input_paths["teaching"] = teaching
         self.seed, self.configuration = seed, configuration
+        self.recipe = field_recipe(configuration, teaching)
         self.normalization = json.loads(Path(normalization_path).read_text())["normalization"]
         authority = thermal_authority(r9)
         self.sources = authority.sources
@@ -91,10 +132,12 @@ class FieldTraining:
             raise ValueError("Only the derivative control has response access")
         self.bank = FieldBank(r9, self.bank_path / "capture", self.bank_path / "coverage",
                               limited=configuration == LIMITED, seed=seed, normalization=self.normalization,
-                              source_indices=self.train_indices, workers=8)
+                              source_indices=self.train_indices, workers=8, preference_focus=self.recipe.focus,
+                              neutral_preference=self.recipe.neutral)
+        self.exposure_dtype = EXPOSURE if self.recipe.focus is None else FOCUSED_EXPOSURE
         self.provider = dict(source_order=[self.sources[i]["source_id"] for i in self.train_indices],
                              monitor_sources=[self.sources[i]["source_id"] for i in self.monitor],
-                             normalization=self.normalization, exposure=EXPOSURE.descr,
+                             normalization=self.normalization, exposure=self.exposure_dtype.descr,
                              noise="original source ordinal, seed, epoch with separate measured and weak slots")
         if inventory is not None:
             inventory["observed"] = len(self.bank.children.locations)
@@ -107,6 +150,10 @@ class FieldTraining:
             self.observations[key] = obs, load_contrast(self.bank_path, key, obs)
         self.owners = max(len(s["members"]) for s in self.sources)
         self._noise = lru_cache(maxsize=2)(self._make_noise)
+        self._bridge_noise = None
+        if self.recipe.velocity:
+            from honf_inverse_core.assembly.field_visits import visit_bridge_draws
+            self._bridge_noise = lru_cache(maxsize=2)(lambda epoch: visit_bridge_draws(self.seed, epoch, len(self.sources)))
         self._binding = lru_cache(maxsize=None)(self._prepare)
         self.packet = lru_cache(maxsize=160_000)(self._packet)
 
@@ -119,7 +166,7 @@ class FieldTraining:
     def load_state_dict(self, state):
         self.bank.load_state_dict(state["sampler"])
         self.records = state["records"]
-        length = self.records * EXPOSURE.itemsize
+        length = self.records * self.exposure_dtype.itemsize
         if self.records or self.exposures.exists():
             with self.exposures.open("r+b") as stream:
                 if stream.seek(0, 2) < length:
@@ -137,8 +184,9 @@ class FieldTraining:
         if self.guidance is not None:
             from .field_flow import ThermalFieldDerivatives
             jacobian = ThermalFieldDerivatives(SourceSnapshot(source, obs), self.guidance, self.input_paths["derivatives"])
+        relation = {"relation_seed": self.seed} if self.configuration == DONOR_CONTROL else {}
         return prepare_thermal_field(SourceSnapshot(source, obs), self.normalization, contrast=gamma,
-                                     treatment=self.configuration, derivatives=jacobian)
+                                     treatment=self.configuration, derivatives=jacobian, **relation)
 
     def _packet(self, index, request_index):
         law = self.bank.power_laws(index)[request_index]
@@ -157,8 +205,18 @@ class FieldTraining:
         if not monitor:
             self.exposures.parent.mkdir(parents=True, exist_ok=True)
             with self.exposures.open("ab") as stream:
-                if stream.tell() != self.records * EXPOSURE.itemsize:
+                if stream.tell() != self.records * self.exposure_dtype.itemsize:
                     raise ValueError("Exposure append position differs from restored sampler")
-                np.asarray([_exposure(i, visit) for i, visit in visits], dtype=EXPOSURE).tofile(stream)
+                rows = [_exposure(i, visit, self.bank.weak_spatial_distances(i)) for i, visit in visits]
+                np.asarray(rows, dtype=self.exposure_dtype).tofile(stream)
             self.records += len(visits)
-        return pack_visits(visits, self.packet, *self._noise(0 if monitor else epoch), device=device)
+        return self._pack(visits, 0 if monitor else epoch, device)
+
+    def diagnostic_batch(self, indices, *, visit, device):
+        """Evaluate a recorded training draw address without consuming a visit."""
+        visits = [(self.monitor[i], self.bank.diagnostic_visit(self.monitor[i], visit)) for i in indices]
+        return self._pack(visits, visit + 1, device)
+
+    def _pack(self, visits, epoch, device):
+        args = {"bridge_draws": self._bridge_noise(epoch)} if self._bridge_noise is not None else {}
+        return pack_visits(visits, self.packet, *self._noise(epoch), device=device, **args)

@@ -8,6 +8,7 @@ import numpy as np
 from honf_inverse_core.assembly.field_encoding import (
     DERIVATIVE, ORGANIZED, FieldDerivatives, FieldObservation, FieldPaths, FieldScene, prepare_field_scene,
 )
+from honf_inverse_core.assembly.field_recipes import DONOR_CONTROL
 from honf_inverse_core.assembly.spatial_conditions import SpatialCondition
 
 from .inventory_encoding import CENTER, RANGE, SLOTS, source_arrays
@@ -67,7 +68,8 @@ class ThermalFieldBinding:
         return _realized(self.source, self.final, self.active, padded, XY[list(request.hard.required_sites)], slot)
 
 
-def prepare_thermal_field(snapshot, normalization, *, contrast=None, treatment=ORGANIZED, derivatives=None):
+def prepare_thermal_field(snapshot, normalization, *, contrast=None, treatment=ORGANIZED, derivatives=None,
+                          relation_seed=None):
     """Reuse the FP64 inventory chart without a birth slot in the learned action."""
     source, observed = snapshot.source, snapshot.observation
     if (treatment == DERIVATIVE) != (derivatives is not None):
@@ -105,7 +107,12 @@ def prepare_thermal_field(snapshot, normalization, *, contrast=None, treatment=O
         axis_reference=(reference[:count] - CENTER) / RANGE,
         contrast_heads=None if contrast is not None else normalization.get("contrast_heads", 4),
     )
-    prepared = prepare_field_scene(scene, treatment, key=source.get("capture_id", source.get("source_id", "")))
+    key = source.get("capture_id", source.get("source_id", ""))
+    if treatment == DONOR_CONTROL:
+        if relation_seed is None:
+            raise ValueError("Reassignment requires the matched model seed")
+        key = (key, int(relation_seed))
+    prepared = prepare_field_scene(scene, treatment, key=key)
     return ThermalFieldBinding(
         source, prepared, reference[:count], projector, scales, coordinate_scale, final, active, derivatives,
     )

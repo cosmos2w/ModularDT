@@ -1,4 +1,4 @@
-"""Build variable-length Round 11 Thermal training visits from the same label bank."""
+"""Bind Thermal training visits to the original measured and frozen field bank."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,8 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from honf_inverse_core.assembly.field_bank import FieldAlternative, FieldChangeMargins, FieldExampleJoin
-from honf_inverse_core.assembly.field_bank_sampling import FieldVisitSampler, sampling_questions
+from honf_inverse_core.assembly.field_bank import FieldAlternative, FieldChangeMargins, FieldExampleJoin, total_variation
+from honf_inverse_core.assembly.field_bank_sampling import (
+    FieldVisitSampler, FocusedPreference, focused_preference_groups, is_focused_visit, pair_signature,
+    sampling_questions,
+)
 
 from .field_bank_capture import child_slots, source_fields, thermal_authority
 from .field_bank_diagnostics import class_key, eligible_child, measured_panel, physical_observation
@@ -64,18 +67,24 @@ class ThermalSourceQuestions:
     measured: object
     weak: object
     inventory: dict
+    guarded_preferences: tuple[tuple[int, int], ...] = ()
+    weak_spatial_distances: np.ndarray | None = None
 
 
 class FieldBank:
     """One frozen bank, independent public requests, and class-balanced per-source visits."""
 
     def __init__(self, r9, capture, coverage, *, normalization, limited=False, seed=SEED, source_indices=None,
-                 workers=1):
+                 workers=1, preference_focus=None, neutral_preference=False):
         self.authority = authority = thermal_authority(r9)
         self.capture = Path(capture)
         self.coverage = Path(coverage)
         self.limited = bool(limited)
         self.seed = int(seed)
+        if preference_focus not in (None, "historical", "reversal") or (neutral_preference and preference_focus is None):
+            raise ValueError("Expected a historical or reversal focus before neutralizing preference draws")
+        self.preference_focus = preference_focus
+        self.neutral_preference = bool(neutral_preference)
         self.indices = tuple(range(len(authority.sources))) if source_indices is None else tuple(map(int, source_indices))
         if len(set(self.indices)) != len(self.indices) or not set(self.indices) <= set(range(len(authority.sources))):
             raise ValueError("Field training source indices must be unique members of original Forward TRAIN")
@@ -115,6 +124,7 @@ class FieldBank:
         self.measured_edges = {idx: tuple(edge for edge in authority.outgoing[idx] if edge in measured_set) for idx in parents}
         self.margins = self._make_margins()
         self._tables = {}
+        self._focused_tables = {}
         if workers > 1:
             self.prebuild(parents, workers=workers)
 
@@ -224,7 +234,45 @@ class FieldBank:
                      "eligible_weak_questions": {key: len(rows) for key, rows in weak_examples.single.items()},
                      "measured_pair_groups": {key: len(rows) for key, rows in measured_examples.paired.items()},
                      "weak_pair_groups": {key: len(rows) for key, rows in weak_examples.paired.items()}}
-        return ThermalSourceQuestions(requests, laws, measured_examples, weak_examples, inventory)
+        guarded, distances = (), None
+        if self.preference_focus is not None:
+            guarded = tuple(dict.fromkeys((left, right) for left, right in pairs["preference"]
+                                          if any(row.role == "guard" for row in requests[left].hard.rows)))
+            distances_by_slot = {row["slot"]: row["executed_spatial_distance"] for row in self.slots[ordinal]}
+            distances = np.array([distances_by_slot.get(slot, 0.) for slot in weak_slots])
+        return ThermalSourceQuestions(requests, laws, measured_examples, weak_examples, inventory, guarded, distances)
+
+    def _focused_questions(self, index, table):
+        if not table.guarded_preferences or not table.weak.single:
+            return ()
+        choices = []
+        if self.preference_focus == "historical":
+            paired = dict(item for group in table.weak.paired.get("preference", ()) for item in group)
+            singles = dict(table.weak.single.get("preference", ()))
+            for left, right in table.guarded_preferences:
+                answers = paired.get((left, right))
+                if answers is None or total_variation(*answers) < .10:
+                    continue
+                choice = FocusedPreference((left, right), pair_signature(*answers), answers,
+                                           (singles[left], singles[right]))
+                choices.append((table.laws[left], choice))
+        else:
+            source = self.sources[index]
+            weak, layouts, slots = self._weak_bank(index, source)
+            eligible = self._eligible(source, layouts)
+            if self.limited:
+                eligible = {law: mask & (slots < 16) for law, mask in eligible.items()}
+            for left, right in table.guarded_preferences:
+                law = table.laws[left]
+                reversal = weak.preference_reversal(table.requests[left], table.requests[right], eligible=eligible[law])
+                if reversal is None or reversal.total_variation < .10:
+                    continue
+                base = reversal.base
+                witness_mass = reversal.votes * np.outer(base.probabilities, base.probabilities)
+                witness = np.unravel_index(witness_mass.argmax(), witness_mass.shape)
+                signature = tuple(sorted(map(int, base.indices[list(witness)])))
+                choices.append((law, FocusedPreference((left, right), signature, reversal.answers, reversal.answers)))
+        return focused_preference_groups(choices)
 
     def prebuild(self, indices=None, *, workers=1):
         global _BUILD_BANK
@@ -258,9 +306,31 @@ class FieldBank:
     def inventory(self, index):
         return self._get(index).inventory
 
-    def visit(self, index, monitor=False):
+    def focused_preferences(self, index):
+        if self.preference_focus is None:
+            return ()
+        if index not in self._focused_tables:
+            self._focused_tables[index] = self._focused_questions(index, self._get(index))
+        return self._focused_tables[index]
+
+    def _visit(self, index, sampler, *, monitor):
         table = self._get(index)
-        return self.sampler.visit(index, table.measured, table.weak, monitor=monitor)
+        focus = ()
+        if not monitor and self.preference_focus is not None and is_focused_visit(sampler.visits[index]):
+            focus = self.focused_preferences(index)
+        return sampler.visit(index, table.measured, table.weak, monitor=monitor, focus=focus,
+                             neutral=self.neutral_preference)
+
+    def visit(self, index, monitor=False):
+        return self._visit(index, self.sampler, monitor=monitor)
+
+    def diagnostic_visit(self, index, visit):
+        sampler = FieldVisitSampler(self.seed)
+        sampler.visits[index] = visit
+        return self._visit(index, sampler, monitor=False)
+
+    def weak_spatial_distances(self, index):
+        return self._get(index).weak_spatial_distances
 
     def state_dict(self):
         return self.sampler.state_dict()

@@ -8,7 +8,8 @@ from time import perf_counter, process_time
 
 import torch
 
-from honf_inverse_core.assembly.field_fit import CONFIGURATIONS, train
+from honf_inverse_core.assembly.field_fit import train
+from honf_inverse_core.assembly.field_recipes import CONFIGURATIONS, TEACHING, field_recipe
 from honf_inverse_core.assembly.response_fit import CONFIG_PATH
 
 
@@ -18,6 +19,7 @@ def main():
     for key in ("bank", "r9", "normalization_path", "response", "derivatives"):
         parser.add_argument("--" + key.replace("_", "-"), type=Path)
     parser.add_argument("--configuration", choices=CONFIGURATIONS)
+    parser.add_argument("--teaching", choices=TEACHING, help="Matched training law for a control")
     parser.add_argument("--seed", type=int, choices=(0, 1, 2))
     parser.add_argument("--device", required=True)
     parser.add_argument("--stop-after", type=int)
@@ -31,11 +33,17 @@ def main():
     if args.resume:
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
-            if value is not None and saved[key] != value:
-                parser.error(f"Incompatible resume argument {key}: {value} vs {saved[key]}")
+            if key == "teaching" and key not in saved and value is None:
+                continue
+            if value is not None and saved.get(key) != value:
+                parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")
             recipe[key] = saved[key]
     if any(recipe[key] is None for key in ("bank", "r9", "normalization_path", "configuration", "seed")):
         parser.error("New fits require bank, r9, normalization path, configuration and seed")
+    try:
+        field_recipe(recipe["configuration"], recipe["teaching"])
+    except ValueError as error:
+        parser.error(str(error))
     assisted = recipe["configuration"] == "Derivative_Assisted_Field_Edit_Flow"
     if any((recipe[key] is not None) != assisted for key in ("response", "derivatives")):
         parser.error("Only the derivative-assisted control accepts and requires response and derivatives")
