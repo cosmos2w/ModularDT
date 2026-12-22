@@ -163,7 +163,8 @@ def _fidelity_reduce(values, batch, sources, *, measured_slots=1, weak_slots=1):
     return measured, weak
 
 
-def field_edit_objective(model, flow, pairs, *, sources, paired_velocity=False, pair_diagnostics=False):
+def field_edit_objective(model, flow, pairs, *, sources, paired_velocity=False, pair_diagnostics=False,
+                         velocity_weights=None):
     """Apply question mass once, with fixed slot denominators and a visit mean."""
     if sources < 1:
         raise ValueError("The source-balanced loss requires at least one source visit")
@@ -191,7 +192,8 @@ def field_edit_objective(model, flow, pairs, *, sources, paired_velocity=False, 
     if not (paired_velocity or pair_diagnostics):
         return FieldObjective(total, *parts, measured_discrepancy, weak_discrepancy)
     if paired_velocity:
-        for value, weight in zip((measured_velocity, weak_velocity), FIELD_VELOCITY_LOSS_WEIGHTS, strict=True):
+        weights = FIELD_VELOCITY_LOSS_WEIGHTS if velocity_weights is None else velocity_weights
+        for value, weight in zip((measured_velocity, weak_velocity), weights, strict=True):
             total = total + value * weight
     return FieldVelocityObjective(total, *parts, measured_discrepancy, weak_discrepancy,
                                   measured_velocity, weak_velocity, diagnostics)

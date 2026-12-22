@@ -63,3 +63,14 @@ def test_gradient_diagnostics_preserve_training_gradients_and_missing_directions
     assert result["cosines"]["first_vs_null"] is None
     assert result["combined_norm"] == .5
     assert torch.equal(original, model.weight.grad) and model.bias.grad is None
+
+
+def test_replay_terms_and_weights_are_explicit_and_opt_in():
+    with pytest.raises(ValueError, match="paired velocity"):
+        definitions(replay="joint")
+    with pytest.raises(ValueError, match="weight"):
+        definitions(velocity=True, weak_velocity_weight=float("nan"))
+    replay = definitions(velocity=True, focused=True, weak_velocity_weight=1., replay="interleaved")
+    assert replay["total_accumulation_order"][-3:] == ["weak_velocity", "replay_flow", "replay_velocity"]
+    assert [entry["weight"] for entry in replay["loss_terms"][-3:]] == [1., 1., 1.]
+    assert "preference_replay" not in definitions(velocity=True)

@@ -104,7 +104,8 @@ def _inventory_identity(root, source_count):
 
 class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
-                 response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None):
+                 response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None,
+                 preference_replay=None, weak_velocity_weight=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -118,6 +119,10 @@ class FieldTraining:
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        if preference_replay is not None:
+            self.input_paths["preference_replay"] = preference_replay
+        if weak_velocity_weight is not None:
+            self.input_paths["weak_velocity_weight"] = weak_velocity_weight
         self._bridge_schedule = None
         if self.recipe.bridge_time_schedule is not None:
             self.input_paths["bridge_time_schedule"] = self.recipe.bridge_time_schedule
@@ -233,6 +238,11 @@ class FieldTraining:
                 np.asarray(rows, dtype=self.exposure_dtype).tofile(stream)
             self.records += len(visits)
         return self._pack(visits, 0 if monitor else epoch, device, training=not monitor)
+
+    def replay_examples(self, split):
+        sources = self.train_indices if split == "training" else self.monitor
+        for source in sources:
+            yield from self.bank.preference_examples(source)
 
     def diagnostic_batch(self, indices, *, visit, device):
         """Evaluate a fixed visit address using the historical bridge times."""

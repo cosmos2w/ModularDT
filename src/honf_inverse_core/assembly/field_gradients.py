@@ -29,9 +29,11 @@ def _term_gradients(model, losses, weights):
                 combined_norm=float(sum(weights[key] * vector for key, vector in vectors.items()).norm()))
 
 
-def review_field_gradients(model, data, epoch, *, objective, definitions):
+def review_field_gradients(model, data, epoch, *, objective, definitions, replay=None):
     """Separate fixed diagnostic visits from the provider's sampler and validation."""
     weights = {item["name"]: item["weight"] for item in definitions["loss_terms"]}
+    from .field_replay import REPLAY_TERMS
+
     device = next(model.parameters()).device
     indices = list(range(min(16, data.size("monitoring"))))
     review = {}
@@ -39,9 +41,16 @@ def review_field_gradients(model, data, epoch, *, objective, definitions):
         for visit, family in enumerate(("hard_reversal", "preference")):
             flow, pairs = data.diagnostic_batch(indices, visit=visit, device=device)
             values = objective(model, flow, pairs, sources=len(indices), pair_diagnostics=True)
-            losses = {key: getattr(values, key) for key in weights}
+            losses = {key: getattr(values, key) for key in weights if key not in REPLAY_TERMS}
+            if replay is not None:
+                group = next(i for i, item in enumerate(replay.batches) if item is not None)
+                count, terms = replay.calculate(model, group, epoch, monitor=True)
+                losses.update(zip(REPLAY_TERMS, terms, strict=True))
             stats = _term_gradients(model, losses, weights)
             stats["paired_components"] = {k: float(v.detach()) for k, v in values.pair_diagnostics.items()}
             stats["fixed_monitor_indices"] = indices
+            if replay is not None:
+                stats["fixed_replay_batch"] = group
+                stats["fixed_replay_questions"] = count
             review[family] = stats
     return {"fixed_fit_gradients": review}

@@ -228,3 +228,61 @@ def test_same_state_velocity_reuses_encoding_and_preserves_neutral_denominator(m
     gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
     assert all(torch.isfinite(gradient).all() for gradient in gradients)
     assert any(torch.count_nonzero(gradient) for gradient in gradients)
+
+
+def test_replay_uses_fixed_private_noise_and_confidence_once():
+    from honf_inverse_core.assembly.field_replay import PreferenceReplay, replay_batch, replay_loss
+
+    packets, _, pair = _fixture()
+    examples = [(5, FieldVisit((), (pair,), {}))] * 3
+    lesson = PreferenceReplay(examples, lambda _, key: packets[key], seed=0, device="cpu", batches=2)
+    assert lesson.size == 3
+    offset, batch = lesson.batches[1]
+    model = FieldFlow.from_conditions(batch.conditions)
+    state = torch.get_rng_state()
+
+    def draws(epoch, monitor=False):
+        return replay_batch(batch, seed=0, epoch=epoch, index=1, offset=offset, monitor=monitor)
+
+    comparison, uniforms, times = draws(10)
+    assert torch.equal(state, torch.get_rng_state())
+    assert torch.equal(draws(10)[0].noise, comparison.noise)
+    assert not torch.equal(draws(11)[0].noise, comparison.noise)
+    assert torch.equal(draws(10, True)[0].noise, draws(76, True)[0].noise)
+    assert {draws(epoch)[0].bridge.time[0].item() for epoch in range(1, 4)} == {0., .125, .25}
+    flow, velocity = replay_loss(model, comparison, uniforms, times)
+    full = replace(comparison, weight=torch.ones_like(comparison.weight))
+    strong_flow, strong_velocity = replay_loss(model, full, uniforms, times)
+    torch.testing.assert_close(flow, strong_flow / 2)
+    torch.testing.assert_close(velocity, strong_velocity / 2)
+    target = np.stack([pair.actions[0], pair.actions[1]])
+    chosen = (uniforms.numpy() >= pair.probabilities[None, :, :1]).astype(int)
+    terminal = torch.as_tensor(target[chosen], dtype=torch.float32).flatten(0, 1)
+    origin = comparison.noise.repeat_interleave(2, 0)
+    time = times.repeat_interleave(2, 0)
+    v = terminal - origin
+    pred = model.velocity(model.encode(comparison.conditions), origin + time[..., None, None] * v, time)
+    torch.testing.assert_close(strong_flow, (pred - v).square().mean())
+    (flow + velocity).backward()
+    assert any(p.grad is not None and p.grad.norm() > 0 for p in model.parameters())
+
+
+def test_neutral_replay_retains_teacher_state_and_removes_direction():
+    from honf_inverse_core.assembly.field_replay import PreferenceReplay, replay_batch
+
+    packets, _, pair = _fixture()
+    distribution = np.broadcast_to(pair.probabilities.mean(0), pair.probabilities.shape).copy()
+    neutral = replace(pair, probabilities=distribution, oriented_probabilities=pair.probabilities)
+
+    def target(item):
+        samples = [(0, FieldVisit((), (item,), {}))]
+        lesson = PreferenceReplay(samples, lambda _, key: packets[key], seed=0, device="cpu", batches=1)
+        batch, _, _ = replay_batch(lesson.batches[0][1], seed=0, epoch=3, index=0, offset=0, monitor=False)
+        return bridge_targets(batch.conditions["projector"][::2], batch.conditions["rank"][::2],
+                              batch.actions, batch.probabilities, batch.noise, batch.bridge)
+
+    oriented, pooled = target(pair), target(neutral)
+    assert torch.equal(oriented.state, pooled.state)
+    assert torch.equal(oriented.oriented_energy, pooled.oriented_energy)
+    assert torch.equal(oriented.overlap, pooled.overlap)
+    assert not pooled.difference.any() and oriented.difference.any()

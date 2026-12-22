@@ -313,6 +313,12 @@ class FieldBank:
             self._focused_tables[index] = self._focused_questions(index, self._get(index))
         return self._focused_tables[index]
 
+    def preference_examples(self, index):
+        from honf_inverse_core.assembly.field_replay import focused_examples
+
+        return focused_examples(index, self._get(index).weak, self.focused_preferences(index),
+                                neutral=self.neutral_preference)
+
     def _visit(self, index, sampler, *, monitor):
         table = self._get(index)
         focus = ()

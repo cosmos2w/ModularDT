@@ -22,6 +22,9 @@ def main():
     parser.add_argument("--teaching", choices=TEACHING, help="Matched training law for a control")
     parser.add_argument("--bridge-time-schedule", choices=(QUESTION_VISIT_BRIDGE_TIME,),
                         help="Rotate the bridge time on successive visits to each paired question")
+    parser.add_argument("--preference-replay", choices=("joint", "interleaved"),
+                        help="Add balanced paired draws to each source batch or update separately after it")
+    parser.add_argument("--weak-velocity-weight", type=float, help="Override the outer weak velocity coefficient")
     parser.add_argument("--seed", type=int, choices=(0, 1, 2))
     parser.add_argument("--device", required=True)
     parser.add_argument("--stop-after", type=int)
@@ -35,7 +38,8 @@ def main():
     if args.resume:
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
-            if key in ("teaching", "receiver_values", "bridge_time_schedule") and key not in saved and value is None:
+            if key in ("teaching", "receiver_values", "bridge_time_schedule", "weak_velocity_weight",
+                       "preference_replay") and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")
@@ -43,7 +47,9 @@ def main():
     if any(recipe[key] is None for key in ("bank", "r9", "normalization_path", "configuration", "seed")):
         parser.error("New fits require bank, r9, normalization path, configuration and seed")
     try:
-        field_recipe(recipe["configuration"], recipe["teaching"], bridge_time_schedule=recipe["bridge_time_schedule"])
+        law = field_recipe(recipe["configuration"], recipe["teaching"], bridge_time_schedule=recipe["bridge_time_schedule"])
+        if (recipe["weak_velocity_weight"] is not None or recipe["preference_replay"]) and not law.velocity:
+            parser.error("Conditional replay and velocity weights require paired velocity")
     except ValueError as error:
         parser.error(str(error))
     assisted = recipe["configuration"] == "Derivative_Assisted_Field_Edit_Flow"
