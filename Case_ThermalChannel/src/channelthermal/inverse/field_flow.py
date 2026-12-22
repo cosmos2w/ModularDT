@@ -69,7 +69,7 @@ class ThermalFieldBinding:
 
 
 def prepare_thermal_field(snapshot, normalization, *, contrast=None, treatment=ORGANIZED, derivatives=None,
-                          relation_seed=None):
+                          relation_seed=None, projected_values=None):
     """Reuse the FP64 inventory chart without a birth slot in the learned action."""
     source, observed = snapshot.source, snapshot.observation
     if (treatment == DERIVATIVE) != (derivatives is not None):
@@ -95,7 +95,7 @@ def prepare_thermal_field(snapshot, normalization, *, contrast=None, treatment=O
         # Positive measures define the receiver mean, not the available receivers.
         contrast_valid = np.full(contrast.shape[:2], bool(len(positive_measure)))
     paths = FieldPaths(observed.indices, observed.coefficients, contrast, contrast_valid,
-                       environment_donors=observed.environment_positions)
+                       environment_donors=observed.environment_positions, projected_values=projected_values)
     scales = coordinate_scale[:count]
     scene = FieldScene(
         observation, inputs["members"][:count, :-1], members[:, :2], active[:count], scales, projector,

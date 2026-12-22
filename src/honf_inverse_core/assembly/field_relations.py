@@ -44,3 +44,31 @@ def check_message(prepared, query, message, contrast, reads, anchors, read_index
     result = linear(accumulated, state.output_weight).reshape_as(message)
     torch.testing.assert_close(result, message, rtol=2e-5, atol=2e-6)
     return (result - message).abs().amax()
+
+
+@torch.no_grad()
+def projected_donor_values(prepared):
+    """Retain the output of each native value head before receiver weighting."""
+    state = prepared.receiver_specific_message
+    values = state.donor_values.detach()
+    weight = state.output_weight.detach()
+    if values.ndim != 4 or weight.ndim != 2 or weight.shape[1] != values.shape[-2] * values.shape[-1]:
+        raise ValueError("Native donor value heads and output projection disagree")
+    blocks = weight.reshape(weight.shape[0], *values.shape[-2:])
+    return torch.einsum("bmhd,ohd->bmho", values, blocks)
+
+
+@torch.no_grad()
+def check_projected_message(query, message, contrast, projected, reads, anchors, read_index,
+                            donor_slot, original, is_module, coefficient, union_index, coalesced):
+    """Reconstruct the native addition from the exact detached values offered to the inverse."""
+    read = read_index[is_module]
+    batch, row, _ = reads[read].unbind(-1)
+    receiver, donor = anchors[read], donor_slot[is_module]
+    scales = contrast[batch, receiver, donor] * coefficient[is_module, None]
+    values = (scales[..., None] * projected[batch, donor]).sum(-2)
+    flat = values.new_zeros(query.batch_size * query.num_queries, values.size(-1))
+    flat.index_add_(0, batch * query.num_queries + row, values)
+    restored = flat.reshape_as(message)
+    torch.testing.assert_close(restored, message, rtol=2e-5, atol=2e-6)
+    return (restored - message).abs().amax()

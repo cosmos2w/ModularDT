@@ -71,3 +71,52 @@ def load_contrast(root, source_id, observation):
     if gamma.shape[:2] != (len(observation.environment_ids), len(observation.module_numeric_ids)):
         raise ValueError("Receiver contrast dimensions differ from the captured scene")
     return gamma
+
+
+class _ProjectedCapture(_ContrastCapture):
+    """Retain one value per donor and head. Queries only verify the reconstruction."""
+
+    def observe_receiver_message(self, prepared, query, message, *edges):
+        from honf_inverse_core.assembly.field_relations import check_projected_message, projected_donor_values
+
+        if self.contrast is None:
+            self.projected = projected_donor_values(prepared)
+            self.projected_errors = []
+        super().observe_receiver_message(prepared, query, message, *edges)
+        error = check_projected_message(query, message, self.contrast, self.projected, *edges)
+        self.projected_errors.append(error)
+
+    def readout(self, observations):
+        values = self.projected.cpu().numpy()
+        error = max(map(float, self.projected_errors))
+        return [(replace(obs, audit=dict(obs.audit, projected_message_max_abs_error=error)), gamma,
+                 value[:len(obs.module_numeric_ids)].copy())
+                for (obs, gamma), value in zip(super().readout(observations), values, strict=True)]
+
+
+class ProjectedValueReader(ContrastReader):
+    """Read native fields, applied path contrasts and detached module values together."""
+
+    capture_type = _ProjectedCapture
+
+
+def save_projected_values(root, source_id, observation, values):
+    folder = Path(root) / "projected_values"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / (source_id + ".npz")
+    if path.exists():
+        raise FileExistsError(path)
+    with path.with_suffix(".tmp").open("xb") as stream:
+        np.savez(stream, values=values, **_identity(observation))
+    path.with_suffix(".tmp").replace(path)
+
+
+def load_projected_values(root, source_id, observation):
+    with np.load(Path(root) / "projected_values" / (source_id + ".npz"), allow_pickle=False) as data:
+        for key, expected in _identity(observation).items():
+            if not np.array_equal(expected, data[key]):
+                raise ValueError(f"Projected values differ in {key} for {source_id}")
+        values = data["values"]
+    if values.ndim != 3 or values.shape[0] != len(observation.module_numeric_ids) or not np.isfinite(values).all():
+        raise ValueError("Invalid projected donor values")
+    return values

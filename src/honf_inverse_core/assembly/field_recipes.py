@@ -15,18 +15,19 @@ REVERSAL = "Reversal_Weighted_Field_Flow"
 VELOCITY = "Paired_Velocity_Field_Flow"
 TEACHING = (FOCUSED, REVERSAL, VELOCITY)
 
+SIGNED = "Signed_Receiver_Field_Flow"
 NEUTRAL = "Neutral_Weak_Preference_Control"
 GEOMETRY_CONTROL = "Geometry_Organization_Control"
 DONOR_CONTROL = "Reassigned_Donor_Control"
 CONTROLS = (NEUTRAL, GEOMETRY_CONTROL, DONOR_CONTROL)
-CONFIGURATIONS = LEGACY + TEACHING + CONTROLS
+CONFIGURATIONS = LEGACY + TEACHING + (SIGNED,) + CONTROLS
 
 
 def public_treatment(configuration):
     """Supervision labels affect neither the condition packet nor the decoder."""
     if configuration in LEGACY:
         return configuration
-    if configuration in TEACHING or configuration == NEUTRAL:
+    if configuration in TEACHING or configuration in (NEUTRAL, SIGNED):
         return ORGANIZED
     if configuration == GEOMETRY_CONTROL:
         return GEOMETRY
@@ -44,9 +45,9 @@ class FieldRecipe:
 
 def field_recipe(configuration, teaching=None):
     """Controls must explicitly identify the matched teaching law on disk."""
-    if configuration in CONTROLS:
+    if configuration in CONTROLS or configuration == SIGNED:
         if teaching not in TEACHING:
-            raise ValueError("A matched control requires the selected teaching configuration")
+            raise ValueError("Specify the selected teaching configuration")
     elif teaching is not None:
         raise ValueError("Unexpected teaching override on a standalone recipe")
     elif configuration in LEGACY:

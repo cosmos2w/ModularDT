@@ -14,10 +14,12 @@ __all__ = ["FieldFlow", "field_model_dimensions", "integrate_field_flow", "stack
 
 
 def field_model_dimensions(batch, *, width=96, heads=4):
+    extra = ({"receiver_value_dim": batch["projected_values"].shape[-1]}
+             if "projected_values" in batch else {})
     return dict(member_dim=batch["members"].shape[-1], context_dim=batch["context"].shape[-1],
                 query_dim=batch["member_positions"].shape[-1], axes=batch["free"].shape[-1],
                 row_dim=batch["rows"].shape[-1], atom_dim=batch["atoms"].shape[-1],
-                contrast_dim=batch["edge_gamma"].shape[-1], width=width, heads=heads)
+                contrast_dim=batch["edge_gamma"].shape[-1], width=width, heads=heads, **extra)
 
 
 class FieldFlowContext(NamedTuple):
@@ -34,6 +36,7 @@ class FieldFlowContext(NamedTuple):
     reference: torch.Tensor
     free: torch.Tensor
     projector: torch.Tensor
+    signed_axes: torch.Tensor | None = None
 
 
 def _described(summed):
@@ -49,7 +52,7 @@ class FieldFlow(nn.Module):
     """One network for all requests within a physical binding and control."""
 
     def __init__(self, member_dim, context_dim, query_dim, axes, row_dim, atom_dim,
-                 contrast_dim, width=96, heads=4):
+                 contrast_dim, width=96, heads=4, receiver_value_dim=None):
         super().__init__()
         path = self.path_width = width // 4
         self.query_dim = query_dim
@@ -85,6 +88,10 @@ class FieldFlow(nn.Module):
         self.motion_exchange = Exchange(width, heads)
         self.motion_axis = nn.Linear(width, path)
         self.velocity_head = mlp(2 * path, path, 2)
+        self.signed_receiver = None
+        if receiver_value_dim is not None:
+            from .field_signed_receiver import SignedReceiver
+            self.signed_receiver = SignedReceiver(receiver_value_dim, contrast_dim, width, query_dim, axes, path)
 
     @classmethod
     def from_conditions(cls, batch, *, width=96, heads=4):
@@ -176,9 +183,14 @@ class FieldFlow(nn.Module):
         displacement = batch["member_positions"][:, :, None] - batch["member_positions"][:, None, :]
         distance = displacement.square().sum(-1)
         geometry = _normalized_mass(torch.exp(-distance) * batch["member_valid"][:, None])
+        signed_axes = None
+        if self.signed_receiver is not None:
+            if "projected_values" not in batch:
+                raise ValueError("Signed receiver requires projected values or an explicit unavailable chart")
+            signed_axes = self.signed_receiver(batch, atoms, members)
         return FieldFlowContext(members, batch["member_valid"], axis_state, detail, weight,
                                 to_receiver, to_member, own_weight, geometry, direction,
-                                batch["axis_reference"], free, batch["projector"])
+                                batch["axis_reference"], free, batch["projector"], signed_axes)
 
     def velocity(self, context, state, time):
         """Share each noisy member's motion with the receivers it actually supports."""
@@ -209,6 +221,8 @@ class FieldFlow(nn.Module):
         token_mask = context.member_valid[:, None].expand(-1, draws, -1)
         exchanged = self.motion_exchange(tokens.flatten(0, 1), token_mask.flatten(0, 1)).reshape_as(tokens)
         linked = self.motion_axis(exchanged)[..., None, :].expand_as(axes)
+        if self.signed_receiver is not None:
+            linked = linked + self.signed_receiver.motion(context.signed_axes, state, tau)
         velocity, gate = self.velocity_head(torch.cat((axes, linked), -1)).unbind(-1)
         velocity = project(context.projector, (velocity + gate.sigmoid() * context.direction[:, None]) * free)
         return velocity[:, 0] if single else velocity

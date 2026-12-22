@@ -216,3 +216,66 @@ def test_source_balanced_loss_and_contrast_gradient(scene, requests):
     torch.testing.assert_close(result.measured_flow, changed.measured_flow / 3)
     torch.testing.assert_close(result.weak_flow, .25 * changed.weak_flow / 3)
     torch.testing.assert_close(result.weak_pair, .15 * changed.weak_pair / 3)
+
+
+def test_signed_message_addition_starts_at_identity_and_preserves_permissions(scene, requests):
+    from honf_inverse_core.assembly.field_recipes import SIGNED
+
+    values = np.random.default_rng(12).normal(size=(3, 3, 7)).astype("f")
+    extended = replace(scene, paths=replace(scene.paths, projected_values=values))
+    aligned = prepare_field_scene(extended, SIGNED)
+    plain = prepare_field_scene(scene)
+    signed = stack_field_conditions([aligned.pack(request) for request in requests])
+    historical = stack_field_conditions([plain.pack(request) for request in requests])
+    torch.manual_seed(43)
+    original = FieldFlow.from_conditions(historical, width=32)
+    torch.manual_seed(43)
+    current = FieldFlow.from_conditions(signed, width=32)
+    assert all(torch.equal(t, current.state_dict()[k]) for k, t in original.state_dict().items())
+    noise = torch.randn(2, 3, 2).expand(2, 2, 3, 2).contiguous()
+    assert torch.equal(integrate_field_flow(original, historical, noise), integrate_field_flow(current, signed, noise))
+    with pytest.raises(ValueError, match="projected values"):
+        current.encode(historical)
+    with torch.no_grad():
+        current.signed_receiver.output.weight.normal_()
+    sample = integrate_field_flow(current, signed, noise)
+    assert not torch.any(sample[:, :, 0, 1])
+    torch.testing.assert_close(sample[..., 0].sum(-1), torch.zeros(2, 2), atol=3.e-6, rtol=0.)
+    sample.square().mean().backward()
+    assert current.signed_receiver.value.weight.grad.abs().sum() > 0
+    assert current.signed_receiver.noisy.weight.grad.abs().sum() > 0
+    geometry = prepare_field_scene(extended, GEOMETRY)
+    assert not geometry.projected_values.any() and not geometry.contrast_valid.any()
+    reassigned = prepare_field_scene(extended, REASSIGNED, key=("example", 1))
+    assert not np.array_equal(aligned.projected_values, reassigned.projected_values)
+    for index, value in enumerate(reassigned.projected_values):
+        source, = np.flatnonzero((values == value).all((1, 2)))
+        np.testing.assert_array_equal(reassigned.contrast[:, index], aligned.contrast[:, source])
+    updated = replace(extended, paths=replace(extended.paths, projected_values=2*values))
+    changed = stack_field_conditions([prepare_field_scene(updated).pack(request) for request in requests])
+    assert (integrate_field_flow(current, changed, noise) - sample).abs().max() > 1.e-7
+    perm = np.array([2, 0, 1])
+    rotated = _permuted(extended, perm, np.array([1, 2, 3, 0]))
+    rotated = replace(rotated, paths=replace(rotated.paths, projected_values=values[perm]))
+    rotated_batch = stack_field_conditions([prepare_field_scene(rotated).pack(request) for request in requests])
+    torch.testing.assert_close(integrate_field_flow(current, rotated_batch, noise[:, :, perm]),
+                               sample[:, :, perm], atol=3e-6, rtol=1e-5)
+
+
+def test_projected_head_values_reconstruct_each_native_message():
+    from types import SimpleNamespace
+    from honf_inverse_core.assembly.field_relations import projected_donor_values, check_projected_message
+
+    values = torch.randn(1, 2, 3, 4, requires_grad=True)
+    weight = torch.randn(7, 12, requires_grad=True)
+    prepared = SimpleNamespace(receiver_specific_message=SimpleNamespace(donor_values=values, output_weight=weight))
+    projected = projected_donor_values(prepared)
+    assert not projected.requires_grad and projected.shape == (1, 2, 3, 7)
+    contrast = torch.randn(1, 2, 2, 3)
+    edge = torch.tensor([.3, .7])
+    native = torch.nn.functional.linear((values[0] * contrast[0, [0, 1], [1, 0]].flip(0)[:, :, None]
+                                         * edge.flip(0)[:, None, None]).sum(0).flatten(), weight)
+    check_projected_message(SimpleNamespace(batch_size=1, num_queries=1), native[None, None],
+                            contrast, projected, torch.zeros(2, 3, dtype=torch.long), torch.arange(2),
+                            torch.arange(2), torch.tensor([1, 0]), None, torch.ones(2, dtype=torch.bool),
+                            edge, None, None)

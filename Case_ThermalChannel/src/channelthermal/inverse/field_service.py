@@ -28,7 +28,7 @@ class FieldGenerator:
 
     @torch.no_grad()
     def draw(self, snapshot, request, contrast, *, seed, count=8, first_slot=0, trace=True,
-             derivatives=None, intervention=None):
+             derivatives=None, intervention=None, projected_values=None):
         if count < 1 or first_slot < 0:
             raise ValueError("Expected a positive sample count and nonnegative slot")
         if (self.configuration == DERIVATIVE) != (derivatives is not None):
@@ -37,7 +37,7 @@ class FieldGenerator:
         device = next(self.model.parameters()).device
         binding = prepare_thermal_field(snapshot, self.normalization, contrast=contrast,
                                         treatment=intervention or self.configuration, derivatives=derivatives,
-                                        relation_seed=self.seed)
+                                        relation_seed=self.seed, projected_values=projected_values)
         batch = stack_field_conditions([binding.pack(request)], device)
         _, noise = matched_inputs(source, seed, count, first_slot, device)
         result = integrate_field_flow(self.model, batch, noise[None, :, :len(source["members"])], return_trace=trace)

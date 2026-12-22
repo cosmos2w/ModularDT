@@ -9,13 +9,13 @@ import numpy as np
 
 from honf_inverse_core.assembly.field_encoding import DERIVATIVE, LIMITED
 from honf_inverse_core.assembly.field_flow import FieldFlow, field_model_dimensions, stack_field_conditions
-from honf_inverse_core.assembly.field_recipes import DONOR_CONTROL, field_recipe
+from honf_inverse_core.assembly.field_recipes import CONTROLS, DONOR_CONTROL, SIGNED, field_recipe
 from honf_inverse_core.assembly.field_visits import pack_visits, visit_noise
 
 from .field_bank import FieldBank
 from .field_bank_capture import PER_SOURCE_LIMIT, child_slots, thermal_authority
 from .field_flow import prepare_thermal_field
-from .field_reader import load_contrast
+from .field_reader import load_contrast, load_projected_values
 from .inventory_encoding import SourceSnapshot
 from .spatial_population import policy_source
 from .spatial_reader import SpatialCapture
@@ -104,11 +104,18 @@ def _inventory_identity(root, source_count):
 
 class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
-                 response=None, derivatives=None, teaching=None):
+                 response=None, derivatives=None, teaching=None, receiver_values=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
             self.input_paths["teaching"] = teaching
+        if configuration == SIGNED and receiver_values is None:
+            raise ValueError("Signed receiver fitting requires detached values from the frozen parent")
+        if receiver_values is not None:
+            if configuration not in (*CONTROLS, SIGNED):
+                raise ValueError("Only a signed receiver or its matched controls can use projected values")
+            self.input_paths["receiver_values"] = str(receiver_values)
+        self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching)
         self.normalization = json.loads(Path(normalization_path).read_text())["normalization"]
@@ -148,6 +155,8 @@ class FieldTraining:
         for key in sorted((self.sources[i]["capture_id"] for i in self.train_indices), key=self.capture.locations.__getitem__):
             obs = self.capture[key]
             self.observations[key] = obs, load_contrast(self.bank_path, key, obs)
+            if receiver_values is not None:
+                self.projected_values[key] = load_projected_values(receiver_values, key, obs)
         self.owners = max(len(s["members"]) for s in self.sources)
         self._noise = lru_cache(maxsize=2)(self._make_noise)
         self._bridge_noise = None
@@ -186,7 +195,8 @@ class FieldTraining:
             jacobian = ThermalFieldDerivatives(SourceSnapshot(source, obs), self.guidance, self.input_paths["derivatives"])
         relation = {"relation_seed": self.seed} if self.configuration == DONOR_CONTROL else {}
         return prepare_thermal_field(SourceSnapshot(source, obs), self.normalization, contrast=gamma,
-                                     treatment=self.configuration, derivatives=jacobian, **relation)
+                                     treatment=self.configuration, derivatives=jacobian,
+                                     projected_values=self.projected_values.get(source["capture_id"]), **relation)
 
     def _packet(self, index, request_index):
         law = self.bank.power_laws(index)[request_index]

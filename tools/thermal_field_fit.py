@@ -16,7 +16,7 @@ from honf_inverse_core.assembly.response_fit import CONFIG_PATH
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    for key in ("bank", "r9", "normalization_path", "response", "derivatives"):
+    for key in ("bank", "r9", "normalization_path", "response", "derivatives", "receiver_values"):
         parser.add_argument("--" + key.replace("_", "-"), type=Path)
     parser.add_argument("--configuration", choices=CONFIGURATIONS)
     parser.add_argument("--teaching", choices=TEACHING, help="Matched training law for a control")
@@ -33,7 +33,7 @@ def main():
     if args.resume:
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
-            if key == "teaching" and key not in saved and value is None:
+            if key in ("teaching", "receiver_values") and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")

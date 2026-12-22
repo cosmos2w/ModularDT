@@ -31,6 +31,10 @@ def stack_field_conditions(packets, device="cpu", *, owners=None):
 
     arrays = {name: source_arrays(name, owners)
               for name in ("members", "member_positions", "free", "axis_reference")}
+    if any(source.projected_values is not None for source in sources):
+        if any(source.projected_values is None for source in sources):
+            raise ValueError("Each scene in a signed receiver batch requires an explicit value chart")
+        arrays["projected_values"] = source_arrays("projected_values", owners)
     arrays.update(
         receiving=source_arrays("receiving", receivers),
         environment=source_arrays("environment", environment),
@@ -87,6 +91,15 @@ def stack_field_conditions(packets, device="cpu", *, owners=None):
         arrays[f"{name}_order"] = np.argsort(index, kind="stable")
         arrays[f"{name}_lengths"] = np.bincount(index, minlength=size)
     module = ~role
+    if "projected_values" in arrays:
+        # Preserve the two coefficient sides under each receiver and donor.
+        for label, keys, size in (("receiver", (read * receivers + receiver) * 2 + side,
+                                   batch * row_count * receivers * 2),
+                                  ("member", (read * owners + donor) * 2 + side,
+                                   batch * row_count * owners * 2)):
+            indices = keys[module]
+            arrays["signed_" + label + "_order"] = np.argsort(indices, kind="stable")
+            arrays["signed_" + label + "_lengths"] = np.bincount(indices, minlength=size)
     incident_key = ((read[module] * receivers + receiver[module]) * owners + donor[module]) * 2 + side[module]
     arrays.update(edge_index=edge, edge_gamma=np.concatenate(edge_gamma), edge_live=np.concatenate(edge_live),
                   edge_mass=np.concatenate(edge_mass), module_edges=np.flatnonzero(module),

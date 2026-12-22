@@ -110,6 +110,7 @@ class FieldPaths:
     contrasts: np.ndarray | None = None
     contrast_valid: np.ndarray | None = None
     environment_donors: np.ndarray | None = None
+    projected_values: np.ndarray | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,8 +205,14 @@ def _source_paths(scene, positions, members, receivers, free, owners, treatment,
         if np.ndim(native_donors) != 2 or np.shape(native_donors)[-1] != dimensions:
             raise ValueError("Expected environment donor coordinates in the observation frame")
         environment = (np.asarray(native_donors) - scene.position_origin) / scene.position_scale
+    projected = None if paths is None else paths.projected_values
+    if projected is not None:
+        projected = _readonly(projected, np.float32)
+        if (projected.ndim != 3 or projected.shape[:2] != (n_members, n_heads)
+                or projected.shape[-1] < 1 or not np.isfinite(projected).all() or paths.contrasts is None):
+            raise ValueError("Projected donor values require aligned native contrasts, members and heads")
     if treatment == GEOMETRY:
-        return environment, contrast, valid, None
+        return environment, contrast, valid, None, None if projected is None else np.zeros_like(projected)
     if paths is None:
         raise ValueError("Applied paths are unavailable. Select the geometry configuration explicitly")
     native = np.asarray(paths.indices)
@@ -232,10 +239,12 @@ def _source_paths(scene, positions, members, receivers, free, owners, treatment,
         donor = np.r_[permutation, np.arange(n_members, donors)][donor]
         inverse = np.argsort(permutation)
         contrast, valid = contrast[:, inverse], valid[:, inverse]
+        if projected is not None:
+            projected = projected[inverse]
     matrix = csr_matrix((weights, (site, receiver * donors + donor)),
                         shape=(len(positions), len(receivers) * donors))
     matrix.eliminate_zeros()
-    return environment, contrast, valid, matrix
+    return environment, contrast, valid, matrix, projected
 
 
 class PreparedFieldScene:
@@ -306,7 +315,7 @@ class PreparedFieldScene:
                              available_measure / total].astype("f")
         resolved = _source_paths(scene, self.position, self.member_positions, self.receivers,
                                  self.free, owner_classes, treatment, key)
-        environment, self.contrast, self.contrast_valid, self.paths = resolved
+        environment, self.contrast, self.contrast_valid, self.paths, self.projected_values = resolved
         self.environment = np.asarray(environment, dtype=np.float32)
         if not np.isfinite(self.environment).all():
             raise ValueError("Expected finite environment donor coordinates")
