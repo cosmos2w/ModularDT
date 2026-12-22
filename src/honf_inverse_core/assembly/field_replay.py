@@ -8,7 +8,7 @@ import torch
 from .field_bank_sampling import FieldVisit, _paired_example
 from .field_objective import _paired_velocity
 from .field_visits import BRIDGE_TIMES, pack_visits
-from .joint_network import project
+from .joint_network import FLOW_EVALUATIONS, project
 
 
 REPLAY_TERMS = ("replay_flow", "replay_velocity")
@@ -54,19 +54,48 @@ def replay_batch(batch, *, seed, epoch, index, offset, monitor):
             uniform(n, 2, REPLAY_DRAWS), uniform(n, REPLAY_DRAWS))
 
 
-def replay_loss(model, batch, uniforms, time):
+@torch.no_grad()
+def analytic_path_targets(projector, actions, probabilities, origin, time):
+    """Assign one Euler step per draw on each private posterior-mean trajectory."""
+    if time.shape[1] != FLOW_EVALUATIONS:
+        raise ValueError("Analytic replay requires one matched draw per flow evaluation")
+    # Permute the eight integration times with the same private keys for both signs.
+    steps = time.argsort(dim=1, stable=True).repeat_interleave(2, dim=0)
+    projected = projector.repeat_interleave(2, dim=0)
+    support = actions.flatten(-2).repeat_interleave(2, dim=0)
+    log_probability = probabilities.flatten(0, 1).log()[:, None]
+    current = origin
+    state = torch.zeros_like(origin)
+    target = torch.zeros_like(origin)
+    for index in range(FLOW_EVALUATIONS):
+        tau = index / FLOW_EVALUATIONS
+        difference = current.flatten(-2)[:, :, None] - tau * support[:, None]
+        posterior = (log_probability - .5 * (difference / (1. - tau)).square().sum(-1)).softmax(-1)
+        velocity = ((posterior @ support).reshape_as(current) - current) / (1. - tau)
+        active = (steps == index)[..., None, None]
+        state = torch.where(active, current, state)
+        target = torch.where(active, velocity, target)
+        current = project(projected, current + velocity / FLOW_EVALUATIONS)
+    return state, target, steps.to(time.dtype) / FLOW_EVALUATIONS
+
+
+def replay_loss(model, batch, uniforms, time, *, analytic_path=False):
     """Estimate absolute flow and relative velocity using matched Gaussian noise."""
     context = model.encode(batch.conditions)
     projector = context.projector[::2]
     rank = batch.conditions["rank"][::2].clamp_min(1)
     actions = project(projector, batch.actions)
     origin = project(projector, batch.noise).repeat_interleave(2, dim=0)
-    cdf = batch.probabilities.cumsum(-1, dtype=torch.float64)
-    choice = torch.searchsorted(cdf, uniforms * cdf[..., -1:], right=True)
-    selected = actions.gather(1, choice.flatten(1)[..., None, None].expand(-1, -1, *actions.shape[2:]))
-    velocity = selected.reshape_as(origin) - origin
-    times = time.repeat_interleave(2, dim=0)
-    estimated = model.velocity(context, origin + times[..., None, None] * velocity, times)
+    if analytic_path:
+        state, velocity, times = analytic_path_targets(projector, actions, batch.probabilities, origin, time)
+    else:
+        cdf = batch.probabilities.cumsum(-1, dtype=torch.float64)
+        choice = torch.searchsorted(cdf, uniforms * cdf[..., -1:], right=True)
+        selected = actions.gather(1, choice.flatten(1)[..., None, None].expand(-1, -1, *actions.shape[2:]))
+        velocity = selected.reshape_as(origin) - origin
+        times = time.repeat_interleave(2, dim=0)
+        state = origin + times[..., None, None] * velocity
+    estimated = model.velocity(context, state, times)
     flow = (velocity - estimated).square().sum((-1, -2)).reshape(len(rank), -1).mean(1) / rank
     paired, _ = _paired_velocity(model, batch, context, return_parts=False)
     return (flow * batch.weight).mean(), (paired * batch.weight).mean()
@@ -75,12 +104,13 @@ def replay_loss(model, batch, uniforms, time):
 class PreferenceReplay:
     """Cache only fixed private labels and public input tensors for this training process."""
 
-    def __init__(self, examples, packet, *, seed, device, batches):
+    def __init__(self, examples, packet, *, seed, device, batches, analytic_path=False):
         visits = tuple(examples)
         if not visits:
             raise ValueError("Conditional replay requires eligible preference comparisons")
         self.size = len(visits)
         self.seed = seed
+        self.analytic_path = analytic_path
         # Packing by position permits several comparisons on one source in the same batch.
         # The packer stores the oriented probabilities needed by the neutral control.
         self.batches = []
@@ -105,4 +135,4 @@ class PreferenceReplay:
             return None
         start, batch = item
         inputs = replay_batch(batch, seed=self.seed, epoch=epoch, index=index, offset=start, monitor=monitor)
-        return len(batch.weight), replay_loss(model, *inputs)
+        return len(batch.weight), replay_loss(model, *inputs, analytic_path=self.analytic_path)

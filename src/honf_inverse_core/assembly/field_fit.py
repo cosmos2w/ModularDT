@@ -35,7 +35,9 @@ def _loss_spec(velocity, weak_velocity_weight=None):
     return TERMS + FIELD_VELOCITY_LOSS_NAMES, WEIGHTS + weights
 
 
-def definitions(*, velocity=False, focused=False, weak_velocity_weight=None, replay=None):
+def definitions(*, velocity=False, focused=False, weak_velocity_weight=None, replay=None, analytic_path=False):
+    if analytic_path and replay is None:
+        raise ValueError("Analytic path targets require supplementary replay")
     if not velocity and (weak_velocity_weight is not None or replay is not None):
         raise ValueError("Conditional replay and velocity weights require paired velocity")
     terms, weights = _loss_spec(velocity, weak_velocity_weight)
@@ -60,13 +62,18 @@ def definitions(*, velocity=False, focused=False, weak_velocity_weight=None, rep
             " Use the oriented reference for the denominator even for neutral supervision."
         )
     if replay is not None:
+        target = "absolute velocity along private posterior-mean paths" if analytic_path else "sampled flow"
         result["training_reduction"] += (
             f" Replay every reliable preference once with {REPLAY_DRAWS} matched Gaussian draws per sign."
-            " Add the question means of confidence-weighted sampled flow and normalized paired velocity."
+            f" Add the question means of confidence-weighted {target} and normalized paired velocity."
             " A joint batch uses a single optimizer update. Interleaved replay updates after its source batch."
         )
         result["validation_reduction"] += " Include fixed replay draws on the same exposed FIT sources."
         result["preference_replay"] = replay
+        if analytic_path:
+            result["training_reduction"] += " Assign the eight projected Euler stages without replacement."
+            result["validation_reduction"] += " Use identical analytic targets on fixed monitor noise."
+            result["replay_flow_target"] = "analytic_path"
     if focused:
         result["training_columns"].append(dict(name="clipped_fraction", dtype="float", unit="fraction",
             meaning="Fraction of training batches with pre-clip parameter gradient norm above the limit"))
@@ -204,8 +211,9 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     objective = field_edit_objective
     mode = config.get("preference_replay")
     weak_weight = config.get("weak_velocity_weight")
+    analytic_path = config.get("analytic_replay_path", False)
     metrics = definitions(velocity=data.recipe.velocity, focused=bool(data.recipe.focus),
-                          weak_velocity_weight=weak_weight, replay=mode)
+                          weak_velocity_weight=weak_weight, replay=mode, analytic_path=analytic_path)
     if config.get("include_unguarded_preferences"):
         metrics["training_reduction"] += " Include unguarded preference pairs only in supplementary training replay."
         metrics["validation_reduction"] += " The replay monitor uses only the original guarded preference pairs."
@@ -217,6 +225,7 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     batches = None
     if mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,
+                                           analytic_path=analytic_path,
                                            batches=math.ceil(data.size(split) / config["batch_size"]))
                    for split in ("training", "monitoring")}
         config["replay_comparisons"] = {split: lesson.size for split, lesson in batches.items()}

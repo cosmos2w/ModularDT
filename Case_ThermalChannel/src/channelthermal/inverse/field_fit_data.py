@@ -106,7 +106,7 @@ class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
                  response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None,
                  preference_replay=None, weak_velocity_weight=None, include_unguarded_preferences=None,
-                 include_protected_reversals=None):
+                 include_protected_reversals=None, analytic_replay_path=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -120,6 +120,8 @@ class FieldTraining:
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        if analytic_replay_path:
+            self.input_paths["analytic_replay_path"] = True
         if (include_unguarded_preferences or include_protected_reversals) and preference_replay is None:
             raise ValueError("Expanded paired coverage requires replay")
         if include_protected_reversals:

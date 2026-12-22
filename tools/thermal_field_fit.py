@@ -28,6 +28,8 @@ def main():
                         help="Expand training replay only, keeping guarded ordinary visits and monitoring")
     parser.add_argument("--include-protected-reversals", action="store_true", default=None,
                         help="Also replay weak paired hard demands under protection during training")
+    parser.add_argument("--analytic-replay-path", action="store_true", default=None,
+                        help="Use private posterior-mean Euler paths for the absolute replay loss")
     parser.add_argument("--weak-velocity-weight", type=float, help="Override the outer weak velocity coefficient")
     parser.add_argument("--seed", type=int, choices=(0, 1, 2))
     parser.add_argument("--device", required=True)
@@ -43,7 +45,8 @@ def main():
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
             if key in ("teaching", "receiver_values", "bridge_time_schedule", "weak_velocity_weight",
-                       "preference_replay", "include_unguarded_preferences", "include_protected_reversals") and key not in saved and value is None:
+                       "preference_replay", "include_unguarded_preferences", "include_protected_reversals",
+                       "analytic_replay_path") and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")
@@ -56,7 +59,10 @@ def main():
             parser.error("Conditional replay and velocity weights require paired velocity")
     except ValueError as error:
         parser.error(str(error))
-    if (recipe["include_unguarded_preferences"] or recipe["include_protected_reversals"]) and not recipe["preference_replay"]:
+    if recipe["analytic_replay_path"] and not recipe["preference_replay"]:
+        parser.error("Analytic paths require preference replay")
+    if ((recipe["include_unguarded_preferences"] or recipe["include_protected_reversals"])
+            and not recipe["preference_replay"]):
         parser.error("Expanding coverage requires preference replay")
     assisted = recipe["configuration"] == "Derivative_Assisted_Field_Edit_Flow"
     if any((recipe[key] is not None) != assisted for key in ("response", "derivatives")):

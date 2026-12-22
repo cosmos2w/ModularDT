@@ -286,3 +286,36 @@ def test_neutral_replay_retains_teacher_state_and_removes_direction():
     assert torch.equal(oriented.oriented_energy, pooled.oriented_energy)
     assert torch.equal(oriented.overlap, pooled.overlap)
     assert not pooled.difference.any() and oriented.difference.any()
+
+
+def test_analytic_replay_matches_explicit_scalar_mixture_paths_for_both_signs():
+    from honf_inverse_core.assembly.field_replay import analytic_path_targets
+
+    projector = torch.eye(2, dtype=torch.float64)[None]
+    projector[0, 1, 1] = 0.
+    support = torch.tensor([[[[-1., 0.]], [[2., 0.]], [[0., 0.]]]], dtype=torch.float64)
+    p = torch.tensor([[[.8, .2, 0.], [.1, .9, 0.]]], dtype=torch.float64)
+    noise = torch.zeros(2, 8, 1, 2, dtype=torch.float64)
+    noise[:, :, 0, 0] = torch.linspace(-2., 2., 8)
+    time = torch.tensor([[.6, .4, .1, .7, .3, .9, .8, .2]], dtype=torch.float64)
+    state, target, times = analytic_path_targets(projector, support, p, noise.requires_grad_(), time)
+    assert not state.requires_grad and not target.requires_grad
+    assert not target[..., 1].any() and not state[..., 1].any()
+    assert torch.equal(times[0], times[1])
+    assert sorted(times[0].tolist()) == [i / 8 for i in range(8)]
+    for sign in range(2):
+        for draw in range(8):
+            u = noise[sign, draw, 0, 0].item()
+            for i in range(8):
+                t = i / 8
+                actions = np.array([-1., 2.])
+                weights = p[0, sign, :2].numpy() * np.exp(-.5 * ((u - t * actions) / (1 - t)) ** 2)
+                v = (np.average(actions, weights=weights) - u) / (1 - t)
+                if times[sign, draw] == t:
+                    np.testing.assert_allclose([state[sign, draw, 0, 0], target[sign, draw, 0, 0]], [u, v],
+                                               atol=1.e-12)
+                u += v / 8
+    pooled = p.mean(1, keepdim=True).expand_as(p)
+    neutral = analytic_path_targets(projector, support, pooled, noise, time)
+    for values in neutral:
+        assert torch.equal(values[0], values[1])
