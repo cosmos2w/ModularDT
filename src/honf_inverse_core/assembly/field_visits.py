@@ -1,9 +1,12 @@
-"""Draw source-aligned latent noise independently of the available answer counts."""
+"""Pack field visits with source-aligned noise and paired bridge times."""
 
 import numpy as np
 import torch
 
 from .field_flow_batch import stack_field_conditions
+
+
+BRIDGE_TIMES = np.array([0., .125, .25], dtype=np.float32)
 
 
 def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None):
@@ -90,8 +93,50 @@ def visit_noise(seed, epoch, count, owners, axes):
 
 
 def visit_bridge_draws(seed, epoch, count):
-    """Use a separate stream indexed by source, fidelity slot and original noise draw."""
+    """Set one time per source and fidelity, and draw a uniform for each original noise draw."""
     rng = np.random.default_rng([20261222, seed, epoch, 1702])
     phase = max(epoch - 1, 0) + np.arange(count)[:, None] + np.arange(2)
-    times = np.array([0., .125, .25], dtype=np.float32)[phase % 3]
+    times = BRIDGE_TIMES[phase % 3]
     return times, rng.random((count, 2, 2), dtype=np.float32)
+
+
+class QuestionVisitBridgeSchedule:
+    """Rotate each paired question through the three times on successive training visits."""
+
+    def __init__(self):
+        self._visits = {}
+
+    def state_dict(self):
+        return [(*key, count) for key, count in self._visits.items()]
+
+    def load_state_dict(self, state):
+        visits = {tuple(row[:-1]): row[-1] for row in state}
+        if len(visits) != len(state) or any(
+            len(key) != 5 or any(type(value) is not int or value < 0 for value in key)
+            or key[1] not in (0, 1) or key[2] > key[1] or key[3] > key[4]
+            or type(count) is not int or count < 1
+            for key, count in visits.items()
+        ):
+            raise ValueError("Invalid saved paired question visit counts")
+        self._visits = visits
+
+    def next_time(self, source, request_indices, *, weak, focused):
+        """Advance the count for this source, fidelity, exposure type and request pair."""
+        first, second = sorted(map(int, request_indices))
+        key = (int(source), int(weak), int(focused), first, second)
+        visit = self._visits.get(key, 0)
+        self._visits[key] = visit + 1
+        phase = (key[0] + key[1] + visit) % len(BRIDGE_TIMES)
+        return BRIDGE_TIMES[phase]
+
+    def draws(self, draws, visits):
+        """Replace times for packed pairs and retain source-aligned mixture draws."""
+        times, uniforms = draws
+        times = times.copy()
+        for source, visit in visits:
+            for pair in visit.pairs:
+                # Focused visits must cover all times even when ordinary visits interleave.
+                focused = pair.weak and visit.displacement is not None
+                times[source, int(pair.weak)] = self.next_time(source, pair.request_indices,
+                                                              weak=pair.weak, focused=focused)
+        return times, uniforms

@@ -21,6 +21,7 @@ GEOMETRY_CONTROL = "Geometry_Organization_Control"
 DONOR_CONTROL = "Reassigned_Donor_Control"
 CONTROLS = (NEUTRAL, GEOMETRY_CONTROL, DONOR_CONTROL)
 CONFIGURATIONS = LEGACY + TEACHING + (SIGNED,) + CONTROLS
+QUESTION_VISIT_BRIDGE_TIME = "question_visit"
 
 
 def public_treatment(configuration):
@@ -41,20 +42,26 @@ class FieldRecipe:
     focus: str | None = None
     velocity: bool = False
     neutral: bool = False
+    bridge_time_schedule: str | None = None
 
 
-def field_recipe(configuration, teaching=None):
+def field_recipe(configuration, teaching=None, *, bridge_time_schedule=None):
     """Controls must explicitly identify the matched teaching law on disk."""
     if configuration in CONTROLS or configuration == SIGNED:
         if teaching not in TEACHING:
             raise ValueError("Specify the selected teaching configuration")
     elif teaching is not None:
         raise ValueError("Unexpected teaching override on a standalone recipe")
-    elif configuration in LEGACY:
-        return FieldRecipe()
     elif configuration in TEACHING:
         teaching = configuration
-    else:
+    elif configuration not in LEGACY:
         raise ValueError(f"Unknown field edit configuration {configuration!r}")
-    return FieldRecipe("historical" if teaching == FOCUSED else "reversal",
-                       velocity=teaching == VELOCITY, neutral=configuration == NEUTRAL)
+    velocity = teaching == VELOCITY
+    if bridge_time_schedule not in (None, QUESTION_VISIT_BRIDGE_TIME):
+        raise ValueError(f"Unknown paired velocity bridge time schedule {bridge_time_schedule!r}")
+    if bridge_time_schedule is not None and not velocity:
+        raise ValueError("A bridge time schedule requires paired velocity supervision")
+    if teaching is None:
+        return FieldRecipe()
+    return FieldRecipe("historical" if teaching == FOCUSED else "reversal", velocity=velocity,
+                       neutral=configuration == NEUTRAL, bridge_time_schedule=bridge_time_schedule)

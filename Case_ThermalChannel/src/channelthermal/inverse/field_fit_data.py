@@ -10,7 +10,7 @@ import numpy as np
 from honf_inverse_core.assembly.field_encoding import DERIVATIVE, LIMITED
 from honf_inverse_core.assembly.field_flow import FieldFlow, field_model_dimensions, stack_field_conditions
 from honf_inverse_core.assembly.field_recipes import CONTROLS, DONOR_CONTROL, SIGNED, field_recipe
-from honf_inverse_core.assembly.field_visits import pack_visits, visit_noise
+from honf_inverse_core.assembly.field_visits import QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise
 
 from .field_bank import FieldBank
 from .field_bank_capture import PER_SOURCE_LIMIT, child_slots, thermal_authority
@@ -104,7 +104,7 @@ def _inventory_identity(root, source_count):
 
 class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
-                 response=None, derivatives=None, teaching=None, receiver_values=None):
+                 response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -117,7 +117,11 @@ class FieldTraining:
             self.input_paths["receiver_values"] = str(receiver_values)
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
-        self.recipe = field_recipe(configuration, teaching)
+        self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        self._bridge_schedule = None
+        if self.recipe.bridge_time_schedule is not None:
+            self.input_paths["bridge_time_schedule"] = self.recipe.bridge_time_schedule
+            self._bridge_schedule = QuestionVisitBridgeSchedule()
         self.normalization = json.loads(Path(normalization_path).read_text())["normalization"]
         authority = thermal_authority(r9)
         self.sources = authority.sources
@@ -146,6 +150,8 @@ class FieldTraining:
                              monitor_sources=[self.sources[i]["source_id"] for i in self.monitor],
                              normalization=self.normalization, exposure=self.exposure_dtype.descr,
                              noise="original source ordinal, seed, epoch with separate measured and weak slots")
+        if self._bridge_schedule is not None:
+            self.provider["bridge_time_schedule"] = self.recipe.bridge_time_schedule
         if inventory is not None:
             inventory["observed"] = len(self.bank.children.locations)
             self.provider["inventory"] = inventory
@@ -161,7 +167,6 @@ class FieldTraining:
         self._noise = lru_cache(maxsize=2)(self._make_noise)
         self._bridge_noise = None
         if self.recipe.velocity:
-            from honf_inverse_core.assembly.field_visits import visit_bridge_draws
             self._bridge_noise = lru_cache(maxsize=2)(lambda epoch: visit_bridge_draws(self.seed, epoch, len(self.sources)))
         self._binding = lru_cache(maxsize=None)(self._prepare)
         self.packet = lru_cache(maxsize=160_000)(self._packet)
@@ -170,9 +175,16 @@ class FieldTraining:
         return {"training": len(self.train_indices), "monitoring": len(self.monitor), "training_diagnostic": 0}[split]
 
     def state_dict(self):
-        return dict(records=self.records, sampler=self.bank.state_dict())
+        state = dict(records=self.records, sampler=self.bank.state_dict())
+        if self._bridge_schedule is not None:
+            state["bridge_question_visits"] = self._bridge_schedule.state_dict()
+        return state
 
     def load_state_dict(self, state):
+        if ("bridge_question_visits" in state) != (self._bridge_schedule is not None):
+            raise ValueError("Saved paired velocity bridge time schedule differs")
+        if self._bridge_schedule is not None:
+            self._bridge_schedule.load_state_dict(state["bridge_question_visits"])
         self.bank.load_state_dict(state["sampler"])
         self.records = state["records"]
         length = self.records * self.exposure_dtype.itemsize
@@ -220,13 +232,15 @@ class FieldTraining:
                 rows = [_exposure(i, visit, self.bank.weak_spatial_distances(i)) for i, visit in visits]
                 np.asarray(rows, dtype=self.exposure_dtype).tofile(stream)
             self.records += len(visits)
-        return self._pack(visits, 0 if monitor else epoch, device)
+        return self._pack(visits, 0 if monitor else epoch, device, training=not monitor)
 
     def diagnostic_batch(self, indices, *, visit, device):
-        """Evaluate a recorded training draw address without consuming a visit."""
+        """Evaluate a fixed visit address using the historical bridge times."""
         visits = [(self.monitor[i], self.bank.diagnostic_visit(self.monitor[i], visit)) for i in indices]
         return self._pack(visits, visit + 1, device)
 
-    def _pack(self, visits, epoch, device):
-        args = {"bridge_draws": self._bridge_noise(epoch)} if self._bridge_noise is not None else {}
-        return pack_visits(visits, self.packet, *self._noise(epoch), device=device, **args)
+    def _pack(self, visits, epoch, device, *, training=False):
+        draws = None if self._bridge_noise is None else self._bridge_noise(epoch)
+        if training and self._bridge_schedule is not None:
+            draws = self._bridge_schedule.draws(draws, visits)
+        return pack_visits(visits, self.packet, *self._noise(epoch), device=device, bridge_draws=draws)

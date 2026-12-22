@@ -1,19 +1,20 @@
 """Synthetic examples check private-label isolation, weight reduction and exact noise pairing."""
 
 from dataclasses import replace
+import json
 
 import numpy as np
 import pytest
 import torch
 
-from honf_inverse_core.assembly.field_bank_sampling import FlowExample, PairedExample, FieldVisit
+from honf_inverse_core.assembly.field_bank_sampling import ExposureDisplacement, FlowExample, PairedExample, FieldVisit
 from honf_inverse_core.assembly.field_bridge import bridge_targets
 from honf_inverse_core.assembly.field_encoding import (
     GEOMETRY, FieldObservation, FieldRequest, FieldScene, prepare_field_scene,
 )
 from honf_inverse_core.assembly.field_flow import FieldFlow
 from honf_inverse_core.assembly.field_objective import FIELD_VELOCITY_LOSS_WEIGHTS, field_edit_objective
-from honf_inverse_core.assembly.field_visits import pack_visits, visit_bridge_draws, visit_noise
+from honf_inverse_core.assembly.field_visits import QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise
 from honf_inverse_core.assembly.spatial_conditions import SpatialRow, SpatialTerm, compile_rows
 
 
@@ -88,6 +89,56 @@ def test_bridge_draws_follow_original_source_and_fidelity_slots():
     np.testing.assert_array_equal(paired.bridge.time, bridge[0][[3, 3, 0], [1, 0, 1]])
     np.testing.assert_array_equal(paired.bridge.uniforms, bridge[1][[3, 3, 0], [1, 0, 1]])
     np.testing.assert_array_equal(paired.noise, [noise[3, 14:16], noise[3, 12:14], noise[0, 14:16]])
+
+
+def test_bridge_rotation_handles_periodic_focused_questions_and_preserves_draws():
+    packets, flow, pair = _fixture()
+    schedule = QuestionVisitBridgeSchedule()
+    count, source = 4, 3
+    ordinary = FieldVisit((flow,), (pair,), {})
+    displacement = ExposureDisplacement(flow, pair, False, (0, 1), 0)
+    measured = replace(pair, weak=False)
+    focused = FieldVisit((flow,), (measured, pair), {}, displacement)
+    original_times, rotated_times = [], []
+    for epoch in (18, 42, 66):
+        draws = visit_bridge_draws(7, epoch, count)
+        original_times.append(draws[0][source].copy())
+        visits = [(source, focused)]
+        changed = schedule.draws(draws, visits)
+        rotated_times.append(changed[0][source, 1])
+        if epoch == 42:
+            noise, time = visit_noise(7, epoch, count, 3, 2)
+            inputs = (visits, lambda _, key: packets[key], noise, time)
+            direct, paired = pack_visits(*inputs, bridge_draws=draws, device="cpu")
+            rotated_direct, rotated_pair = pack_visits(*inputs, bridge_draws=changed, device="cpu")
+            assert torch.equal(direct.time, rotated_direct.time)
+            assert torch.equal(direct.noise, rotated_direct.noise)
+            assert torch.equal(paired.noise, rotated_pair.noise)
+            assert torch.equal(paired.actions, rotated_pair.actions)
+            assert torch.equal(paired.probabilities, rotated_pair.probabilities)
+            assert torch.equal(paired.bridge.uniforms, rotated_pair.bridge.uniforms)
+            assert not torch.equal(paired.bridge.time, rotated_pair.bridge.time)
+        assert changed[1] is draws[1]
+        np.testing.assert_array_equal(draws[0][source], original_times[-1])
+        # An ordinary visit to the same question and a visit to a different source leave its focus phase alone.
+        schedule.draws(visit_bridge_draws(7, epoch + 1, count), [(source, ordinary), (0, focused)])
+    np.testing.assert_array_equal(original_times, np.broadcast_to(original_times[0], (3, 2)))
+    np.testing.assert_array_equal(rotated_times, [.125, .25, 0.])
+
+
+def test_bridge_rotation_replays_saved_question_visits():
+    schedule = QuestionVisitBridgeSchedule()
+    assert schedule.next_time(5, (8, 9), weak=True, focused=True) == 0.
+    assert schedule.next_time(5, (8, 10), weak=True, focused=True) == 0.
+    assert schedule.next_time(5, (8, 9), weak=True, focused=False) == 0.
+    assert schedule.next_time(5, (8, 9), weak=False, focused=False) == .25
+    saved = json.loads(json.dumps(schedule.state_dict()))
+    resumed = QuestionVisitBridgeSchedule()
+    resumed.load_state_dict(saved)
+    for weak, focused in [(True, True), (True, False), (False, False), (True, True)]:
+        expected = schedule.next_time(5, (8, 9), weak=weak, focused=focused)
+        assert resumed.next_time(5, (9, 8), weak=weak, focused=focused) == expected
+    assert resumed.state_dict() == schedule.state_dict()
 
 
 def test_same_state_velocity_reuses_encoding_and_preserves_neutral_denominator(monkeypatch):

@@ -6,7 +6,7 @@ import torch
 from honf_inverse_core.assembly.field_fit import definitions
 from honf_inverse_core.assembly.field_gradients import _term_gradients
 from honf_inverse_core.assembly.field_recipes import (
-    CONTROLS, DONOR_CONTROL, FOCUSED, GEOMETRY, GEOMETRY_CONTROL, NEUTRAL, ORGANIZED,
+    CONTROLS, DONOR_CONTROL, FOCUSED, GEOMETRY, GEOMETRY_CONTROL, NEUTRAL, ORGANIZED, QUESTION_VISIT_BRIDGE_TIME,
     REASSIGNED, REVERSAL, VELOCITY, field_recipe, public_treatment,
 )
 
@@ -40,6 +40,16 @@ def test_velocity_reduction_preserves_old_terms_and_weights_in_order():
     assert [item["weight"] for item in matched["loss_terms"][-2:]] == [.1 / 1.2, .02 / 1.2]
     assert "clipped_fraction" in {c["name"] for c in matched["training_columns"]}
     assert "clipped_fraction" not in {c["name"] for c in historical["training_columns"]}
+
+
+def test_question_visit_bridge_times_require_paired_velocity():
+    assert field_recipe(VELOCITY).bridge_time_schedule is None
+    rotated = field_recipe(VELOCITY, bridge_time_schedule=QUESTION_VISIT_BRIDGE_TIME)
+    assert rotated.velocity and rotated.bridge_time_schedule == QUESTION_VISIT_BRIDGE_TIME
+    assert field_recipe(NEUTRAL, VELOCITY, bridge_time_schedule=QUESTION_VISIT_BRIDGE_TIME).neutral
+    for configuration in (ORGANIZED, FOCUSED, REVERSAL):
+        with pytest.raises(ValueError, match="requires paired velocity"):
+            field_recipe(configuration, bridge_time_schedule=QUESTION_VISIT_BRIDGE_TIME)
 
 
 def test_gradient_diagnostics_preserve_training_gradients_and_missing_directions():
