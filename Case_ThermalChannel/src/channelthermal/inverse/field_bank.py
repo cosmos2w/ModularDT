@@ -69,6 +69,7 @@ class ThermalSourceQuestions:
     inventory: dict
     guarded_preferences: tuple[tuple[int, int], ...] = ()
     weak_spatial_distances: np.ndarray | None = None
+    unguarded_preferences: tuple[tuple[int, int], ...] = ()
 
 
 class FieldBank:
@@ -234,22 +235,28 @@ class FieldBank:
                      "eligible_weak_questions": {key: len(rows) for key, rows in weak_examples.single.items()},
                      "measured_pair_groups": {key: len(rows) for key, rows in measured_examples.paired.items()},
                      "weak_pair_groups": {key: len(rows) for key, rows in weak_examples.paired.items()}}
-        guarded, distances = (), None
+        guarded, unguarded, distances = (), (), None
         if self.preference_focus is not None:
             guarded = tuple(dict.fromkeys((left, right) for left, right in pairs["preference"]
                                           if any(row.role == "guard" for row in requests[left].hard.rows)))
+            guarded_keys = set(guarded)
+            unguarded = tuple(key for key in dict.fromkeys(pairs["preference"]) if key not in guarded_keys)
             distances_by_slot = {row["slot"]: row["executed_spatial_distance"] for row in self.slots[ordinal]}
             distances = np.array([distances_by_slot.get(slot, 0.) for slot in weak_slots])
-        return ThermalSourceQuestions(requests, laws, measured_examples, weak_examples, inventory, guarded, distances)
+        return ThermalSourceQuestions(requests, laws, measured_examples, weak_examples, inventory, guarded, distances,
+                                      unguarded)
 
-    def _focused_questions(self, index, table):
-        if not table.guarded_preferences or not table.weak.single:
+    def _focused_questions(self, index, table, *, include_unguarded=False):
+        candidates = table.guarded_preferences
+        if include_unguarded:
+            candidates += table.unguarded_preferences
+        if not candidates or not table.weak.single:
             return ()
         choices = []
         if self.preference_focus == "historical":
             paired = dict(item for group in table.weak.paired.get("preference", ()) for item in group)
             singles = dict(table.weak.single.get("preference", ()))
-            for left, right in table.guarded_preferences:
+            for left, right in candidates:
                 answers = paired.get((left, right))
                 if answers is None or total_variation(*answers) < .10:
                     continue
@@ -262,7 +269,7 @@ class FieldBank:
             eligible = self._eligible(source, layouts)
             if self.limited:
                 eligible = {law: mask & (slots < 16) for law, mask in eligible.items()}
-            for left, right in table.guarded_preferences:
+            for left, right in candidates:
                 law = table.laws[left]
                 reversal = weak.preference_reversal(table.requests[left], table.requests[right], eligible=eligible[law])
                 if reversal is None or reversal.total_variation < .10:
@@ -313,11 +320,14 @@ class FieldBank:
             self._focused_tables[index] = self._focused_questions(index, self._get(index))
         return self._focused_tables[index]
 
-    def preference_examples(self, index):
+    def preference_examples(self, index, *, include_unguarded=False):
         from honf_inverse_core.assembly.field_replay import focused_examples
 
-        return focused_examples(index, self._get(index).weak, self.focused_preferences(index),
-                                neutral=self.neutral_preference)
+        table = self._get(index)
+        # An expanded replay must never replace the ordinary guarded visit cache.
+        groups = (self._focused_questions(index, table, include_unguarded=True)
+                  if include_unguarded else self.focused_preferences(index))
+        return focused_examples(index, table.weak, groups, neutral=self.neutral_preference)
 
     def _visit(self, index, sampler, *, monitor):
         table = self._get(index)

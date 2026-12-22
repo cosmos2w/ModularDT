@@ -206,6 +206,9 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     weak_weight = config.get("weak_velocity_weight")
     metrics = definitions(velocity=data.recipe.velocity, focused=bool(data.recipe.focus),
                           weak_velocity_weight=weak_weight, replay=mode)
+    if config.get("include_unguarded_preferences"):
+        metrics["training_reduction"] += " Include unguarded preference pairs only in supplementary training replay."
+        metrics["validation_reduction"] += " The replay monitor uses only the original guarded preference pairs."
     batches = None
     if mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,

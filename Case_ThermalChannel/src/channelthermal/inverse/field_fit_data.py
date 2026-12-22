@@ -105,7 +105,7 @@ def _inventory_identity(root, source_count):
 class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
                  response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None,
-                 preference_replay=None, weak_velocity_weight=None):
+                 preference_replay=None, weak_velocity_weight=None, include_unguarded_preferences=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -119,6 +119,10 @@ class FieldTraining:
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        if include_unguarded_preferences:
+            if preference_replay is None:
+                raise ValueError("Expanded preference coverage requires replay")
+            self.input_paths["include_unguarded_preferences"] = True
         if preference_replay is not None:
             self.input_paths["preference_replay"] = preference_replay
         if weak_velocity_weight is not None:
@@ -242,7 +246,8 @@ class FieldTraining:
     def replay_examples(self, split):
         sources = self.train_indices if split == "training" else self.monitor
         for source in sources:
-            yield from self.bank.preference_examples(source)
+            expanded = split == "training" and self.input_paths.get("include_unguarded_preferences", False)
+            yield from self.bank.preference_examples(source, include_unguarded=expanded)
 
     def diagnostic_batch(self, indices, *, visit, device):
         """Evaluate a fixed visit address using the historical bridge times."""
