@@ -23,6 +23,18 @@ class BridgeTargets(NamedTuple):
     oriented_energy: torch.Tensor
 
 
+def sampled_action_indices(law, uniforms):
+    """Inverse CDF of a finite weighted law, retaining zero-mass padding."""
+    cumulative = law.cumsum(-1, dtype=torch.float64)
+    thresholds = uniforms.to(cumulative.dtype) * cumulative[..., -1:]
+    return torch.searchsorted(cumulative, thresholds.contiguous(), right=True)
+
+
+def normalized_bridge_laws(law):
+    mass = law.sum(-1, keepdim=True)
+    return law / torch.where(mass > 0, mass, 1.), mass
+
+
 @torch.no_grad()
 def bridge_targets(projector, rank, actions, probabilities, noise, draws):
     """Condition the two answer laws on the same Gaussian bridge state.
@@ -36,17 +48,14 @@ def bridge_targets(projector, rank, actions, probabilities, noise, draws):
         return BridgeTargets(origin, torch.zeros_like(origin),
                              origin.new_zeros(origin.shape[:2]), origin.new_zeros(origin.shape[:2]))
     law = probabilities if draws.oriented_probabilities is None else draws.oriented_probabilities
-    mass = law.sum(-1, keepdim=True)
+    law, mass = normalized_bridge_laws(law)
     eligible = (mass[:, :, 0] > 0).all(-1) & (rank > 0)
-    law = law / torch.where(mass > 0, mass, 1.)
     support = (law > 0).any(1)
     actions = project(projector, actions.masked_fill(~support[..., None, None], 0.))
 
     # Draw from the equal mixture. Scaling by the final cumulative mass keeps
     # trailing zero-mass entries out even when probabilities round in storage.
-    cumulative = law.mean(1).cumsum(-1, dtype=torch.float64)
-    thresholds = draws.uniforms.to(cumulative.dtype) * cumulative[:, -1:]
-    indices = torch.searchsorted(cumulative, thresholds, right=True).clamp_max(actions.shape[1] - 1)
+    indices = sampled_action_indices(law.mean(1), draws.uniforms).clamp_max(actions.shape[1] - 1)
     selected = actions.gather(1, indices[..., None, None].expand_as(origin))
     time = draws.time[:, None, None, None]
     scale = 1. - time

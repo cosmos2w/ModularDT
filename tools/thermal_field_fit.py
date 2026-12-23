@@ -11,6 +11,8 @@ import torch
 from honf_inverse_core.assembly.field_fit import train
 from honf_inverse_core.assembly.field_recipes import CONFIGURATIONS, QUESTION_VISIT_BRIDGE_TIME, TEACHING, field_recipe
 from honf_inverse_core.assembly.response_fit import CONFIG_PATH
+from honf_inverse_core.assembly.field_replay_fit import EFFECT_MODES
+from honf_inverse_core.assembly.field_replay_allocation import REPLAY_ALLOCATIONS
 
 
 def main():
@@ -18,6 +20,9 @@ def main():
     parser.add_argument("run", type=Path)
     for key in ("bank", "r9", "normalization_path", "response", "derivatives", "receiver_values"):
         parser.add_argument("--" + key.replace("_", "-"), type=Path)
+    parser.add_argument("--replay-allocation", choices=REPLAY_ALLOCATIONS)
+    parser.add_argument("--replay-records", type=Path)
+    parser.add_argument("--effect-mode", choices=EFFECT_MODES)
     parser.add_argument("--configuration", choices=CONFIGURATIONS)
     parser.add_argument("--teaching", choices=TEACHING, help="Matched training law for a control")
     parser.add_argument("--bridge-time-schedule", choices=(QUESTION_VISIT_BRIDGE_TIME,),
@@ -46,7 +51,7 @@ def main():
         for key, value in recipe.items():
             if key in ("teaching", "receiver_values", "bridge_time_schedule", "weak_velocity_weight",
                        "preference_replay", "include_unguarded_preferences", "include_protected_reversals",
-                       "analytic_replay_path") and key not in saved and value is None:
+                       "analytic_replay_path", "replay_allocation", "replay_records", "effect_mode") and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")

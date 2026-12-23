@@ -5,11 +5,10 @@ import torch
 
 from .field_flow_batch import stack_field_conditions
 
-
 BRIDGE_TIMES = np.array([0., .125, .25], dtype=np.float32)
 
 
-def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None):
+def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None, response=False, receiver_value_dim=None):
     """Gather sampled public requests. Private answer labels bypass the condition encoder."""
     from .field_objective import FlowMatchingBatch, PairedFieldBatch
 
@@ -34,9 +33,10 @@ def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None):
     def weights(rows):
         return tensor([bool(item.weak) for _, _, item in rows]), tensor([float(item.weight) for _, _, item in rows])
 
+    collate = {"response": True, "receiver_value_dim": receiver_value_dim} if response else {}
     direct = paired = None
     if flows:
-        conditions = stack_field_conditions([packet(i, item.request_index) for i, _, item in flows], device)
+        conditions = stack_field_conditions([packet(i, item.request_index) for i, _, item in flows], device, **collate)
         n, owners, axes = conditions["free"].shape
         target = np.zeros((n, owners, axes), np.float32)
         for j, (_, _, item) in enumerate(flows):
@@ -46,7 +46,7 @@ def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None):
                                    tensor(time[indices, slots]), *weights(flows))
     if pairs:
         packets = [packet(i, idx) for i, _, item in pairs for idx in item.request_indices]
-        conditions = stack_field_conditions(packets, device)
+        conditions = stack_field_conditions(packets, device, **collate)
         _, owners, axes = conditions["free"].shape
         children = max(len(item.actions) for _, _, item in pairs)
         actions = np.zeros((len(pairs), children, owners, axes), np.float32)

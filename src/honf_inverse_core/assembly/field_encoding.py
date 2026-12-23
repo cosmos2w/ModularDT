@@ -1,6 +1,7 @@
 """Public inputs and sparse request assembly for continuous structural edits."""
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from zlib import crc32
 
 import numpy as np
@@ -158,6 +159,8 @@ class FieldPacket:
     edge_map: csr_matrix
     derivative: np.ndarray
     derivative_available: np.ndarray
+    atom_sites: np.ndarray | None = None
+    atom_factors: np.ndarray | None = None
 
 
 def _rigid_assignment(positions, free, owner_classes, active, key):
@@ -358,6 +361,38 @@ class PreparedFieldScene:
         count = len(self.members) + len(self.environment)
         return (index[..., None] * count + owners).reshape(len(sites), -1), mass.reshape(len(sites), -1)
 
+    def effect_paths(self, sites):
+        """Read applied paths in the supplied site order without request weights."""
+        if not len(sites):
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, empty, np.empty(0, dtype=np.float32)
+        if self.paths is None:
+            address, mass = self._geometry_edges(sites)
+            rows = np.repeat(np.arange(len(sites)), address.shape[1])
+            address, mass = address.ravel(), mass.ravel()
+        else:
+            selected = self.paths[sites].tocoo(copy=False)
+            rows, address, mass = selected.row, selected.col, selected.data
+        receiver, donor = np.divmod(address, len(self.members) + len(self.environment))
+        order = np.lexsort((donor, receiver, rows))
+        return rows[order], receiver[order], donor[order], mass[order]
+
+    @cached_property
+    def effect_incidence(self):
+        """Marginalize applied module paths over the fixed parent observation measure."""
+        measure = self.measure * self.observation.valid.any(1)
+        owners, receivers = len(self.members), len(self.receivers)
+        if self.paths is None:
+            sites, receiver, donor, mass = self.effect_paths(np.arange(len(measure)))
+            module = donor < owners
+            incidence = np.bincount(receiver[module] * owners + donor[module],
+                                    weights=measure[sites[module]] * mass[module],
+                                    minlength=receivers * owners).reshape(receivers, owners)
+        else:
+            incidence = (self.paths.T @ measure).reshape(receivers, -1)[:, :owners]
+        total = incidence.sum(1, keepdims=True)
+        return _readonly(incidence / np.where(total > 0., total, 1.), np.float32)
+
     def _pack_paths(self, sites, row, side, mass):
         atom = np.flatnonzero(mass > 0)
         donors, receivers = len(self.members) + len(self.environment), len(self.receivers)
@@ -449,7 +484,8 @@ class PreparedFieldScene:
             np.where(valid, value, 0.), coefficient, scaled_measure, importance, desired,
             np.maximum(desired, 0.), np.maximum(-desired, 0.), prefer, live, product,
         )).astype("f")
-        return row, centroid, sites, features, weight.astype("f") * valid, side
+        factors = np.column_stack((first, np.where(product, second, first)))
+        return row, centroid, sites, features, weight.astype("f") * valid, side, factors
 
     def pack(self, request, derivative=None):
         """Join only the current observation with the complete supplied request."""
@@ -466,11 +502,12 @@ class PreparedFieldScene:
         for pref in request.preferences:
             totals[pref.factor] += self.measure[list(pref.sites)] @ pref.importance
         rows.extend(self._preference(pref, totals[pref.factor]) for pref in request.preferences)
-        features, centers, sites, atoms, mass, side = zip(*rows, strict=True)
+        features, centers, sites, atoms, mass, side, factors = zip(*rows, strict=True)
         atoms = np.concatenate(atoms)
         atom_rows = np.repeat(np.arange(len(rows)), [len(part) for part in sites])
         mass = np.concatenate(mass)
-        edges, edge_map = self._pack_paths(np.concatenate(sites), atom_rows, np.concatenate(side), mass)
+        atom_sites = np.concatenate(sites)
+        edges, edge_map = self._pack_paths(atom_sites, atom_rows, np.concatenate(side), mass)
         jacobian = np.zeros((len(rows), *self.free.shape), "f")
         present = np.zeros(len(rows), bool)
         if self.treatment == DERIVATIVE:
@@ -488,7 +525,7 @@ class PreparedFieldScene:
         elif derivative is not None:
             raise ValueError("Source derivatives are exclusive to the derivative-assisted configuration")
         return FieldPacket(self, np.asarray(features, dtype="f"), np.asarray(centers, dtype="f"), atoms,
-                           atom_rows, mass, edges, edge_map, jacobian, present)
+                           atom_rows, mass, edges, edge_map, jacobian, present, atom_sites, np.concatenate(factors))
 
 
 def _has_support(valid, sites, factors):

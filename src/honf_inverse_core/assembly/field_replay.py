@@ -6,10 +6,10 @@ import numpy as np
 import torch
 
 from .field_bank_sampling import FieldVisit, _paired_example
+from .field_bridge import sampled_action_indices
 from .field_objective import _paired_velocity
 from .field_visits import BRIDGE_TIMES, pack_visits
 from .joint_network import FLOW_EVALUATIONS, project
-
 
 REPLAY_TERMS = ("replay_flow", "replay_velocity")
 REPLAY_DRAWS = 8
@@ -79,8 +79,8 @@ def analytic_path_targets(projector, actions, probabilities, origin, time):
     return state, target, steps.to(time.dtype) / FLOW_EVALUATIONS
 
 
-def replay_loss(model, batch, uniforms, time, *, analytic_path=False):
-    """Estimate absolute flow and relative velocity using matched Gaussian noise."""
+def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False):
+    """Absolute and relative velocity loss per paired comparison before confidence."""
     context = model.encode(batch.conditions)
     projector = context.projector[::2]
     rank = batch.conditions["rank"][::2].clamp_min(1)
@@ -89,8 +89,7 @@ def replay_loss(model, batch, uniforms, time, *, analytic_path=False):
     if analytic_path:
         state, velocity, times = analytic_path_targets(projector, actions, batch.probabilities, origin, time)
     else:
-        cdf = batch.probabilities.cumsum(-1, dtype=torch.float64)
-        choice = torch.searchsorted(cdf, uniforms * cdf[..., -1:], right=True)
+        choice = sampled_action_indices(batch.probabilities, uniforms)
         selected = actions.gather(1, choice.flatten(1)[..., None, None].expand(-1, -1, *actions.shape[2:]))
         velocity = selected.reshape_as(origin) - origin
         times = time.repeat_interleave(2, dim=0)
@@ -98,6 +97,12 @@ def replay_loss(model, batch, uniforms, time, *, analytic_path=False):
     estimated = model.velocity(context, state, times)
     flow = (velocity - estimated).square().sum((-1, -2)).reshape(len(rank), -1).mean(1) / rank
     paired, _ = _paired_velocity(model, batch, context, return_parts=False)
+    return flow, paired
+
+
+def replay_loss(model, batch, uniforms, time, *, analytic_path=False):
+    """Estimate absolute flow and relative velocity using matched Gaussian noise."""
+    flow, paired = replay_loss_values(model, batch, uniforms, time, analytic_path=analytic_path)
     return (flow * batch.weight).mean(), (paired * batch.weight).mean()
 
 
@@ -125,7 +130,7 @@ class PreferenceReplay:
             axes = group[0][1].pairs[0].actions.shape[-1]
             noise = np.zeros((len(group), 16, owners, axes), np.float32)
             draws = (np.zeros((len(group), 2), np.float32), np.zeros((len(group), 2, 2), np.float32))
-            _, packed = pack_visits(pairs, lambda i, k: packet(group[i][0], k), noise, None,
+            _, packed = pack_visits(pairs, lambda i, k, group=group: packet(group[i][0], k), noise, None,
                                     device=device, bridge_draws=draws)
             self.batches.append((start, packed))
 

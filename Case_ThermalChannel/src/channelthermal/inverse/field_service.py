@@ -38,7 +38,10 @@ class FieldGenerator:
         binding = prepare_thermal_field(snapshot, self.normalization, contrast=contrast,
                                         treatment=intervention or self.configuration, derivatives=derivatives,
                                         relation_seed=self.seed, projected_values=projected_values)
-        batch = stack_field_conditions([binding.pack(request)], device)
+        response = self.model.response is not None
+        receiver = self.model.signed_receiver
+        value_width = receiver.value.in_features if response and receiver is not None else None
+        batch = stack_field_conditions([binding.pack(request)], device, response=response, receiver_value_dim=value_width)
         _, noise = matched_inputs(source, seed, count, first_slot, device)
         result = integrate_field_flow(self.model, batch, noise[None, :, :len(source["members"])], return_trace=trace)
         if trace:

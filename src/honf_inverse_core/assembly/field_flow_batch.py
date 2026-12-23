@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 
-def stack_field_conditions(packets, device="cpu", *, owners=None):
+def stack_field_conditions(packets, device="cpu", *, owners=None, response=False, receiver_value_dim=None):
     """Pad scene records and keep a sparse map from source atoms to paths."""
     packets = tuple(packets)
     if not packets:
@@ -31,7 +31,12 @@ def stack_field_conditions(packets, device="cpu", *, owners=None):
 
     arrays = {name: source_arrays(name, owners)
               for name in ("members", "member_positions", "free", "axis_reference")}
-    if any(source.projected_values is not None for source in sources):
+    effect_request = None
+    if response:
+        from .field_effect_batch import stack_effect_request
+
+        effect_request = stack_effect_request(packets, device, owners, row_count, receiver_value_dim)
+    elif any(source.projected_values is not None for source in sources):
         if any(source.projected_values is None for source in sources):
             raise ValueError("Each scene in a signed receiver batch requires an explicit value chart")
         arrays["projected_values"] = source_arrays("projected_values", owners)
@@ -91,7 +96,7 @@ def stack_field_conditions(packets, device="cpu", *, owners=None):
         arrays[f"{name}_order"] = np.argsort(index, kind="stable")
         arrays[f"{name}_lengths"] = np.bincount(index, minlength=size)
     module = ~role
-    if "projected_values" in arrays:
+    if "projected_values" in arrays or (effect_request is not None and effect_request[0].projected.shape[-1]):
         # Preserve the two coefficient sides under each receiver and donor.
         for label, keys, size in (("receiver", (read * receivers + receiver) * 2 + side,
                                    batch * row_count * receivers * 2),
@@ -107,4 +112,11 @@ def stack_field_conditions(packets, device="cpu", *, owners=None):
                   atom_rows=np.concatenate(atom_rows), atom_lengths=np.concatenate(atom_lengths),
                   route_atoms=np.concatenate(cols), route_lengths=np.concatenate(lengths),
                   route_coefficients=np.concatenate(coefficients))
-    return {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
+    result = {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
+    if effect_request is not None:
+        result["effect_request"] = effect_request
+        effects = effect_request[0]
+        if effects.projected.shape[-1]:
+            result["projected_values"] = effects.projected
+            result["projected_values_available"] = effects.projected_valid
+    return result

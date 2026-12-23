@@ -4,13 +4,26 @@ import torch
 from torch import nn
 from torch.nn.functional import silu
 
+from .inventory_network import mlp
 from .joint_network import _pool
+
+
+class ResponseMotion(nn.Module):
+    """Combine signed response summaries, axis probes, time and noisy motion."""
+
+    def __init__(self, width, path):
+        super().__init__()
+        self.output = mlp(5 * width + 2, width, path)
+
+    def forward(self, features, state, time):
+        condition = features[:, None].expand(*state.shape, -1)
+        return self.output(torch.cat((condition, state[..., None], time[..., None]), -1))
 
 
 class SignedReceiver(nn.Module):
     """The extra branch starts at zero, leaving the shared flow intact."""
 
-    def __init__(self, value_dim, heads, member_dim, query_dim, axes, path, width=32):
+    def __init__(self, value_dim, heads, member_dim, query_dim, axes, path, width=32, response_width=None):
         super().__init__()
         self.width = width
         self.value = nn.Linear(value_dim, width, bias=False)
@@ -25,6 +38,7 @@ class SignedReceiver(nn.Module):
         self.noisy = nn.Linear(2, width)
         self.output = nn.Linear(width, path, bias=False)
         nn.init.zeros_(self.output.weight)
+        self.response_motion = None if response_width is None else ResponseMotion(response_width, path)
 
     def forward(self, batch, sites, members):
         n, owners, _ = members.shape
@@ -43,6 +57,8 @@ class SignedReceiver(nn.Module):
         # Compute head projections once per member. Each edge sees one fixed
         # donor message, so contracting its demand-weighted sites first is exact.
         values = self.value(batch["projected_values"])[record, donor]
+        if "projected_values_available" in batch:
+            values = values * batch["projected_values_available"][record, donor, None, None]
         message = (values * gamma[..., None]).sum(1)
         atoms = batch["atoms"]
         # Public atom suffix: value, coefficient, measure, importance, desired,
@@ -78,6 +94,9 @@ class SignedReceiver(nn.Module):
         reduced = self.sides(pooled.transpose(2, 3).flatten(-2))
         return reduced * (weight.sum((1, 3)) > 0)
 
-    def motion(self, features, state, time):
+    def motion(self, features, state, time, response=None):
         details = features[:, None] + self.noisy(torch.stack((state, time), -1))
-        return self.output(silu(details))
+        motion = self.output(silu(details))
+        if self.response_motion is not None:
+            motion = motion + self.response_motion(response, state, time)
+        return motion

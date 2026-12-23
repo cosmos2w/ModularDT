@@ -106,7 +106,8 @@ class FieldTraining:
     def __init__(self, *, bank, r9, normalization_path, configuration, seed, run, device, technical,
                  response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None,
                  preference_replay=None, weak_velocity_weight=None, include_unguarded_preferences=None,
-                 include_protected_reversals=None, analytic_replay_path=None):
+                 include_protected_reversals=None, analytic_replay_path=None,
+                 replay_allocation=None, replay_records=None, effect_mode=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -120,6 +121,18 @@ class FieldTraining:
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        self.replay_study = None
+        self.effect_mode = effect_mode
+        if replay_allocation or replay_records or effect_mode:
+            if (not replay_records or not replay_allocation or preference_replay != "interleaved"
+                    or analytic_replay_path or include_unguarded_preferences or not include_protected_reversals
+                    or not self.recipe.velocity or not bridge_time_schedule):
+                raise ValueError("Allocated replay requires protected hard slots and per-question interleaved replay")
+            self.input_paths.update(replay_allocation=replay_allocation, replay_records=str(replay_records))
+            if effect_mode:
+                if receiver_values is None:
+                    raise ValueError("The response comparison requires the signed parent configuration")
+                self.input_paths["effect_mode"] = effect_mode
         if analytic_replay_path:
             self.input_paths["analytic_replay_path"] = True
         if (include_unguarded_preferences or include_protected_reversals) and preference_replay is None:
@@ -185,6 +198,34 @@ class FieldTraining:
         self._binding = lru_cache(maxsize=None)(self._prepare)
         self.packet = lru_cache(maxsize=160_000)(self._packet)
 
+    def prepare_replay(self, run, device, batch_size):
+        from math import ceil
+
+        from honf_inverse_core.assembly.field_replay_fit import ReplayStudy
+        from .field_replay import allocation_replay
+
+        supervised = self.effect_mode is not None
+        batches = {
+            split: allocation_replay(
+                self, self.input_paths["replay_records"], allocation=self.input_paths["replay_allocation"],
+                batches=ceil(self.size(split) / batch_size), device=device,
+                response=supervised, monitor=split == "monitoring",
+            ) for split in ("training", "monitoring")
+        }
+        supervisor = None
+        if supervised:
+            from .field_effect_supervision import ThermalEffectSupervision
+            from .field_multi_request import Round13FieldOrders
+
+            supervisor = ThermalEffectSupervision(Round13FieldOrders.from_training(self), self._binding, seed=self.seed)
+            self.provider["effect_sampling"] = dict(
+                seed=self.seed, fidelity_slots={"measured": 2, "weak": 4}, sites=128, diagnostic_epoch=1001,
+                selection="Physical identity and distance rotation, systematic quadrature using source, epoch and fidelity",
+            )
+        self.replay_study = ReplayStudy(batches, run, self.effect_mode, supervisor)
+        self.provider["replay"] = {key: replay.definition for key, replay in batches.items()}
+        return batches
+
     def size(self, split):
         return {"training": len(self.train_indices), "monitoring": len(self.monitor), "training_diagnostic": 0}[split]
 
@@ -192,6 +233,8 @@ class FieldTraining:
         state = dict(records=self.records, sampler=self.bank.state_dict())
         if self._bridge_schedule is not None:
             state["bridge_question_visits"] = self._bridge_schedule.state_dict()
+        if self.replay_study is not None:
+            state["allocated_replay"] = self.replay_study.state_dict()
         return state
 
     def load_state_dict(self, state):
@@ -199,6 +242,8 @@ class FieldTraining:
             raise ValueError("Saved paired velocity bridge time schedule differs")
         if self._bridge_schedule is not None:
             self._bridge_schedule.load_state_dict(state["bridge_question_visits"])
+        if self.replay_study is not None:
+            self.replay_study.load_state_dict(state["allocated_replay"])
         self.bank.load_state_dict(state["sampler"])
         self.records = state["records"]
         length = self.records * self.exposure_dtype.itemsize
@@ -228,11 +273,20 @@ class FieldTraining:
         law = self.bank.power_laws(index)[request_index]
         return self._binding(index, "fixed" if law == "conserved" else law).pack(self.bank.requests(index)[request_index])
 
+    def extra_packet(self, source, request, law):
+        """Use the original private sampler's chart for a new public field request."""
+        return self._binding(source, "fixed" if law == "conserved" else law).pack(request)
+
     def model(self):
         index = self.monitor[0]
-        example = stack_field_conditions([self.packet(index, 0)])
+        example = stack_field_conditions([self.packet(index, 0)], response=self.effect_mode is not None)
         dims = field_model_dimensions(example)
-        return FieldFlow(**dims), dims
+        model = FieldFlow(**dims)
+        if self.effect_mode:
+            from honf_inverse_core.assembly.field_effects import FiniteEffectDecoder
+
+            model.private_decoder = FiniteEffectDecoder(model.response.width, dims["axes"])
+        return model, dims
 
     def batch(self, split, indices, *, epoch, device):
         monitor = split != "training"
@@ -266,4 +320,5 @@ class FieldTraining:
         draws = None if self._bridge_noise is None else self._bridge_noise(epoch)
         if training and self._bridge_schedule is not None:
             draws = self._bridge_schedule.draws(draws, visits)
-        return pack_visits(visits, self.packet, *self._noise(epoch), device=device, bridge_draws=draws)
+        return pack_visits(visits, self.packet, *self._noise(epoch), device=device, bridge_draws=draws,
+                           response=self.effect_mode is not None)

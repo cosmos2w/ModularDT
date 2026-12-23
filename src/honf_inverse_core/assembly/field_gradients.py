@@ -33,6 +33,9 @@ def review_field_gradients(model, data, epoch, *, objective, definitions, replay
     """Separate fixed diagnostic visits from the provider's sampler and validation."""
     weights = {item["name"]: item["weight"] for item in definitions["loss_terms"]}
     from .field_replay import REPLAY_TERMS
+    from .field_replay_fit import EFFECT_TERMS
+
+    study = getattr(data, "replay_study", None)
 
     device = next(model.parameters()).device
     indices = list(range(min(16, data.size("monitoring"))))
@@ -41,10 +44,20 @@ def review_field_gradients(model, data, epoch, *, objective, definitions, replay
         for visit, family in enumerate(("hard_reversal", "preference")):
             flow, pairs = data.diagnostic_batch(indices, visit=visit, device=device)
             values = objective(model, flow, pairs, sources=len(indices), pair_diagnostics=True)
-            losses = {key: getattr(values, key) for key in weights if key not in REPLAY_TERMS}
+            losses = {key: getattr(values, key) for key in weights if key not in REPLAY_TERMS + EFFECT_TERMS}
             if replay is not None:
-                group = next(i for i, item in enumerate(replay.batches) if item is not None)
-                count, terms = replay.calculate(model, group, epoch, monitor=True)
+                if study is None:
+                    group = next(i for i, item in enumerate(replay.batches) if item is not None)
+                    count, terms = replay.calculate(model, group, epoch, monitor=True)
+                else:
+                    group = 0
+                    result = replay.calculate(model, group, epoch, monitor=True)
+                    count, terms = result.scheduled, result.losses
+                    if study.effect_mode:
+                        errors, _ = study.effect_terms(
+                            model, [data.monitor[i] for i in indices], epoch=epoch, device=device, training=False,
+                        )
+                        losses.update(zip(EFFECT_TERMS, errors.mean(1), strict=True))
                 losses.update(zip(REPLAY_TERMS, terms, strict=True))
             stats = _term_gradients(model, losses, weights)
             stats["paired_components"] = {k: float(v.detach()) for k, v in values.pair_diagnostics.items()}

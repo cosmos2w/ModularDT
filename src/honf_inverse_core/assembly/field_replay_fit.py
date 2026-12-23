@@ -1,0 +1,114 @@
+"""Bookkeeping and gradient boundaries for stratified paired replay."""
+
+from pathlib import Path
+
+import torch
+
+from .field_conditional_replay import REPLAY_EXPOSURE
+from .field_effect_scoring import finite_effect_loss
+from .field_replay import REPLAY_TERMS
+from .field_replay_allocation import REPLAY_STATISTICS
+from .multiregion_recording import recording_definitions
+
+EFFECT_MODES = ("detached", "coupled", "measured_only")
+EFFECT_TERMS = ("measured_change", "measured_contrast", "weak_change", "weak_contrast")
+EFFECT_WEIGHTS = (.2 / 1.2, .1 / 1.2, .04 / 1.2, .02 / 1.2)
+
+
+def record_allocation(metrics, effect_mode):
+    """Record the coefficient of every term independently of its reduction."""
+    if effect_mode:
+        effects = recording_definitions(zip(EFFECT_TERMS, EFFECT_WEIGHTS, strict=True))
+        metrics["loss_terms"].extend(effects["loss_terms"])
+        metrics["total_accumulation_order"].extend(EFFECT_TERMS)
+    for table in ("training_columns", "validation_columns"):
+        columns = metrics[table]
+        if effect_mode:
+            for item in effects[table]:
+                if item["name"].removesuffix("_eligible") in EFFECT_TERMS:
+                    item["meaning"] = ("Sources with available targets" if item["name"].endswith("_eligible")
+                                       else "Quadrature-weighted standardized Huber error per scheduled source")
+                    columns.append(item)
+        for column in columns:
+            if column["name"] in REPLAY_TERMS:
+                column["meaning"] = "Sum of stratum means with confidence and declared population shares"
+            if column["name"] == "total":
+                column["meaning"] = "Reported weighted component sum across the two successive optimizer applications"
+        for name in REPLAY_STATISTICS:
+            mass = name.endswith("_mass")
+            columns.append(dict(name=name, dtype="float" if mass else "int",
+                                unit="dimensionless" if mass else "count",
+                                meaning="Sum over slots of " + name.replace("_", " ")))
+    metrics["training_reduction"] = metrics["training_reduction"].split(" Replay every")[0] + (
+        " Apply the ordinary gradient, then reevaluate replay and apply its gradient with the same AdamW moments."
+        " Each replay term averages confidence times loss over scheduled slots in each stratum, including zeros."
+        " The batch factor is applications per epoch times stratum share divided by stratum size."
+        " Report the mean of those applications. These two updates are evaluated at different parameters.")
+    metrics["validation_reduction"] = (
+        "Fixed exposed FIT questions and noise. Replay covers original protected preference comparisons only.")
+    if effect_mode:
+        metrics["training_columns"].extend([
+            dict(name="private_gradient_norm", dtype="float", unit="dimensionless",
+                 meaning="Mean pre-clip gradient norm on the private decoder at replay applications"),
+            dict(name="private_clipped_fraction", dtype="float", unit="fraction",
+                 meaning="Fraction of replay applications clipping the private decoder independently"),
+        ])
+        metrics["training_reduction"] += (
+            " Finite changes and within-fidelity contrasts use the original source batch at the replay application."
+            " Average per source and channel, include zeros for missing groups. Clip the private decoder separately."
+            f" Shared auxiliary gradients use mode {effect_mode}.")
+        metrics["validation_reduction"] += " Evaluate the finite changes on a fixed exposed site and action sample."
+
+
+def response_errors(model, example, *, detached):
+    prediction = model.private_decoder(model.response, example.sites, example.actions, detached=detached)
+    losses = finite_effect_loss(prediction, example.changes, example.valid, example.weights,
+                                action_valid=example.action_valid)
+    available = (example.action_valid & example.valid.any((-1, -2))).sum(1)
+    return (losses.absolute, losses.contrast), ((available > 0).sum(), (available > 1).sum())
+
+
+class ReplayStudy:
+    """Keep slot counters and append position under the training provider's recovery state."""
+
+    def __init__(self, batches, run, effect_mode=None, supervision=None):
+        self.batches = batches
+        self.ledger = Path(run) / "metrics/paired_exposures.bin"
+        self.rows = 0
+        self.effect_mode = effect_mode
+        self.supervision = supervision
+        if effect_mode is not None and (effect_mode not in EFFECT_MODES or supervision is None):
+            raise ValueError("Finite-response fitting requires a private supervision provider and gradient boundary")
+
+    def state_dict(self):
+        return {"rows": self.rows, "training": self.batches["training"].state_dict()}
+
+    def load_state_dict(self, state):
+        self.batches["training"].load_state_dict(state["training"])
+        self.rows = state["rows"]
+        if self.rows or self.ledger.exists():
+            length = self.rows * REPLAY_EXPOSURE.itemsize
+            with self.ledger.open("r+b") as stream:
+                if stream.seek(0, 2) < length:
+                    raise ValueError("Missing paired exposures before the recovery point")
+                stream.truncate(length)
+
+    def append(self, exposure):
+        if exposure.dtype != REPLAY_EXPOSURE:
+            raise ValueError("Unexpected paired exposure layout")
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger.open("ab") as stream:
+            if stream.tell() != self.rows * exposure.dtype.itemsize:
+                raise ValueError("Unexpected paired exposure append position")
+            exposure.tofile(stream)
+        self.rows += len(exposure)
+
+    def effect_terms(self, model, sources, *, epoch, device, training):
+        values, counts = [], []
+        for fidelity in ("measured", "weak"):
+            detached = self.effect_mode == "detached" or (self.effect_mode == "measured_only" and fidelity == "weak")
+            example = self.supervision.batch(sources, epoch if training else 1001, fidelity=fidelity, device=device)
+            errors, eligible = response_errors(model, example, detached=detached)
+            values.extend(errors)
+            counts.extend(eligible)
+        return torch.stack(values), torch.stack(counts)

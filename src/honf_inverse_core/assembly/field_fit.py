@@ -9,6 +9,8 @@ from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.reproducibility import seed_all
 
 from .field_recipes import CONFIGURATIONS
+from .field_replay_fit import EFFECT_TERMS, EFFECT_WEIGHTS, record_allocation
+from .field_replay_allocation import REPLAY_STATISTICS
 from .field_replay import PreferenceReplay, REPLAY_DRAWS, REPLAY_TERMS
 from .field_objective import FIELD_LOSS_NAMES as TERMS, FIELD_LOSS_WEIGHTS as WEIGHTS
 from .multiregion_fit import fit_multiregion, resolved_configuration
@@ -104,6 +106,11 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     if (mode is None) != (replay is None):
         raise ValueError("Saved preference replay mode differs from the active batches")
     all_terms, all_weights = (terms, weights) if replay is None else (terms + REPLAY_TERMS, weights + (1., 1.))
+    study = getattr(data, "replay_study", None)
+    effects = study is not None and study.effect_mode
+    if effects:
+        all_terms += EFFECT_TERMS
+        all_weights += EFFECT_WEIGHTS
     components_count = len(terms) + 2
     if (tuple(definitions["total_accumulation_order"]) != all_terms
             or tuple(t["weight"] for t in definitions["loss_terms"]) != all_weights):
@@ -121,15 +128,26 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     replayed = 0
     replay_sums = sums.new_zeros(len(REPLAY_TERMS)) if replay is not None else None
 
+    stats = dict.fromkeys(REPLAY_STATISTICS, 0.)
+    shared = [p for name, p in model.named_parameters() if not name.startswith("private_decoder.")]
+    if effects:
+        effect_sums = sums.new_zeros(len(EFFECT_TERMS))
+        effect_counts = eligible.new_zeros(len(EFFECT_TERMS))
+        private_norms, private_clipped = norms.clone(), clipped.clone()
+
     @torch.no_grad()
-    def advance():
-        nonlocal norms, clipped, updates
+    def advance(*, private=False):
+        nonlocal norms, clipped, updates, private_norms, private_clipped
         if capture_gradients:
             for name, parameter in trainable:
                 if parameter.grad is not None:
                     group = name.partition(".")[0]
                     gradient_squares[group] = gradient_squares.get(group, 0) + parameter.grad.square().sum()
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+        norm = torch.nn.utils.clip_grad_norm_(shared, gradient_clip)
+        if private:
+            magnitude = torch.nn.utils.clip_grad_norm_(model.private_decoder.parameters(), gradient_clip)
+            private_norms += magnitude
+            private_clipped += magnitude > gradient_clip
         norms += norm
         if data.recipe.focus:
             clipped += norm > gradient_clip
@@ -151,8 +169,25 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                     advance()
                     optimizer.zero_grad(set_to_none=True)
                 extra = replay.calculate(model, index_in_epoch, epoch, monitor=not training)
-                if training and extra is not None:
-                    sum(extra[1]).backward()
+                if study is not None:
+                    for name, value in extra.statistics.items():
+                        stats[name] += value
+                    if training:
+                        study.append(extra.exposure)
+                    extra = extra.scheduled, extra.losses
+                if extra is not None:
+                    replay_loss = sum(extra[1])
+                    if effects:
+                        sources = data.train_indices if training else data.monitor
+                        errors, observed = study.effect_terms(
+                            model, [sources[i] for i in indices.tolist()], epoch=epoch, device=device, training=training,
+                        )
+                        effect_sums += errors.detach().double().sum(1)
+                        effect_counts += observed
+                        for term, weight in zip(errors, EFFECT_WEIGHTS, strict=True):
+                            replay_loss = replay_loss + term.sum() * (weight * replay.batches / count)
+                    if training:
+                        replay_loss.backward()
         with torch.no_grad():
             seen += size
             components = [getattr(values, key) for key in (*terms, "measured_discrepancy", "weak_discrepancy")]
@@ -173,17 +208,26 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                 advance()
             if extra is not None:
                 questions, losses = extra
-                replay_sums += torch.stack(losses).double() * questions
+                replay_sums += torch.stack(losses).double() * (questions if study is None else 1)
                 replayed += questions
                 if training and mode == "interleaved":
-                    advance()
+                    advance(private=effects)
     if seen != count:
         raise ValueError("An epoch must use the entire declared source order exactly once")
     row = dict(zip((*terms, *DIAGNOSTICS), (sums / count).tolist(), strict=True))
     if replay is not None:
         if replayed != replay.size:
             raise ValueError("Replay did not cover every comparison exactly once")
-        row.update(zip(REPLAY_TERMS, (replay_sums / replayed).tolist(), strict=True))
+        denominator = replayed if study is None else replay.batches
+        row.update(zip(REPLAY_TERMS, (replay_sums / denominator).tolist(), strict=True))
+        if study is not None:
+            row.update({key: value if key.endswith("_mass") else int(value) for key, value in stats.items()})
+        if effects:
+            row.update(zip(EFFECT_TERMS, (effect_sums / count).tolist(), strict=True))
+            row.update({f"{key}_eligible": n for key, n in zip(EFFECT_TERMS, effect_counts.tolist(), strict=True)})
+            if training:
+                row.update(private_gradient_norm=private_norms.item() / replay.batches,
+                           private_clipped_fraction=private_clipped.item() / replay.batches)
         row.update({f"{key}_eligible": replayed for key in REPLAY_TERMS})
     row.update(epoch=epoch, base_visits=count, total=sum(row[key] * w for key, w in zip(all_terms, all_weights, strict=True)))
     row.update({f"{key}_eligible": value for key, value in zip(terms, eligible.tolist(), strict=True)})
@@ -223,11 +267,15 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
         )
         metrics["validation_reduction"] += " Exclude supplementary hard reversals from the replay monitor."
     batches = None
-    if mode is not None:
+    if config.get("replay_allocation"):
+        batches = data.prepare_replay(run, device, config["batch_size"])
+        record_allocation(metrics, data.effect_mode)
+    elif mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,
                                            analytic_path=analytic_path,
                                            batches=math.ceil(data.size(split) / config["batch_size"]))
                    for split in ("training", "monitoring")}
+    if batches is not None:
         config["replay_comparisons"] = {split: lesson.size for split, lesson in batches.items()}
         config["replay_draws"] = REPLAY_DRAWS
     epoch_fn = fit_epoch
@@ -257,5 +305,6 @@ def restore_model(checkpoint, device):
     if state["schema"] != CHECKPOINT_SCHEMA or state["configuration"] not in CONFIGURATIONS:
         raise ValueError("Expected a field-edit flow checkpoint")
     model = FieldFlow(**state["dimensions"])
-    model.load_state_dict(state["model"])
+    public = {key: value for key, value in state["model"].items() if not key.startswith("private_decoder.")}
+    model.load_state_dict(public)
     return model.eval().to(device), state["normalization"], state["configuration"], state["seed"], state["epoch"]
