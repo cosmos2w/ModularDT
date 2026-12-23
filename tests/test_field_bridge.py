@@ -2,6 +2,8 @@ import numpy as np
 import torch
 
 from honf_inverse_core.assembly.field_bridge import PairedBridgeDraws, bridge_targets
+from honf_inverse_core.assembly.field_flow import FieldFlowContext
+from honf_inverse_core.assembly.field_scale import posterior_velocity
 from honf_inverse_core.assembly.joint_coordinates import tangent
 from honf_inverse_core.assembly.field_visits import visit_noise
 
@@ -106,3 +108,57 @@ def test_bridge_orthogonal_chart_covariance_mixed_ranks_and_empty_support():
     empty = bridge_targets(projectors, ranks, actions[:, :0], probabilities[:, :, :0], noise,
                            PairedBridgeDraws(noise.new_zeros(4), noise.new_zeros(4, 2)))
     assert not empty.difference.any() and not empty.overlap.any() and not empty.oriented_energy.any()
+
+
+def test_scale_posterior_and_mixture_recover_the_unconditional_bridge_velocity():
+    actions = torch.tensor([-2., 0., 1., 2.], dtype=torch.float64)
+    labels = torch.tensor([[1, 0, 2, 2]]).repeat(3, 1)
+    law = torch.tensor([[[.6, .1, .2, .1], [0., .4, .1, .5]]], dtype=torch.float64).repeat(3, 1, 1)
+    law[2, 0] = 0.
+    noise = torch.tensor([[[[.7]], [[-.4]]]], dtype=torch.float64).repeat(3, 1, 1, 1)
+    projector = noise.new_ones((3, 1, 1))
+    projector[1] = 0
+    times = noise.new_full((3,), .25)
+    draws = PairedBridgeDraws(times, noise.new_tensor([[.2, .91]]).repeat(3, 1))
+    goals, posterior = bridge_targets(projector, torch.tensor([1, 0, 1]),
+                                      actions.reshape(1, 4, 1, 1).expand(3, -1, -1, -1),
+                                      law, noise, draws, action_scale=labels, scale_count=3)
+    state = goals.state[0, :, 0, 0].numpy()
+    points = actions.numpy()
+    likelihood = np.exp(-.5 * ((state[:, None] - .25 * points) / .75)**2)
+    weighted = likelihood[:, None] * law[0].numpy()
+    expected = np.stack([weighted[..., labels[0].numpy() == scale].sum(-1) for scale in range(3)], axis=-1)
+    expected /= weighted.sum(-1, keepdims=True)
+    np.testing.assert_allclose(posterior[0].numpy(), expected, atol=1e-15, rtol=0)
+    assert not posterior[0, :, 1, 1].any()
+    assert not posterior[1:].any()
+
+    class _ExactWithinScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.rate = torch.nn.Parameter(torch.tensor(1., dtype=torch.float64))
+
+        def condition_rollout_scale(self, context, classes):
+            return context._replace(scale_features=classes)
+
+        def velocity(self, context, state, time):
+            side = context.members % 2
+            allowed = (labels[0, None] == context.scale_features[:, None])
+            target = law[0, side] * allowed
+            assert (target.sum(-1) > 0).all()
+            measure = (state - time[:, None, None, None] * actions) / (1 - time[:, None, None, None])
+            joint = (-.5 * measure.square().sum(-2)).exp() * target[:, None]
+            mean = joint @ actions / joint.sum(-1)
+            return self.rate * ((mean - state[..., 0, 0]) / (1 - time[:, None]))[..., None, None]
+
+    model = _ExactWithinScale()
+    fields = dict(members=torch.arange(6))
+    context = FieldFlowContext._make(fields.get(name) for name in FieldFlowContext._fields)
+    velocity, work = posterior_velocity(model, context, goals.state.repeat_interleave(2, dim=0),
+                                       times.repeat_interleave(2), posterior.transpose(1, 2).flatten(0, 1))
+    assert work == 10
+    torch.testing.assert_close(velocity[::2] - velocity[1::2], goals.difference.detach(), atol=1e-15, rtol=0)
+    assert torch.autograd.grad(velocity[0].square().sum(), model.rate)[0] > 0
+    empty = bridge_targets(projector, torch.tensor([1, 0, 1]), actions.new_zeros((3, 0, 1, 1)),
+                           law[:, :, :0], noise, draws, action_scale=labels[:, :0], scale_count=3)
+    assert empty[1].shape == (3, 2, 2, 3) and not empty[1].any()

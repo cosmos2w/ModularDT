@@ -14,7 +14,9 @@ from .field_conditional_replay import (
     exposure_rows,
     replay_values,
 )
+from .field_feasibility import FeasibilityEvaluation
 from .field_replay import REPLAY_DRAWS
+from .field_scale import ScaleReplayEvaluation, replay_scale_loss
 
 REPEATED_ANCHOR_REPLAY = "Repeated_Anchor_Replay"
 MULTI_REQUEST_REPLAY = "Multi_Request_Replay"
@@ -60,11 +62,14 @@ class ReplayEvaluation:
     scheduled: int
     exposure: np.ndarray
     statistics: dict
+    feasibility: FeasibilityEvaluation | None = None
+    scale: ScaleReplayEvaluation | None = None
 
 
 class StratifiedReplay:
     def __init__(self, original, supplemental, hard, packet, *, allocation, batches, seed,
-                 device, response=False, receiver_value_dim=None, monitor=False):
+                 device, response=False, receiver_value_dim=None, monitor=False, feasibility=None,
+                 scale_classes=(), scale_labels=None):
         if allocation not in REPLAY_ALLOCATIONS or batches < 1:
             raise ValueError("Expected a declared replay allocation and one or more optimizer applications")
         self.strata = tuple(map(tuple, (original, supplemental, hard)))
@@ -77,6 +82,11 @@ class StratifiedReplay:
         self.receiver_value_dim = receiver_value_dim
         self.allocation = allocation
         self.monitor = monitor
+        self.feasibility = feasibility
+        self.scale_classes = tuple(scale_classes)
+        self.scale_labels = scale_labels
+        if bool(self.scale_classes) != (scale_labels is not None):
+            raise ValueError("Declare both the scale classes and the native action labels")
         self.sampler = ConditionalReplaySampler(seed, match_slot_time=True)
         if not self.size:
             raise ValueError("Expected scheduled slots for replay")
@@ -92,7 +102,7 @@ class StratifiedReplay:
                 continue
             for category in entry.by_category:
                 available[category[0][0].category] += len(category)
-        return {
+        definition = {
             "allocation": self.allocation,
             "slots": dict(zip(REPLAY_STRATA, self.counts, strict=True)),
             "shares": dict(zip(REPLAY_STRATA, self.shares, strict=True)),
@@ -106,6 +116,11 @@ class StratifiedReplay:
                 "edits": "fidelity-specific answer indices in the saved source action bank",
             },
         }
+        if self.feasibility is not None:
+            definition["feasibility"] = self.feasibility.definition
+        if self.scale_labels is not None:
+            definition["scale_classes"] = list(self.scale_classes)
+        return definition
 
     def state_dict(self):
         return self.sampler.state_dict()
@@ -146,8 +161,20 @@ class StratifiedReplay:
             zero = next(model.parameters()).sum() * 0.
             return ReplayEvaluation((zero, zero), scheduled, np.empty(0, dtype=REPLAY_EXPOSURE), stats)
         sample = self.sampler.draw(active, self.packet, device=self.device, monitor=monitor,
-                                   response=self.response, receiver_value_dim=self.receiver_value_dim)
-        flow, velocity = replay_values(model, sample)
+                                   response=self.response, receiver_value_dim=self.receiver_value_dim,
+                                   scale_labels=self.scale_labels)
+        selected = []
+        if self.feasibility is not None:
+            slots = self.feasibility.selection(epoch, monitor=monitor)
+            selected = [i for i, question in enumerate(active) if question.slot_key in slots]
+        scaled = self.scale_labels is not None
+        context = model.encode(sample.batch.conditions) if selected or scaled else None
+        values = replay_values(model, sample, context=context, return_work=scaled)
+        flow, velocity = values[:2]
         weights = flow.new_tensor(factors) * sample.batch.weight
         exposure = np.empty(0, dtype=REPLAY_EXPOSURE) if monitor else exposure_rows(sample, epoch)
-        return ReplayEvaluation(((weights * flow).sum(), (weights * velocity).sum()), scheduled, exposure, stats)
+        endpoint = (self.feasibility.evaluate(model, context, sample, selected, sampler=self.sampler, monitor=monitor)
+                    if selected else None)
+        scale = replay_scale_loss(model, context, sample.batch, weights, values[2]) if scaled else None
+        return ReplayEvaluation(((weights * flow).sum(), (weights * velocity).sum()), scheduled, exposure, stats,
+                                endpoint, scale)

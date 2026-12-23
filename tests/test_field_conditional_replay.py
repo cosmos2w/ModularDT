@@ -24,6 +24,8 @@ from honf_inverse_core.assembly.field_encoding import (
     FieldScene,
     prepare_field_scene,
 )
+from honf_inverse_core.assembly.field_feasibility import EndpointConstraints, ReplayFeasibility
+from honf_inverse_core.assembly.field_flow import FieldFlowContext
 from honf_inverse_core.assembly.field_replay_allocation import (
     MULTI_REQUEST_REPLAY,
     POOLED_MULTI_REQUEST_REPLAY,
@@ -168,6 +170,118 @@ class _Velocity(torch.nn.Module):
 
     def velocity(self, context, state, time):
         return self.rate * state
+
+
+class _EndpointVelocity(_Velocity):
+    def encode(self, conditions):
+        return FieldFlowContext._make(conditions.get(name) for name in FieldFlowContext._fields)
+
+
+class _TerminalConstraints:
+    definition, columns = {}, ()
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, final, requests):
+        self.calls.append((final.detach(), requests))
+        value = final[:, 0, 0].abs() + .1
+        residual = torch.stack((value, -value, value + 100), dim=1)
+        free = torch.tensor([[True, True, False]], device=final.device).expand_as(residual)
+        return EndpointConstraints(residual, free, 0, {})
+
+
+def test_feasibility_slot_rotation_public_noise_and_terminal_gradient():
+    question, packets = _question()
+    slots = tuple(replace(question, source=i) for i in range(19))
+    adapter = _TerminalConstraints()
+    penalty = ReplayFeasibility(.05, adapter, reversed(slots), requested_scale=lambda item: item.source < 9)
+    measurement = ReplayFeasibility(0., adapter, slots, requested_scale=lambda item: item.source < 9)
+    phase = [penalty.selection(epoch, monitor=False) for epoch in range(1, 9)]
+    assert [len(selected) for selected in phase] == [3, 3, 3, 2, 2, 2, 2, 2]
+    assert set.union(*(set(selected) for selected in phase)) == {item.slot_key for item in slots}
+    assert all(1 <= sum(key[0] < 9 for key in selected) <= 2 for selected in phase)
+    assert penalty.selection(13, monitor=True) == measurement.selection(1, monitor=True)
+    assert phase == [measurement.selection(epoch, monitor=False) for epoch in range(1, 9)]
+    with pytest.raises(ValueError, match="unique replay slot"):
+        ReplayFeasibility(.05, adapter, (*slots, slots[0]))
+
+    def packet(_, index):
+        return packets[index]
+
+    sampler, model = ConditionalReplaySampler(3), _EndpointVelocity()
+    packed = sampler.draw(slots, packet)
+    index = [i for i, slot in enumerate(slots) if slot.slot_key in phase[0]]
+    context = model.encode(packed.batch.conditions)
+    original_rng = torch.random.get_rng_state()
+    measured = measurement.evaluate(model, context, packed, index, sampler=sampler, monitor=False)
+    trained = penalty.evaluate(model, context, packed, index, sampler=sampler, monitor=False)
+    assert torch.equal(original_rng, torch.random.get_rng_state())
+    assert not measured.loss_sum.requires_grad
+    assert torch.equal(measured.loss_sum, trained.loss_sum)
+    end, requests = adapter.calls[-1]
+    assert len(adapter.calls) == 2
+    assert requests == tuple((i, request) for i in index for request in question.pair.request_indices)
+    expected_end = packed.batch.noise[index, 0].repeat_interleave(2, dim=0) * (1 + model.rate / 8) ** 8
+    torch.testing.assert_close(end, expected_end)
+    assert torch.equal(end[::2], end[1::2])
+    expected_loss = (expected_end[:, 0, 0].abs() + .1).square().sum() / 4
+    torch.testing.assert_close(trained.loss_sum, expected_loss)
+    torch.testing.assert_close(torch.autograd.grad(trained.loss_sum, model.rate)[0],
+                               torch.autograd.grad(expected_loss, model.rate)[0])
+    assert trained.statistics["feasibility_velocity_evaluations"] == 16 * len(index)
+    assert trained.statistics["feasibility_free_groups"] == 4 * len(index)
+
+
+def test_feasibility_control_preserves_replay_exposure_bytes_and_scale_gate_boundary():
+    class _ScaleVelocity(_EndpointVelocity):
+        def __init__(self):
+            super().__init__()
+            self.gate = torch.nn.Parameter(torch.tensor(.7))
+            self.uniforms = []
+
+        def sample_rollout_scale(self, context, uniform):
+            assert not torch.is_grad_enabled()
+            self.uniforms.append(uniform)
+            return (uniform <= self.gate).float()
+
+        def condition_rollout_scale(self, context, scale):
+            return context._replace(axis_state=scale)
+
+        def velocity(self, context, state, time):
+            if context.axis_state is not None:
+                assert not context.axis_state.requires_grad
+                state = (1 + context.axis_state[:, None, None]) * state
+            return super().velocity(context, state, time)
+
+    question, packets = _question()
+    slots = [replace(question, source=i) for i in range(9)]
+
+    def lesson(feasibility=None):
+        return StratifiedReplay(slots, (), (), lambda _, req: packets[req], allocation=MULTI_REQUEST_REPLAY,
+                                batches=2, seed=7, device="cpu", feasibility=feasibility)
+
+    model = _ScaleVelocity()
+    adapter = _TerminalConstraints()
+    default = lesson()
+    measured = lesson(ReplayFeasibility(0., adapter, slots))
+    trained = lesson(ReplayFeasibility(.05, adapter, slots))
+    for index in range(2):
+        original, control, active = (mode.calculate(model, index, 1, monitor=False)
+                                     for mode in (default, measured, trained))
+        assert original.exposure.tobytes() == control.exposure.tobytes() == active.exposure.tobytes()
+        assert original.statistics == control.statistics == active.statistics
+        for before, after in zip(original.losses, active.losses, strict=True):
+            assert torch.equal(before, after)
+        assert control.feasibility.statistics.keys() == active.feasibility.statistics.keys()
+        assert torch.equal(control.feasibility.loss_sum, active.feasibility.loss_sum)
+        uniform = model.uniforms[-1]
+        assert torch.equal(uniform[::2], uniform[1::2])
+        assert torch.equal(uniform, model.uniforms[-2])
+        continuous, gate = torch.autograd.grad(active.feasibility.loss_sum, (model.rate, model.gate), allow_unused=True)
+        assert continuous != 0
+        assert gate is None
+    assert default.state_dict() == measured.state_dict() == trained.state_dict()
 
 
 def test_strata_scaling_matches_unequal_batches_and_draws_across_arms():

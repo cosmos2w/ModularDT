@@ -16,11 +16,15 @@ from honf_inverse_core.assembly.field_encoding import (
     FieldScene,
     prepare_field_scene,
 )
-from honf_inverse_core.assembly.field_flow import FieldFlow, integrate_field_flow, stack_field_conditions
+from honf_inverse_core.assembly.field_flow import (
+    FieldFlow, ScaleConditionalFieldFlow, field_model_dimensions, integrate_field_flow, stack_field_conditions,
+)
 from honf_inverse_core.assembly.field_objective import (
     FlowMatchingBatch,
     PairedFieldBatch,
     field_edit_objective,
+    flow_matching,
+    paired_comparison,
     paired_kernel_loss,
 )
 from honf_inverse_core.assembly.joint_coordinates import tangent
@@ -216,6 +220,62 @@ def test_source_balanced_loss_and_contrast_gradient(scene, requests):
     torch.testing.assert_close(result.measured_flow, changed.measured_flow / 3)
     torch.testing.assert_close(result.weak_flow, .25 * changed.weak_flow / 3)
     torch.testing.assert_close(result.weak_pair, .15 * changed.weak_pair / 3)
+
+
+def test_scale_conditioning_keeps_common_initialization_and_stops_kernel_gate_gradient(scene, requests):
+    source = prepare_field_scene(scene)
+    conditions = stack_field_conditions([source.pack(request) for request in requests])
+    dimensions = field_model_dimensions(conditions, width=16)
+    torch.manual_seed(91)
+    base = FieldFlow(**dimensions)
+    original_next = torch.random.get_rng_state()
+    torch.manual_seed(91)
+    model = ScaleConditionalFieldFlow(**dimensions, scale_classes=("hold", "close", "wide"))
+    assert torch.equal(original_next, torch.random.get_rng_state())
+    assert all(torch.equal(weight, model.state_dict()[name]) for name, weight in base.state_dict().items())
+    context = model.encode(conditions)
+    z = torch.randn(1, 2, 3, 2)
+    uniforms = torch.tensor([[.25, .95]])
+    indices = model.sample_rollout_scale(context, uniforms.expand(2, -1))
+    assert indices.tolist() == [[0, 2], [0, 2]]
+    raw = integrate_field_flow(base, conditions, z.expand(2, -1, -1, -1))
+    scaled = integrate_field_flow(model, model.condition_rollout_scale(context, indices), z.expand(2, -1, -1, -1))
+    assert torch.equal(raw, scaled)
+    train = FlowMatchingBatch(conditions, torch.randn(2, 3, 2), z[0], torch.rand(2),
+                              torch.tensor([True, True]), torch.ones(2), torch.tensor([1, 1]))
+    loss = flow_matching(model, conditions, train.target, train.noise, train.time, action_scale=train.action_scale).sum()
+    gradient, = torch.autograd.grad(loss, model.scale_embedding.weight)
+    assert not gradient[0].any() and not gradient[2].any() and gradient[1].abs().sum() > 0
+    compare = PairedFieldBatch(conditions, torch.randn(1, 3, 3, 2), torch.tensor([[[.3, .3, .4], [.8, .2, 0.]]]),
+                               z, torch.tensor([True]), torch.ones(1), scale_uniforms=uniforms)
+    discrepancy = paired_comparison(model, compare, context=context)[0].sum()
+    gate, embed = torch.autograd.grad(discrepancy, (model.scale_gate.weight, model.scale_embedding.weight),
+                                     allow_unused=True)
+    assert gate is None and embed.abs().sum() > 0
+    assert not embed[1].any()
+
+
+def test_scaled_and_original_checkpoints_load_through_the_public_reader(tmp_path, scene, requests):
+    from honf_inverse_core.assembly.field_fit import CHECKPOINT_SCHEMA, restore_model
+    from honf_inverse_core.assembly.field_recipes import ORGANIZED
+
+    scene = prepare_field_scene(scene)
+    conditions = stack_field_conditions([scene.pack(request) for request in requests])
+    dimensions = field_model_dimensions(conditions, width=16)
+    for label, cls in (("original", FieldFlow), ("scaled", ScaleConditionalFieldFlow)):
+        model_dimensions = dict(dimensions)
+        if label == "scaled":
+            model_dimensions["scale_classes"] = ["hold", "close", "wide"]
+        model = cls(**model_dimensions).eval()
+        path = tmp_path / f"{label}.pt"
+        torch.save(dict(schema=CHECKPOINT_SCHEMA, dimensions=model_dimensions, model=model.state_dict(),
+                        configuration=ORGANIZED, normalization={}, seed=0, epoch=0), path)
+        restored, _, _, _, _ = restore_model(path, "cpu")
+        assert type(restored) is cls
+        assert all(torch.equal(value, restored.state_dict()[name]) for name, value in model.state_dict().items())
+        if label == "scaled":
+            torch.testing.assert_close(restored.rollout_scale_distribution(restored.encode(conditions)),
+                                       torch.full((2, 3), 1 / 3))
 
 
 def test_signed_message_addition_starts_at_identity_and_preserves_permissions(scene, requests):

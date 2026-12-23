@@ -79,14 +79,17 @@ def analytic_path_targets(projector, actions, probabilities, origin, time):
     return state, target, steps.to(time.dtype) / FLOW_EVALUATIONS
 
 
-def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False):
+def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False, context=None, return_work=False):
     """Absolute and relative velocity loss per paired comparison before confidence."""
-    context = model.encode(batch.conditions)
+    if context is None:
+        context = model.encode(batch.conditions)
     projector = context.projector[::2]
     rank = batch.conditions["rank"][::2].clamp_min(1)
     actions = project(projector, batch.actions)
     origin = project(projector, batch.noise).repeat_interleave(2, dim=0)
     if analytic_path:
+        if batch.action_scale is not None:
+            raise ValueError("Scale-conditioned replay needs realized actions for its absolute targets")
         state, velocity, times = analytic_path_targets(projector, actions, batch.probabilities, origin, time)
     else:
         choice = sampled_action_indices(batch.probabilities, uniforms)
@@ -94,8 +97,17 @@ def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False):
         velocity = selected.reshape_as(origin) - origin
         times = time.repeat_interleave(2, dim=0)
         state = origin + times[..., None, None] * velocity
-    estimated = model.velocity(context, state, times)
+    absolute_context = context
+    if batch.action_scale is not None:
+        classes = batch.action_scale[:, None].expand_as(batch.probabilities).gather(2, choice).flatten(0, 1)
+        absolute_context = model.condition_rollout_scale(context, classes)
+    estimated = model.velocity(absolute_context, state, times)
     flow = (velocity - estimated).square().sum((-1, -2)).reshape(len(rank), -1).mean(1) / rank
+    if return_work:
+        paired, _, work = _paired_velocity(model, batch, context, return_parts=False, return_work=True)
+        control_only = batch.control_only[:, None].expand_as(batch.probabilities).gather(2, choice)
+        return flow, paired, dict(scale_posterior_velocity_evaluations=work, scale_absolute_draws=choice.numel(),
+                                  scale_control_only_absolute_draws=control_only.sum())
     paired, _ = _paired_velocity(model, batch, context, return_parts=False)
     return flow, paired
 

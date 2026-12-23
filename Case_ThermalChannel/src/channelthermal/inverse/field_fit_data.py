@@ -8,14 +8,19 @@ from pathlib import Path
 import numpy as np
 
 from honf_inverse_core.assembly.field_encoding import DERIVATIVE, LIMITED
-from honf_inverse_core.assembly.field_flow import FieldFlow, field_model_dimensions, stack_field_conditions
+from honf_inverse_core.assembly.field_flow import (
+    FieldFlow, ScaleConditionalFieldFlow, field_model_dimensions, stack_field_conditions,
+)
 from honf_inverse_core.assembly.field_recipes import CONTROLS, DONOR_CONTROL, SIGNED, field_recipe
-from honf_inverse_core.assembly.field_visits import QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise
+from honf_inverse_core.assembly.field_visits import (
+    QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise, visit_scale_uniforms,
+)
 
 from .field_bank import FieldBank
 from .field_bank_capture import PER_SOURCE_LIMIT, child_slots, thermal_authority
 from .field_flow import prepare_thermal_field
 from .field_reader import load_contrast, load_projected_values
+from .field_scale import CLOSE_LIMIT, THERMAL_SCALE_CLASSES
 from .inventory_encoding import SourceSnapshot
 from .spatial_population import policy_source
 from .spatial_reader import SpatialCapture
@@ -107,7 +112,8 @@ class FieldTraining:
                  response=None, derivatives=None, teaching=None, receiver_values=None, bridge_time_schedule=None,
                  preference_replay=None, weak_velocity_weight=None, include_unguarded_preferences=None,
                  include_protected_reversals=None, analytic_replay_path=None,
-                 replay_allocation=None, replay_records=None, effect_mode=None):
+                 replay_allocation=None, replay_records=None, effect_mode=None, feasibility_weight=None,
+                 scale_conditional=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -123,6 +129,18 @@ class FieldTraining:
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
         self.replay_study = None
         self.effect_mode = effect_mode
+        self.feasibility_weight = feasibility_weight
+        self.scale_conditional = bool(scale_conditional)
+        if self.scale_conditional:
+            if replay_allocation is None or effect_mode != "coupled" or self.recipe.neutral:
+                raise ValueError("Scale-conditioned editing requires coupled response and allocated oriented replay")
+            self.input_paths["scale_conditional"] = True
+        if feasibility_weight is not None:
+            if not np.isfinite(feasibility_weight) or feasibility_weight < 0:
+                raise ValueError("Expected a finite nonnegative feasibility weight")
+            if replay_allocation is None or effect_mode != "coupled":
+                raise ValueError("Feasibility measurement or training requires coupled response and allocated replay")
+            self.input_paths["feasibility_weight"] = float(feasibility_weight)
         if replay_allocation or replay_records or effect_mode:
             if (not replay_records or not replay_allocation or preference_replay != "interleaved"
                     or analytic_replay_path or include_unguarded_preferences or not include_protected_reversals
@@ -171,7 +189,7 @@ class FieldTraining:
         self.bank = FieldBank(r9, self.bank_path / "capture", self.bank_path / "coverage",
                               limited=configuration == LIMITED, seed=seed, normalization=self.normalization,
                               source_indices=self.train_indices, workers=8, preference_focus=self.recipe.focus,
-                              neutral_preference=self.recipe.neutral)
+                              neutral_preference=self.recipe.neutral, include_action_scales=self.scale_conditional)
         self.exposure_dtype = EXPOSURE if self.recipe.focus is None else FOCUSED_EXPOSURE
         self.provider = dict(source_order=[self.sources[i]["source_id"] for i in self.train_indices],
                              monitor_sources=[self.sources[i]["source_id"] for i in self.monitor],
@@ -179,6 +197,14 @@ class FieldTraining:
                              noise="original source ordinal, seed, epoch with separate measured and weak slots")
         if self._bridge_schedule is not None:
             self.provider["bridge_time_schedule"] = self.recipe.bridge_time_schedule
+        if self.scale_conditional:
+            self.provider["edit_scale"] = dict(
+                classes=THERMAL_SCALE_CLASSES, close_limit=CLOSE_LIMIT,
+                distance="Unordered normalized Thermal spatial distance, or normalized control magnitude for "
+                         "sources with every spatial axis locked",
+                labels="Existing measured and weak physical actions in their original bank order",
+                ordinary_scale_uniforms="Original source ordinal, epoch, seed, fidelity and draw, shared across signs",
+            )
         if inventory is not None:
             inventory["observed"] = len(self.bank.children.locations)
             self.provider["inventory"] = inventory
@@ -195,6 +221,8 @@ class FieldTraining:
         self._bridge_noise = None
         if self.recipe.velocity:
             self._bridge_noise = lru_cache(maxsize=2)(lambda epoch: visit_bridge_draws(self.seed, epoch, len(self.sources)))
+        if self.scale_conditional:
+            self._scale_uniforms = lru_cache(maxsize=2)(lambda epoch: visit_scale_uniforms(self.seed, epoch, len(self.sources)))
         self._binding = lru_cache(maxsize=None)(self._prepare)
         self.packet = lru_cache(maxsize=160_000)(self._packet)
 
@@ -281,7 +309,11 @@ class FieldTraining:
         index = self.monitor[0]
         example = stack_field_conditions([self.packet(index, 0)], response=self.effect_mode is not None)
         dims = field_model_dimensions(example)
-        model = FieldFlow(**dims)
+        if self.scale_conditional:
+            dims["scale_classes"] = list(THERMAL_SCALE_CLASSES)
+            model = ScaleConditionalFieldFlow(**dims)
+        else:
+            model = FieldFlow(**dims)
         if self.effect_mode:
             from honf_inverse_core.assembly.field_effects import FiniteEffectDecoder
 
@@ -320,5 +352,8 @@ class FieldTraining:
         draws = None if self._bridge_noise is None else self._bridge_noise(epoch)
         if training and self._bridge_schedule is not None:
             draws = self._bridge_schedule.draws(draws, visits)
+        scale = {}
+        if self.scale_conditional:
+            scale.update(scale_labels=self.bank.action_scale_labels, scale_uniforms=self._scale_uniforms(epoch))
         return pack_visits(visits, self.packet, *self._noise(epoch), device=device, bridge_draws=draws,
-                           response=self.effect_mode is not None)
+                           response=self.effect_mode is not None, **scale)

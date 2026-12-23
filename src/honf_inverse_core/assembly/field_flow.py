@@ -40,6 +40,10 @@ class FieldFlowContext(NamedTuple):
     projector: torch.Tensor
     signed_axes: torch.Tensor | None = None
     response_axes: torch.Tensor | None = None
+    scale_features: torch.Tensor | None = None
+
+    def select_rows(self, indices):
+        return FieldFlowContext(*(value.index_select(0, indices) if value is not None else None for value in self))
 
 
 def _described(summed):
@@ -223,7 +227,10 @@ class FieldFlow(nn.Module):
         free = context.free[:, None].expand_as(state)
         base = context.reference[:, None].expand_as(state)
         current = torch.stack((state, base, free, tau, (torch.pi * tau).sin()), -1)
-        axes = self.axis_motion(torch.cat((current, context.axis_state[:, None].expand(*state.shape, -1)), -1))
+        axes = context.axis_state[:, None]
+        if context.scale_features is not None:
+            axes = axes + context.scale_features[:, :, None, None]
+        axes = self.axis_motion(torch.cat((current, axes.expand(*state.shape, -1)), -1))
         axes = axes * free[..., None]
         member_motion = axes.sum(-2) / free.sum(-1, keepdim=True).clamp_min(1)
         outgoing = silu(member_motion[:, None] + context.row_member[:, :, None])
@@ -248,6 +255,57 @@ class FieldFlow(nn.Module):
         velocity, gate = self.velocity_head(torch.cat((axes, linked), -1)).unbind(-1)
         velocity = project(context.projector, (velocity + gate.sigmoid() * context.direction[:, None]) * free)
         return velocity[:, 0] if single else velocity
+
+
+class ScaleConditionalFieldFlow(FieldFlow):
+    """One optional request-dependent categorical scale and a shared continuous flow."""
+
+    def __init__(self, *, scale_classes, **dimensions):
+        super().__init__(**dimensions)
+        self.scale_classes = tuple(scale_classes)
+        if len(self.scale_classes) < 2 or len(set(self.scale_classes)) != len(self.scale_classes):
+            raise ValueError("Expected distinct names for at least two edit scales")
+        path = self.path_width
+        # The common model and private decoder keep the original random
+        # initialization sequence. At initialization all scales share a velocity.
+        with torch.random.fork_rng(devices=[]):
+            self.scale_gate = nn.Linear(dimensions.get("width", 96) + path, len(self.scale_classes))
+            self.scale_embedding = nn.Embedding(len(self.scale_classes), path)
+        nn.init.zeros_(self.scale_gate.weight)
+        nn.init.zeros_(self.scale_gate.bias)
+        nn.init.zeros_(self.scale_embedding.weight)
+
+    def rollout_scale_logits(self, context):
+        member_count = context.member_valid.sum(1, keepdim=True).clamp_min(1)
+        members = (context.members * context.member_valid[..., None]).sum(1) / member_count
+        free_count = context.free.sum((1, 2)).clamp_min(1)
+        axes = (context.axis_state * context.free[..., None]).sum((1, 2)) / free_count[:, None]
+        return self.scale_gate(torch.cat((members, axes), -1))
+
+    @torch.no_grad()
+    def rollout_scale_distribution(self, context, marginal=None):
+        if marginal is None:
+            return self.rollout_scale_logits(context).softmax(-1)
+        prior = torch.as_tensor(marginal, device=context.members.device, dtype=context.members.dtype)
+        if (prior.shape != (len(self.scale_classes),) or not torch.isfinite(prior).all()
+                or (prior < 0).any() or prior.sum() <= 0):
+            raise ValueError("The fixed marginal must give finite nonnegative mass to the configured scale classes")
+        return (prior / prior.sum()).expand(len(context.members), -1)
+
+    def sample_rollout_scale(self, context, uniform):
+        from .field_scale import sample_scale
+
+        return sample_scale(self.rollout_scale_distribution(context), uniform)
+
+    def condition_rollout_scale(self, context, scale):
+        if scale.ndim == 1:
+            scale = scale[:, None]
+        return context._replace(scale_features=self.scale_embedding(scale.detach()))
+
+    def velocity(self, context, state, time):
+        if context.scale_features is None:
+            raise ValueError("Choose a sampled or supervised class before evaluating a scale-conditional velocity")
+        return super().velocity(context, state, time)
 
 
 def integrate_field_flow(model, batch, noise, *, steps=FLOW_EVALUATIONS, return_trace=False):

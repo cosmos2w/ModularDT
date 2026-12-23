@@ -6,8 +6,10 @@ import torch
 
 from .field_conditional_replay import REPLAY_EXPOSURE
 from .field_effect_scoring import finite_effect_loss
+from .field_feasibility import FEASIBILITY_LOSS
 from .field_replay import REPLAY_TERMS
 from .field_replay_allocation import REPLAY_STATISTICS
+from .field_scale import SCALE_LOSS, SCALE_WEIGHT, scale_columns
 from .multiregion_recording import recording_definitions
 
 EFFECT_MODES = ("detached", "coupled", "measured_only")
@@ -15,7 +17,7 @@ EFFECT_TERMS = ("measured_change", "measured_contrast", "weak_change", "weak_con
 EFFECT_WEIGHTS = (.2 / 1.2, .1 / 1.2, .04 / 1.2, .02 / 1.2)
 
 
-def record_allocation(metrics, effect_mode):
+def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
     """Record the coefficient of every term independently of its reduction."""
     if effect_mode:
         effects = recording_definitions(zip(EFFECT_TERMS, EFFECT_WEIGHTS, strict=True))
@@ -58,6 +60,40 @@ def record_allocation(metrics, effect_mode):
             " Average per source and channel, include zeros for missing groups. Clip the private decoder separately."
             f" Shared auxiliary gradients use mode {effect_mode}.")
         metrics["validation_reduction"] += " Evaluate the finite changes on a fixed exposed site and action sample."
+    if feasibility is not None:
+        metrics["loss_terms"].append(dict(name=FEASIBILITY_LOSS, weight=feasibility.weight))
+        metrics["total_accumulation_order"].append(FEASIBILITY_LOSS)
+        for table in ("training_columns", "validation_columns"):
+            metrics[table].extend([
+                dict(name=FEASIBILITY_LOSS, dtype="float", unit="dimensionless",
+                     meaning="Mean of squared positive terminal residuals per free group, then per sign and selected visit"),
+                dict(name=f"{FEASIBILITY_LOSS}_eligible", dtype="int", unit="count",
+                     meaning="Replay visits selected for terminal feasibility measurement"),
+                *feasibility.columns,
+            ])
+        metrics["training_reduction"] += (
+            " Apply terminal feasibility last at the replay update. Give each selected visit equal weight by "
+            " multiplying its score by applications per epoch divided by the selected visit count."
+            " A sign with no free groups contributes zero. A zero configured weight measures without a gradient."
+        )
+        metrics["validation_reduction"] += " Measure the terminal loss on the fixed feasibility slots with the saved weight."
+    if scale_classes:
+        metrics["loss_terms"].append(dict(name=SCALE_LOSS, weight=SCALE_WEIGHT))
+        metrics["total_accumulation_order"].append(SCALE_LOSS)
+        for table in ("training_columns", "validation_columns"):
+            metrics[table].extend([
+                dict(name=SCALE_LOSS, dtype="float", unit="dimensionless",
+                     meaning="Categorical cross-entropy of the replay target scale probabilities, weighted by the allocated visits"),
+                dict(name=f"{SCALE_LOSS}_eligible", dtype="int", unit="count",
+                     meaning="Replay visits carrying two declared scale laws"),
+                *scale_columns(scale_classes),
+            ])
+        metrics["training_reduction"] += (
+            " The realized class conditions each absolute velocity target. Mix relative velocities at the shared "
+            "state using private class posterior weights. Sample the ordinary kernel class using one matched uniform "
+            "per draw and stop the discrete choice gradient. Append scale cross-entropy once at the replay application."
+        )
+        metrics["validation_reduction"] += " Score fixed scale laws and matched kernel uniforms on the exposed FIT monitor."
 
 
 def response_errors(model, example, *, detached):

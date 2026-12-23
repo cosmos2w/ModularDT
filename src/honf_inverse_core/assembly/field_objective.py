@@ -7,6 +7,7 @@ import torch
 
 from .field_bridge import PairedBridgeDraws, bridge_targets
 from .field_flow import integrate_field_flow
+from .field_scale import posterior_velocity
 from .joint_network import project
 
 
@@ -24,6 +25,7 @@ class FlowMatchingBatch:
     time: torch.Tensor
     weak: torch.Tensor
     weight: torch.Tensor
+    action_scale: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,9 @@ class PairedFieldBatch:
     weight: torch.Tensor
     bridge: PairedBridgeDraws | None = None
     kinds: tuple[str | None, ...] = ()
+    action_scale: torch.Tensor | None = None
+    control_only: torch.Tensor | None = None
+    scale_uniforms: torch.Tensor | None = None
 
 
 class FieldObjective(NamedTuple):
@@ -61,9 +66,11 @@ class FieldVelocityObjective(NamedTuple):
     pair_diagnostics: dict[str, torch.Tensor]
 
 
-def flow_matching(model, batch, target, noise, time):
+def flow_matching(model, batch, target, noise, time, *, action_scale=None):
     """One velocity loss for each eligible whole action from its own question."""
     context = model.encode(batch)
+    if action_scale is not None:
+        context = model.condition_rollout_scale(context, action_scale)
     origin = project(context.projector, noise)
     velocity = project(context.projector, target) - origin
     state = origin + time[:, None, None] * velocity
@@ -114,31 +121,46 @@ def paired_kernel_loss(proposals, actions, probabilities, rank, *, return_parts=
 def paired_comparison(model, batch, *, context=None, return_parts=False):
     """Share each Gaussian draw across both requests and integrate twice per request."""
     noise = batch.noise.repeat_interleave(2, dim=0)
+    if batch.scale_uniforms is not None:
+        context = model.encode(batch.conditions) if context is None else context
+        scale = model.sample_rollout_scale(context, batch.scale_uniforms.repeat_interleave(2, dim=0))
+        context = model.condition_rollout_scale(context, scale)
     sampled = integrate_field_flow(model, batch.conditions if context is None else context, noise)
     proposals = sampled.reshape(len(batch.noise), 2, 2, *sampled.shape[-2:]).transpose(1, 2)
     rank = batch.conditions["rank"][::2]
     return paired_kernel_loss(proposals, batch.actions, batch.probabilities, rank, return_parts=return_parts)
 
 
-def _paired_velocity(model, batch, context, *, return_parts):
+def _paired_velocity(model, batch, context, *, return_parts, return_work=False):
     draws = batch.bridge
     if draws is None:
         raise ValueError("Paired velocity requires the private source-aligned bridge draws")
     rank = batch.conditions["rank"][::2]
-    targets = bridge_targets(context.projector[::2], rank, batch.actions, batch.probabilities, batch.noise, draws)
+    args = context.projector[::2], rank, batch.actions, batch.probabilities, batch.noise, draws
+    work = 0
+    if batch.action_scale is None:
+        targets = bridge_targets(*args)
+    else:
+        targets, posterior = bridge_targets(*args, action_scale=batch.action_scale, scale_count=len(model.scale_classes))
+        posterior = posterior.transpose(1, 2).flatten(0, 1)
     common_state = targets.state.repeat_interleave(2, dim=0)
-    estimated = model.velocity(context, common_state, draws.time.detach().repeat_interleave(2))
+    time = draws.time.detach().repeat_interleave(2)
+    if batch.action_scale is None:
+        estimated = model.velocity(context, common_state, time)
+    else:
+        estimated, work = posterior_velocity(model, context, common_state, time, posterior)
     contrast = estimated[::2] - estimated[1::2]
     divisor = rank.clamp_min(1)[:, None]
     squared_error = (contrast - targets.difference).square().sum((-1, -2)) / divisor
     loss = (targets.overlap * squared_error / (.01 + targets.oriented_energy)).mean(1)
+    metrics = {}
     if return_parts:
         reference_energy = targets.difference.square().sum((-1, -2)) / divisor
         predicted_energy = contrast.square().sum((-1, -2)) / divisor
-        return loss, dict(velocity_loss=loss, velocity_overlap=targets.overlap.mean(1),
-                          velocity_oriented_target_sq=targets.oriented_energy.mean(1),
-                          velocity_reference_sq=reference_energy.mean(1), velocity_predicted_sq=predicted_energy.mean(1))
-    return loss, {}
+        metrics = dict(velocity_loss=loss, velocity_overlap=targets.overlap.mean(1),
+                       velocity_oriented_target_sq=targets.oriented_energy.mean(1),
+                       velocity_reference_sq=reference_energy.mean(1), velocity_predicted_sq=predicted_energy.mean(1))
+    return (loss, metrics, work) if return_work else (loss, metrics)
 
 
 def _pair_diagnostics(batch, sources, metrics):
@@ -173,7 +195,7 @@ def field_edit_objective(model, flow, pairs, *, sources, paired_velocity=False, 
     measured_velocity = weak_velocity = zero
     diagnostics = {}
     if flow is not None:
-        values = flow_matching(model, flow.conditions, flow.target, flow.noise, flow.time)
+        values = flow_matching(model, flow.conditions, flow.target, flow.noise, flow.time, action_scale=flow.action_scale)
         measured_flow, weak_flow = _fidelity_reduce(values, flow, sources, measured_slots=8, weak_slots=4)
     if pairs is not None:
         context = model.encode(pairs.conditions) if paired_velocity else None

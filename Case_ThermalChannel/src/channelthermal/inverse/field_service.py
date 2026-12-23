@@ -8,9 +8,11 @@ import torch
 from honf_inverse_core.assembly.field_encoding import DERIVATIVE
 from honf_inverse_core.assembly.field_fit import restore_model
 from honf_inverse_core.assembly.field_flow import integrate_field_flow, stack_field_conditions
+from honf_inverse_core.assembly.field_scale import sample_scale
 
 from .field_correction import projected_draws
 from .field_flow import prepare_thermal_field
+from .field_scale import edit_scale
 from .joint_service import matched_inputs
 
 
@@ -28,7 +30,7 @@ class FieldGenerator:
 
     @torch.no_grad()
     def draw(self, snapshot, request, contrast, *, seed, count=8, first_slot=0, trace=True,
-             derivatives=None, intervention=None, projected_values=None):
+             derivatives=None, intervention=None, projected_values=None, scale_marginal=None):
         if count < 1 or first_slot < 0:
             raise ValueError("Expected a positive sample count and nonnegative slot")
         if (self.configuration == DERIVATIVE) != (derivatives is not None):
@@ -42,11 +44,32 @@ class FieldGenerator:
         receiver = self.model.signed_receiver
         value_width = receiver.value.in_features if response and receiver is not None else None
         batch = stack_field_conditions([binding.pack(request)], device, response=response, receiver_value_dim=value_width)
-        _, noise = matched_inputs(source, seed, count, first_slot, device)
-        result = integrate_field_flow(self.model, batch, noise[None, :, :len(source["members"])], return_trace=trace)
+        uniforms, noise = matched_inputs(source, seed, count, first_slot, device)
+        context = batch
+        classes = getattr(self.model, "scale_classes", ())
+        if classes:
+            context = self.model.encode(batch)
+            learned = self.model.rollout_scale_distribution(context)
+            distribution = learned if scale_marginal is None else self.model.rollout_scale_distribution(context, scale_marginal)
+            # The first of the existing public slot uniforms is independent of
+            # Gaussian member noise, and is the same for either request.
+            scale = sample_scale(distribution, uniforms["hold"][None])
+            context = self.model.condition_rollout_scale(context, scale)
+        elif scale_marginal is not None:
+            raise ValueError("A fixed scale marginal requires scale-conditional weights")
+        result = integrate_field_flow(self.model, context, noise[None, :, :len(source["members"])], return_trace=trace)
         if trace:
             motions, paths, velocities = (x[0].cpu().numpy() for x in result)
         else:
             motions, paths, velocities = result[0].cpu().numpy(), None, None
-        return projected_draws(source, request.hard, self.normalization["coordinate_scales"], motions,
-                               paths=paths, velocities=velocities, first_slot=first_slot)
+        proposals = projected_draws(source, request.hard, self.normalization["coordinate_scales"], motions,
+                                    paths=paths, velocities=velocities, first_slot=first_slot)
+        if classes:
+            used, predicted = distribution[0].tolist(), learned[0].tolist()
+            for proposal, intended in zip(proposals, scale[0].tolist(), strict=True):
+                actual = edit_scale(source, proposal["initial"]["members"])
+                proposal["scale"] = dict(intended_class=classes[intended], achieved_class=classes[actual.index],
+                                         probabilities=used, learned_probabilities=predicted,
+                                         spatial_distance=actual.spatial_distance, control_magnitude=actual.control_magnitude,
+                                         control_only=actual.control_only)
+        return proposals

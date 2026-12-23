@@ -90,9 +90,9 @@ class ReplayBatch:
     question_visits: tuple[int, ...]
 
 
-def replay_values(model, replay):
+def replay_values(model, replay, *, context=None, return_work=False):
     """Return both private flow losses per question, before confidence or allocation weights."""
-    return replay_loss_values(model, replay.batch, replay.uniforms, replay.times)
+    return replay_loss_values(model, replay.batch, replay.uniforms, replay.times, context=context, return_work=return_work)
 
 
 def _member_address(identity):
@@ -149,7 +149,11 @@ class ConditionalReplaySampler:
     def slot_visit(self, question, *, monitor=False):
         return 0 if monitor else self._slots[question.slot_key]
 
-    def draw(self, questions, packet, *, device="cpu", monitor=False, response=False, receiver_value_dim=None):
+    def draw_address(self, question, slot_visit, *, monitor):
+        return (20261223, self.seed, *question.slot_key, slot_visit, int(monitor))
+
+    def draw(self, questions, packet, *, device="cpu", monitor=False, response=False, receiver_value_dim=None,
+             scale_labels=None):
         """Pack whole actions separately from public requests, taking eight matched noises per pair."""
         questions = tuple(questions)
         packets = tuple({index: packet(q.source, index) for index in q.pair.request_indices} for q in questions)
@@ -175,7 +179,7 @@ class ConditionalReplaySampler:
             realized[question_key] += 1
             slot_visits.append(slot_visit)
             question_visits.append(question_visit)
-            address = (20261223, self.seed, *slot_key, slot_visit, int(monitor))
+            address = self.draw_address(question, slot_visit, monitor=monitor)
 
             for member, identity in enumerate(source.member_ids):
                 rng = np.random.default_rng([*address, 0, _member_address(identity)])
@@ -192,8 +196,10 @@ class ConditionalReplaySampler:
         visits = [(i, FieldVisit((), (q.pair,), {})) for i, q in enumerate(questions)]
         dummy_noise = np.zeros((fields, 16, owners, axes), dtype=np.float32)
         dummy_bridge = (np.zeros((fields, 2), dtype=np.float32), np.zeros((fields, 2, 2), dtype=np.float32))
+        lookup = None if scale_labels is None else lambda i, weak, indices: scale_labels(questions[i].source, weak, indices)
         _, packed = pack_visits(visits, lambda i, key: packets[i][key], dummy_noise, None, device=device,
-                                bridge_draws=dummy_bridge, response=response, receiver_value_dim=receiver_value_dim)
+                                bridge_draws=dummy_bridge, response=response, receiver_value_dim=receiver_value_dim,
+                                scale_labels=lookup)
         bridge = replace(packed.bridge, time=torch.as_tensor(bridge_times, device=device),
                          uniforms=torch.as_tensor(relative, device=device))
         packed = replace(packed, noise=torch.as_tensor(noise, device=device), bridge=bridge)

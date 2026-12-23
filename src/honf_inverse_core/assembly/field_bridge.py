@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from torch.nn.functional import one_hot
 
 from .joint_network import project
 
@@ -36,7 +37,7 @@ def normalized_bridge_laws(law):
 
 
 @torch.no_grad()
-def bridge_targets(projector, rank, actions, probabilities, noise, draws):
+def bridge_targets(projector, rank, actions, probabilities, noise, draws, *, action_scale=None, scale_count=None):
     """Condition the two answer laws on the same Gaussian bridge state.
 
     Projectors come from the checked standardized scene chart. Projecting
@@ -45,8 +46,11 @@ def bridge_targets(projector, rank, actions, probabilities, noise, draws):
     """
     origin = project(projector, noise)
     if actions.shape[1] == 0:
-        return BridgeTargets(origin, torch.zeros_like(origin),
-                             origin.new_zeros(origin.shape[:2]), origin.new_zeros(origin.shape[:2]))
+        targets = BridgeTargets(origin, torch.zeros_like(origin),
+                                origin.new_zeros(origin.shape[:2]), origin.new_zeros(origin.shape[:2]))
+        if action_scale is not None:
+            return targets, origin.new_zeros((*origin.shape[:2], 2, scale_count))
+        return targets
     law = probabilities if draws.oriented_probabilities is None else draws.oriented_probabilities
     law, mass = normalized_bridge_laws(law)
     eligible = (mass[:, :, 0] > 0).all(-1) & (rank > 0)
@@ -66,7 +70,8 @@ def bridge_targets(projector, rank, actions, probabilities, noise, draws):
     log_scores = law[:, None].log() - .5 * residual.square().sum((-1, -2))[:, :, None]
     log_density = log_scores.logsumexp(-1)
     log_posterior = (log_scores - log_density[..., None]).masked_fill(~eligible[:, None, None, None], -torch.inf)
-    means = log_posterior.exp() @ actions.flatten(-2)[:, None]
+    posterior = log_posterior.exp()
+    means = posterior @ actions.flatten(-2)[:, None]
     oriented = (means[:, :, 0] - means[:, :, 1]).reshape_as(origin) / scale
     energy = oriented.square().sum((-1, -2)) / rank.clamp_min(1)[:, None]
     log_ratio = log_density[:, :, 0] - log_density[:, :, 1]
@@ -74,4 +79,10 @@ def bridge_targets(projector, rank, actions, probabilities, noise, draws):
     overlap = torch.where(draws.time[:, None] == 0, 1., overlap)
     overlap = torch.where(eligible[:, None], overlap, 0.)
     difference = oriented if draws.neutral is None else oriented.masked_fill(draws.neutral[:, None, None, None], 0.)
-    return BridgeTargets(state, difference, overlap, energy)
+    targets = BridgeTargets(state, difference, overlap, energy)
+    if action_scale is not None:
+        # The same density weights that define the exact reference velocities
+        # also give the class posterior, including exactly zero support.
+        membership = one_hot(action_scale, scale_count).to(posterior)
+        return targets, posterior @ membership[:, None]
+    return targets

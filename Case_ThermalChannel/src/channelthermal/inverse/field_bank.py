@@ -70,13 +70,14 @@ class ThermalSourceQuestions:
     guarded_preferences: tuple[tuple[int, int], ...] = ()
     weak_spatial_distances: np.ndarray | None = None
     unguarded_preferences: tuple[tuple[int, int], ...] = ()
+    action_scales: tuple | None = None
 
 
 class FieldBank:
     """One frozen bank, independent public requests, and class-balanced per-source visits."""
 
     def __init__(self, r9, capture, coverage, *, normalization, limited=False, seed=SEED, source_indices=None,
-                 workers=1, preference_focus=None, neutral_preference=False):
+                 workers=1, preference_focus=None, neutral_preference=False, include_action_scales=False):
         self.authority = authority = thermal_authority(r9)
         self.capture = Path(capture)
         self.coverage = Path(coverage)
@@ -86,6 +87,7 @@ class FieldBank:
             raise ValueError("Expected a historical or reversal focus before neutralizing preference draws")
         self.preference_focus = preference_focus
         self.neutral_preference = bool(neutral_preference)
+        self.include_action_scales = include_action_scales
         self.indices = tuple(range(len(authority.sources))) if source_indices is None else tuple(map(int, source_indices))
         if len(set(self.indices)) != len(self.indices) or not set(self.indices) <= set(range(len(authority.sources))):
             raise ValueError("Field training source indices must be unique members of original Forward TRAIN")
@@ -243,8 +245,13 @@ class FieldBank:
             unguarded = tuple(key for key in dict.fromkeys(pairs["preference"]) if key not in guarded_keys)
             distances_by_slot = {row["slot"]: row["executed_spatial_distance"] for row in self.slots[ordinal]}
             distances = np.array([distances_by_slot.get(slot, 0.) for slot in weak_slots])
+        action_scales = None
+        if self.include_action_scales:
+            from .field_scale import bank_scales
+
+            action_scales = tuple(bank_scales(source, layouts) for layouts in (measured_layouts, weak_layouts))
         return ThermalSourceQuestions(requests, laws, measured_examples, weak_examples, inventory, guarded, distances,
-                                      unguarded)
+                                      unguarded, action_scales)
 
     def _focused_questions(self, index, table, *, include_unguarded=False):
         candidates = table.guarded_preferences
@@ -353,6 +360,11 @@ class FieldBank:
 
     def weak_spatial_distances(self, index):
         return self._get(index).weak_spatial_distances
+
+    def action_scale_labels(self, index, weak, answer_indices):
+        scales, control_only = self._get(index).action_scales[int(weak)]
+        positions = np.asarray(answer_indices, dtype=int)
+        return scales[positions], control_only[positions]
 
     def state_dict(self):
         return self.sampler.state_dict()

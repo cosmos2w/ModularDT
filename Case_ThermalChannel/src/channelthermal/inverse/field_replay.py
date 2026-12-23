@@ -13,6 +13,8 @@ from honf_inverse_core.assembly.field_conditional_replay import ReplayQuestion, 
 from honf_inverse_core.assembly.field_multi_request import MIN_PREFERENCE_VARIATION, read_request
 from honf_inverse_core.assembly.field_replay_allocation import StratifiedReplay, SupplementalReplay
 
+from .field_scale import THERMAL_SCALE_CLASSES
+
 
 def _order_rows(records):
     if not isinstance(records, (str, Path)):
@@ -122,6 +124,25 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
             supplemental.append(SupplementalReplay.with_patterns(repeat, rows))
         hard = [_bank_question(source, visit.pairs[0], "hard") for source in sources
                 for _, visit in data.bank.protected_reversals(source)]
+    feasibility = None
+    if getattr(data, "feasibility_weight", None) is not None:
+        from honf_inverse_core.assembly.field_feasibility import ReplayFeasibility
+        from .field_feasibility import ThermalFieldFeasibility
+
+        def binding(source, index):
+            if (source, index) in packet_declarations:
+                record, law = packet_declarations[(source, index)]
+                request = read_request(record)
+            else:
+                law = data.bank.power_laws(source)[index]
+                request = data.bank.requests(source)[index]
+            return data._binding(source, "fixed" if law == "conserved" else law), request
+
+        slots = (*original, *(item.repeated for item in supplemental), *hard)
+        feasibility = ReplayFeasibility(data.feasibility_weight, ThermalFieldFeasibility(binding), slots)
+    scale = {}
+    if getattr(data, "scale_conditional", False):
+        scale.update(scale_classes=THERMAL_SCALE_CLASSES, scale_labels=data.bank.action_scale_labels)
     return StratifiedReplay(original, supplemental, hard, packet, allocation=allocation, batches=batches,
                             seed=data.seed, device=device, response=response, receiver_value_dim=receiver_value_dim,
-                            monitor=monitor)
+                            monitor=monitor, feasibility=feasibility, **scale)

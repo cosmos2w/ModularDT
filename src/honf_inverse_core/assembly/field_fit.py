@@ -9,9 +9,11 @@ from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.reproducibility import seed_all
 
 from .field_recipes import CONFIGURATIONS
+from .field_feasibility import FEASIBILITY_LOSS
 from .field_replay_fit import EFFECT_TERMS, EFFECT_WEIGHTS, record_allocation
 from .field_replay_allocation import REPLAY_STATISTICS
 from .field_replay import PreferenceReplay, REPLAY_DRAWS, REPLAY_TERMS
+from .field_scale import SCALE_LOSS, SCALE_WEIGHT, scale_columns
 from .field_objective import FIELD_LOSS_NAMES as TERMS, FIELD_LOSS_WEIGHTS as WEIGHTS
 from .multiregion_fit import fit_multiregion, resolved_configuration
 from .multiregion_recording import plot_and_link, recording_definitions
@@ -108,9 +110,17 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     all_terms, all_weights = (terms, weights) if replay is None else (terms + REPLAY_TERMS, weights + (1., 1.))
     study = getattr(data, "replay_study", None)
     effects = study is not None and study.effect_mode
+    feasibility = getattr(replay, "feasibility", None)
+    scales = getattr(replay, "scale_classes", ())
     if effects:
         all_terms += EFFECT_TERMS
         all_weights += EFFECT_WEIGHTS
+    if feasibility is not None:
+        all_terms += (FEASIBILITY_LOSS,)
+        all_weights += (feasibility.weight,)
+    if scales:
+        all_terms += (SCALE_LOSS,)
+        all_weights += (SCALE_WEIGHT,)
     components_count = len(terms) + 2
     if (tuple(definitions["total_accumulation_order"]) != all_terms
             or tuple(t["weight"] for t in definitions["loss_terms"]) != all_weights):
@@ -134,6 +144,16 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
         effect_sums = sums.new_zeros(len(EFFECT_TERMS))
         effect_counts = eligible.new_zeros(len(EFFECT_TERMS))
         private_norms, private_clipped = norms.clone(), clipped.clone()
+    if feasibility is not None:
+        selected_count = len(feasibility.selection(epoch, monitor=not training))
+        feasibility_sum = sums.new_zeros(())
+        feasibility_visits = 0
+        feasibility_statistics = dict.fromkeys((column["name"] for column in feasibility.columns), 0)
+    if scales:
+        scale_recording = scale_columns(scales)
+        scale_statistics = dict.fromkeys((column["name"] for column in scale_recording), 0)
+        scale_sum = sums.new_zeros(())
+        scale_visits = 0
 
     @torch.no_grad()
     def advance(*, private=False):
@@ -169,11 +189,15 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                     advance()
                     optimizer.zero_grad(set_to_none=True)
                 extra = replay.calculate(model, index_in_epoch, epoch, monitor=not training)
+                endpoint = None
+                scale = None
                 if study is not None:
                     for name, value in extra.statistics.items():
                         stats[name] += value
                     if training:
                         study.append(extra.exposure)
+                    endpoint = extra.feasibility
+                    scale = extra.scale
                     extra = extra.scheduled, extra.losses
                 if extra is not None:
                     replay_loss = sum(extra[1])
@@ -186,6 +210,19 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         effect_counts += observed
                         for term, weight in zip(errors, EFFECT_WEIGHTS, strict=True):
                             replay_loss = replay_loss + term.sum() * (weight * replay.batches / count)
+                    if endpoint is not None:
+                        feasibility_sum += endpoint.loss_sum.detach()
+                        feasibility_visits += endpoint.visits
+                        for name, value in endpoint.statistics.items():
+                            feasibility_statistics[name] += value
+                        if training and feasibility.weight > 0:
+                            replay_loss = replay_loss + endpoint.loss_sum * (feasibility.weight * replay.batches / selected_count)
+                    if scale is not None:
+                        scale_sum += scale.loss.detach()
+                        scale_visits += scale.visits
+                        for name, value in scale.statistics.items():
+                            scale_statistics[name] += value
+                        replay_loss = replay_loss + SCALE_WEIGHT * scale.loss
                     if training:
                         replay_loss.backward()
         with torch.no_grad():
@@ -229,6 +266,22 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                 row.update(private_gradient_norm=private_norms.item() / replay.batches,
                            private_clipped_fraction=private_clipped.item() / replay.batches)
         row.update({f"{key}_eligible": replayed for key in REPLAY_TERMS})
+        if feasibility is not None:
+            if feasibility_visits != selected_count:
+                raise ValueError("Feasibility measurement did not cover every selected visit exactly once")
+            row[FEASIBILITY_LOSS] = feasibility_sum.item() / max(1, selected_count)
+            row[f"{FEASIBILITY_LOSS}_eligible"] = feasibility_visits
+            for column in feasibility.columns:
+                name = column["name"]
+                convert = int if column["dtype"] == "int" else float
+                row[name] = convert(feasibility_statistics[name])
+        if scales:
+            row[SCALE_LOSS] = scale_sum.item() / replay.batches
+            row[f"{SCALE_LOSS}_eligible"] = scale_visits
+            for column in scale_recording:
+                name = column["name"]
+                value = scale_statistics[name]
+                row[name] = int(value) if column["dtype"] == "int" else float(value) / replay.batches
     row.update(epoch=epoch, base_visits=count, total=sum(row[key] * w for key, w in zip(all_terms, all_weights, strict=True)))
     row.update({f"{key}_eligible": value for key, value in zip(terms, eligible.tolist(), strict=True)})
     if training:
@@ -269,7 +322,8 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     batches = None
     if config.get("replay_allocation"):
         batches = data.prepare_replay(run, device, config["batch_size"])
-        record_allocation(metrics, data.effect_mode)
+        study = batches["training"]
+        record_allocation(metrics, data.effect_mode, feasibility=study.feasibility, scale_classes=study.scale_classes)
     elif mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,
                                            analytic_path=analytic_path,
@@ -299,12 +353,13 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
 
 
 def restore_model(checkpoint, device):
-    from .field_flow import FieldFlow
+    from .field_flow import FieldFlow, ScaleConditionalFieldFlow
 
     state = load_trusted_checkpoint(checkpoint, map_location="cpu")
     if state["schema"] != CHECKPOINT_SCHEMA or state["configuration"] not in CONFIGURATIONS:
         raise ValueError("Expected a field-edit flow checkpoint")
-    model = FieldFlow(**state["dimensions"])
+    cls = ScaleConditionalFieldFlow if "scale_classes" in state["dimensions"] else FieldFlow
+    model = cls(**state["dimensions"])
     public = {key: value for key, value in state["model"].items() if not key.startswith("private_decoder.")}
     model.load_state_dict(public)
     return model.eval().to(device), state["normalization"], state["configuration"], state["seed"], state["epoch"]
