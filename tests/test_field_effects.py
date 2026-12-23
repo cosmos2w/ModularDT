@@ -212,3 +212,30 @@ def test_response_scoring_keeps_unknown_guard_and_rejected_edits_distinct(scene,
     np.testing.assert_array_equal(scores.hard_known, [True, True, False])
     assert scores.scores[0] > scores.scores[1]
     assert scores.preference_known.all()
+
+
+def test_spatial_contrast_centers_common_sites_and_preserves_absolute_supervision():
+    # Only the first two actions are available. Their common sites carry unequal weights.
+    truth = torch.tensor([[[[1.], [1.], [12.]], [[1.], [5.], [float("nan")]], [[7.], [1.], [0.]]]])
+    valid = truth.isfinite()
+    weights = torch.tensor([[1., 3., 80.]])
+    available = torch.tensor([[True, True, False]])
+    predicted = torch.zeros_like(truth, requires_grad=True)
+    args = dict(valid=valid, weights=weights, action_valid=available)
+    baseline = finite_effect_loss(predicted, truth, **args)
+    actual = finite_effect_loss(predicted, truth, **args, spatial_contrast=True)
+    torch.testing.assert_close(actual.absolute, baseline.absolute, rtol=0., atol=0.)
+    # Difference (0,-4), weighted mean -3 and RMS sqrt(3). Huber errors on (sqrt(3), -1/sqrt(3)).
+    expected = (3.**.5 - .5 + 3. * (1. / 6.)) / 4.
+    torch.testing.assert_close(actual.contrast, torch.tensor([expected]))
+    actual.total.sum().backward()
+    assert predicted.grad.isfinite().all()
+    assert not predicted.grad[0, 1, 2].any() and not predicted.grad[0, 2].any()
+    offsets = torch.tensor([10., -2., 6.])[None, :, None, None]
+    shifted = finite_effect_loss(predicted + offsets, truth, **args, spatial_contrast=True)
+    torch.testing.assert_close(actual.contrast, shifted.contrast)
+    assert not torch.equal(actual.absolute, shifted.absolute)
+    tiny = finite_effect_loss(predicted, truth * .001, **args, spatial_contrast=True)
+    torch.testing.assert_close(tiny.contrast, torch.tensor([.00015]))
+    singleton = finite_effect_loss(predicted[:, :1], truth[:, :1], valid[:, :1], weights, spatial_contrast=True)
+    assert singleton.contrast.item() == 0.

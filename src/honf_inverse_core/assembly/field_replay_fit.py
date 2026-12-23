@@ -12,7 +12,7 @@ from .field_replay_allocation import REPLAY_STATISTICS
 from .field_scale import SCALE_LOSS, SCALE_WEIGHT, scale_columns
 from .multiregion_recording import recording_definitions
 
-EFFECT_MODES = ("detached", "coupled", "measured_only")
+EFFECT_MODES = ("detached", "coupled", "measured_only", "spatial_contrast")
 EFFECT_TERMS = ("measured_change", "measured_contrast", "weak_change", "weak_contrast")
 EFFECT_WEIGHTS = (.2 / 1.2, .1 / 1.2, .04 / 1.2, .02 / 1.2)
 
@@ -30,6 +30,8 @@ def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
                 if item["name"].removesuffix("_eligible") in EFFECT_TERMS:
                     item["meaning"] = ("Sources with available targets" if item["name"].endswith("_eligible")
                                        else "Quadrature-weighted standardized Huber error per scheduled source")
+                    if effect_mode == "spatial_contrast" and item["name"].endswith("_contrast"):
+                        item["meaning"] = "Huber error of centered action differences in observed spatial RMS units"
                     columns.append(item)
         for column in columns:
             if column["name"] in REPLAY_TERMS:
@@ -60,6 +62,13 @@ def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
             " Average per source and channel, include zeros for missing groups. Clip the private decoder separately."
             f" Shared auxiliary gradients use mode {effect_mode}.")
         metrics["validation_reduction"] += " Evaluate the finite changes on a fixed exposed site and action sample."
+    if effect_mode == "spatial_contrast":
+        description = (
+            " Couple both fidelities. Only for action differences, remove the quadrature mean in each pair"
+            " and channel and divide by the centered target RMS with a 0.1 standardized-unit floor."
+            " Keep the ordinary change error and the same quadrature reduction over pairs.")
+        metrics["training_reduction"] += description
+        metrics["validation_reduction"] += description
     if feasibility is not None:
         metrics["loss_terms"].append(dict(name=FEASIBILITY_LOSS, weight=feasibility.weight))
         metrics["total_accumulation_order"].append(FEASIBILITY_LOSS)
@@ -96,10 +105,10 @@ def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
         metrics["validation_reduction"] += " Score fixed scale laws and matched kernel uniforms on the exposed FIT monitor."
 
 
-def response_errors(model, example, *, detached):
+def response_errors(model, example, *, detached, spatial_contrast=False):
     prediction = model.private_decoder(model.response, example.sites, example.actions, detached=detached)
     losses = finite_effect_loss(prediction, example.changes, example.valid, example.weights,
-                                action_valid=example.action_valid)
+                                action_valid=example.action_valid, spatial_contrast=spatial_contrast)
     available = (example.action_valid & example.valid.any((-1, -2))).sum(1)
     return (losses.absolute, losses.contrast), ((available > 0).sum(), (available > 1).sum())
 
@@ -144,7 +153,9 @@ class ReplayStudy:
         for fidelity in ("measured", "weak"):
             detached = self.effect_mode == "detached" or (self.effect_mode == "measured_only" and fidelity == "weak")
             example = self.supervision.batch(sources, epoch if training else 1001, fidelity=fidelity, device=device)
-            errors, eligible = response_errors(model, example, detached=detached)
+            errors, eligible = response_errors(
+                model, example, detached=detached, spatial_contrast=self.effect_mode == "spatial_contrast",
+            )
             values.extend(errors)
             counts.extend(eligible)
         return torch.stack(values), torch.stack(counts)

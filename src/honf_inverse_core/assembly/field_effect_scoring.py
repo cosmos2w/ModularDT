@@ -64,7 +64,7 @@ class FiniteEffectLoss(NamedTuple):
     total: torch.Tensor
 
 
-def finite_effect_loss(prediction, changes, valid, weights, *, action_valid=None):
+def finite_effect_loss(prediction, changes, valid, weights, *, action_valid=None, spatial_contrast=False):
     """Reduce standardized Huber errors by site measure then channel within each parent.
 
     Returns one loss per source (including zeros for empty slots). Call separately
@@ -91,7 +91,22 @@ def finite_effect_loss(prediction, changes, valid, weights, *, action_valid=None
     absolute = reduce(error, valid)
     first, second = torch.triu_indices(actions, actions, offset=1, device=prediction.device)
     paired_valid = valid[:, first] & valid[:, second]
-    contrast = reduce(error[:, first] - error[:, second], paired_valid)
+    pair_error = error[:, first] - error[:, second]
+    if spatial_contrast:
+        # Compare spatial structure within each pair, using only their common support.
+        # The absolute branch and the measure-weighted reduction across pairs stay fixed.
+        measure = weights[:, None, :, None] * paired_valid
+        mass = measure.sum(2, keepdim=True)
+        quadrature = measure / torch.where(mass > 0, mass, 1.)
+
+        def centered(values):
+            finite = torch.where(paired_valid, values, 0.)
+            return finite - (finite * quadrature).sum(2, keepdim=True)
+
+        target = centered(changes[:, first] - changes[:, second])
+        rms = (target.square() * quadrature).sum(2, keepdim=True).sqrt().clamp_min(.1)
+        pair_error = centered(pair_error) / rms
+    contrast = reduce(pair_error, paired_valid)
     return FiniteEffectLoss(absolute, contrast, absolute + .5 * contrast)
 
 
