@@ -41,14 +41,13 @@ class FeasibilityEvaluation:
     statistics: dict
 
 
-class ReplayFeasibility:
-    """Add one public-path integration per side without taking another sampler visit."""
+class ReplayRollouts:
+    """Select and integrate the same replay slot and keyed noise for either endpoint objective."""
 
-    def __init__(self, weight, adapter, slots, *, requested_scale=None):
+    def __init__(self, weight, slots, *, requested_scale=None):
         if not isfinite(weight) or weight < 0:
             raise ValueError("Expected a finite nonnegative feasibility weight")
         self.weight = float(weight)
-        self.adapter = adapter
         # Keep each declared scale contiguous, then take each phase from that
         # ordering. A scale loses at most one slot to rounding in each phase.
         groups = [(None if requested_scale is None else requested_scale(question), question.slot_key)
@@ -66,17 +65,12 @@ class ReplayFeasibility:
             "noise_draw": REPLAY_NOISE_DRAW,
             "draws_per_request": 1,
             "euler_evaluations": FLOW_EVALUATIONS,
-            "constraints": adapter.definition,
         }
-
-    @property
-    def columns(self):
-        return FEASIBILITY_COLUMNS + self.adapter.columns
 
     def selection(self, epoch, *, monitor):
         return self.phases[0 if monitor else (epoch - 1) % VISIT_PERIOD]
 
-    def evaluate(self, model, context, sample, selected, *, sampler, monitor):
+    def integrate(self, model, context, sample, selected, *, sampler, monitor):
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.weight > 0):
             noise = sample.batch.noise
             indices = torch.as_tensor(selected, device=noise.device)
@@ -95,7 +89,24 @@ class ReplayFeasibility:
                     scale = model.sample_rollout_scale(context, uniform)
                 context = model.condition_rollout_scale(context, scale.detach())
             initial = noise.index_select(0, indices)[:, REPLAY_NOISE_DRAW].repeat_interleave(2, dim=0)
-            final = integrate_field_flow(model, context, initial, steps=FLOW_EVALUATIONS)
+            return integrate_field_flow(model, context, initial, steps=FLOW_EVALUATIONS)
+
+
+class ReplayFeasibility(ReplayRollouts):
+    """Evaluate the geometry penalties on the matched terminal motions."""
+
+    def __init__(self, weight, adapter, slots, *, requested_scale=None):
+        super().__init__(weight, slots, requested_scale=requested_scale)
+        self.adapter = adapter
+        self.definition['constraints'] = adapter.definition
+
+    @property
+    def columns(self):
+        return FEASIBILITY_COLUMNS + self.adapter.columns
+
+    def evaluate(self, model, context, sample, selected, *, sampler, monitor):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.weight > 0):
+            final = self.integrate(model, context, sample, selected, sampler=sampler, monitor=monitor)
             requests = tuple((sample.questions[i].source, request) for i in selected
                              for request in sample.questions[i].pair.request_indices)
             constraints = self.adapter(final, requests)

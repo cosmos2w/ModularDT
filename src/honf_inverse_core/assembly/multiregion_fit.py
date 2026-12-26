@@ -69,6 +69,7 @@ def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions,
     order = torch.randperm(size, generator=generator) if training else torch.arange(size)
     names = definitions["total_accumulation_order"]
     weights = {term["name"]: term["weight"] for term in definitions["loss_terms"]}
+    fixed_denominator = definitions.get("fixed_base_denominator", False)
     sums = torch.zeros(len(names), dtype=torch.float64, device=device)
     counts = torch.zeros(len(names), dtype=torch.int64, device=device)
     gradient_norm = torch.zeros((), dtype=torch.float64, device=device)
@@ -86,9 +87,10 @@ def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions,
                 raise ValueError("Each term must supply a loss and a boolean eligibility value per base")
             eligible = valid.sum(dim=1)
             masked = torch.where(valid, values, 0.0)
-            if training and eligible.any().item():
+            if training and (fixed_denominator or eligible.any().item()):
                 optimizer.zero_grad(set_to_none=True)
-                means = masked.sum(dim=1) / eligible.clamp_min(1)
+                denominator = len(indices) if fixed_denominator else eligible.clamp_min(1)
+                means = masked.sum(dim=1) / denominator
                 loss = sum(value * weights[name] for name, value in zip(names, means, strict=True))
                 loss.backward()
                 if capture_gradients:
@@ -106,8 +108,10 @@ def _fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions,
         counts += eligible
 
     numbers = counts.tolist()
-    row = {name: value / n if n else None for name, value, n in zip(names, sums.tolist(), numbers, strict=True)}
-    row["total"] = sum(row[name] * weights[name] for name in names) if all(n > 0 for n in numbers) else None
+    denominators = [size] * len(names) if fixed_denominator else numbers
+    row = {name: value / n if n else None
+           for name, value, n in zip(names, sums.tolist(), denominators, strict=True)}
+    row["total"] = sum(row[name] * weights[name] for name in names) if all(denominators) else None
     row.update({f"{name}_eligible": n for name, n in zip(names, numbers, strict=True)})
     row.update(epoch=epoch, base_visits=size)
     if training:

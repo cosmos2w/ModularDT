@@ -4,12 +4,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 from time import perf_counter, process_time
 
 import torch
 
 from honf_inverse_core.assembly.field_fit import train
-from honf_inverse_core.assembly.field_recipes import CONFIGURATIONS, QUESTION_VISIT_BRIDGE_TIME, TEACHING, field_recipe
+from honf_inverse_core.assembly.field_recipes import (
+    CONFIGURATIONS, PHYSICAL_CONFIGURATIONS, QUESTION_VISIT_BRIDGE_TIME, TEACHING, field_recipe,
+)
 from honf_inverse_core.assembly.response_fit import CONFIG_PATH
 from honf_inverse_core.assembly.field_replay_fit import EFFECT_MODES
 from honf_inverse_core.assembly.field_replay_allocation import REPLAY_ALLOCATIONS
@@ -18,7 +21,8 @@ from honf_inverse_core.assembly.field_replay_allocation import REPLAY_ALLOCATION
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    for key in ("bank", "r9", "normalization_path", "response", "derivatives", "receiver_values"):
+    for key in ("bank", "r9", "normalization_path", "response", "derivatives", "receiver_values",
+                'finite_response_checkpoint'):
         parser.add_argument("--" + key.replace("_", "-"), type=Path)
     parser.add_argument("--replay-allocation", choices=REPLAY_ALLOCATIONS)
     parser.add_argument("--replay-records", type=Path)
@@ -46,17 +50,20 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--technical", action="store_true", default=None)
     parser.add_argument("--disable-progress", action="store_true")
+    parser.add_argument('--finite-probe-cache-gib', type=int, choices=range(37), metavar='0..36',
+                        help='Per-process RAM budget for detached finite probe buffers. Public default is 2 GiB.')
     args = parser.parse_args()
     recipe = {key: str(value.resolve(strict=True)) if isinstance(value, Path) else value
               for key, value in vars(args).items()
-              if key not in ("run", "device", "stop_after", "resume", "disable_progress")}
+              if key not in ("run", "device", "stop_after", "resume", "disable_progress", 'finite_probe_cache_gib')}
     if args.resume:
         saved = json.loads((args.run / CONFIG_PATH).read_text())
         for key, value in recipe.items():
             if key in ("teaching", "receiver_values", "bridge_time_schedule", "weak_velocity_weight",
                        "preference_replay", "include_unguarded_preferences", "include_protected_reversals",
                        "analytic_replay_path", "replay_allocation", "replay_records", "effect_mode",
-                       "feasibility_weight", "scale_conditional") and key not in saved and value is None:
+                       "feasibility_weight", "scale_conditional", 'finite_response_checkpoint') \
+                    and key not in saved and value is None:
                 continue
             if value is not None and saved.get(key) != value:
                 parser.error(f"Incompatible resume argument {key}: {value} vs {saved.get(key)}")
@@ -80,6 +87,10 @@ def main():
     technical = bool(recipe.pop("technical"))
     if technical and args.stop_after is None:
         parser.error("Technical recovery checks require a stop epoch")
+    physical = recipe['configuration'] in PHYSICAL_CONFIGURATIONS
+    if args.finite_probe_cache_gib is not None and not physical:
+        parser.error('Finite probe cache settings apply only to physical field flows')
+    cache_bytes = None if args.finite_probe_cache_gib is None else args.finite_probe_cache_gib * 1024 ** 3
     started, cpu = perf_counter(), process_time()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     device = torch.device(args.device)
@@ -93,9 +104,12 @@ def main():
 
     data = FieldTraining(**recipe, run=args.run, device=device, technical=technical)
     outcome = train(data, run=args.run, device=device, stop_after=args.stop_after, resume=args.resume,
-                    technical=technical, disable_progress=args.disable_progress, started=started)
+                    technical=technical, disable_progress=args.disable_progress, started=started,
+                    probe_cache_bytes=cache_bytes)
     receipt = dict(outcome, cpu_seconds=process_time() - cpu, device=str(device),
                    new_epochs=outcome["epoch"] - outcome["start_epoch"])
+    if physical:
+        receipt['peak_process_resident_bytes'] = getrusage(RUSAGE_SELF).ru_maxrss * 1024
     with (args.run / "logs/process_costs.jsonl").open("a") as stream:
         print(json.dumps(receipt, allow_nan=False), file=stream)
     print(json.dumps(receipt, allow_nan=False), flush=True)

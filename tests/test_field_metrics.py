@@ -63,3 +63,58 @@ def test_fixed_target_and_already_satisfied_cases():
     verdict = dict(available=True, worst=0., guards=[True], margins=[.2], values=[0.], passed=True)
     assert physical_progress(verdict, 0.)["protected"] == 1
     assert physical_progress(dict(verdict, passed=False, worst=.3), 0.)["protected"] == 0
+
+
+def test_return_is_not_oracle_and_incomplete_batches_do_not_count():
+    from honf_inverse_core.assembly.field_metrics import search_outcomes
+
+    scores = {key: dict(available=True, protected=value, passed=value == 1.)
+              for key, value in (("root", 0.), ("better", .8), ("hit", 1.), ("worse", .1))}
+    scores["missing"] = dict(available=False)
+    inputs = dict(initial="root", offers=[["better", "hit"], [None, "better"], ["worse", "missing"]],
+                  returns=["better", "better", "worse"], scores=scores,
+                  elapsed=[2., 3., 4.], reads=[3, 3, 5], deadlines=[1., 2., 5.], read_limits=[1, 3, 5])
+    result = search_outcomes(**inputs)
+    assert result["first_offered_hit"] == 2 and result["first_returned_hit"] is None
+    assert result["prefix"][-1]["regret"] == pytest.approx(.9)
+    assert result["prefix"][1]["unique_edits"] == 2
+    assert result["timed"] == [0., .8, .1]
+    assert result["read_batches"] == [0, 2, 3]
+    assert result["mean_return"] == pytest.approx(1.7 / 3)
+    assert result["mean_opportunity"] == 1.
+    with pytest.raises(ValueError, match="already offered"):
+        search_outcomes(**{**inputs, "returns": ["worse", "better", "hit"]})
+    with pytest.raises(ValueError, match="nondecreasing"):
+        search_outcomes(**{**inputs, "elapsed": [2., 1., 5.]})
+
+
+def test_error_identity_uses_common_sites_and_preserves_missing_field():
+    from honf_inverse_core.assembly.field_metrics import paired_field_energies
+
+    truth = np.array([[[1., np.nan], [2., 1.]], [[3., 2.], [np.nan, np.nan]]])
+    estimates = np.array([[[2., 1.], [100., 1.]], [[2., 1.], [100., 1.]]])
+    result = paired_field_energies(estimates, truth, np.isfinite(truth), [.25, .75])
+    np.testing.assert_array_equal(result["mass"], [.25, 0.])
+    np.testing.assert_array_equal(result["mean_error"], [0., 0.])
+    np.testing.assert_array_equal(result["difference_error"], [1., 0.])
+    np.testing.assert_allclose(result["single_error"], result["mean_error"] + .25 * result["difference_error"])
+    with pytest.raises(ValueError, match="Nonfinite"):
+        paired_field_energies(estimates, truth, np.ones_like(truth, bool), [.25, .75])
+
+
+def test_spatial_steering_removes_common_drift_and_charges_missing_triples():
+    from honf_inverse_core.assembly.field_metrics import spatial_response_matrix
+
+    angles = np.deg2rad([15, 135, 255])
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    points = np.stack([directions + [1., 3.], directions])
+    points[1, 0] = np.nan
+    result = spatial_response_matrix(points, directions)
+    np.testing.assert_allclose(result["observed"], np.eye(2), atol=1.e-12)
+    np.testing.assert_allclose(result["eigenvalues"], [.5, .5])
+    np.testing.assert_allclose(result["cross_scores"][1, :, 1], [-.5, 1., -.5])
+    assert np.isnan(result["cross_scores"][1, :, 0]).all()
+    points[:, :, 1] = 1.
+    assert spatial_response_matrix(points, directions)["eigenvalues"][0] <= 1.e-12
+    points[:] = np.nan
+    assert spatial_response_matrix(points, directions)["observed"] is None

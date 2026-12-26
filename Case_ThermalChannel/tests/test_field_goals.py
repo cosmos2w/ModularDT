@@ -7,6 +7,7 @@ import pytest
 
 from channelthermal.inverse.field_goals import centroid_condition, centroid_verdict, field_request, outlet_moments
 from channelthermal.inverse.spatial_conditions import XY, DY, cell_rectangle, compile_condition, condition_values, passes
+from honf_inverse_core.assembly.field_encoding import FieldObservation
 
 SCALES = {"flow_floor": 1.5, "operations": {"flow": .2}, "families": {"temperature|mean|8x8": 1.}}
 
@@ -69,3 +70,54 @@ def test_reserved_profile_and_centroid_are_outside_fit():
     assert not thermal_training_allowed(field_request("temperature_profile", 0, reserved, SCALES))
     source = _fixture(6., 0.)
     assert not thermal_training_allowed(FieldRequest(centroid_condition(source, source, SCALES, 0)))
+
+
+def test_feedback_centroid_retains_original_target_across_two_transitions():
+    from channelthermal.inverse.field_feedback import thermal_feedback_goal
+
+    def observation(flow, shift):
+        values, valid = _fixture(flow, shift)
+        return FieldObservation(values, valid, XY, np.ones(len(XY)), frame="synthetic Thermal cells")
+
+    original = observation(6., .2)
+    goal = thermal_feedback_goal("outlet_centroid", 0, None, SCALES)
+    first, second = observation(6.03, .45), observation(5.96, 1.)
+    for parent in (original, first):
+        request = goal.compile(original, parent)
+        for candidate in (first, second):
+            changes = condition_values(request.hard, candidate.values, candidate.valid,
+                                       initial=parent.values, initial_valid=parent.valid)
+            assert bool(passes(request.hard, changes)) == goal.evaluate(original, candidate).passed
+    assert goal.evaluate(original, second).values[0] == pytest.approx(.8)
+    assert not goal.evaluate(original, observation(1., .8)).available
+
+
+def test_three_spatial_preferences_keep_one_hard_goal_and_equal_quadrature_amplitudes():
+    from channelthermal.inverse.field_feedback import profile_requests
+
+    support = dict(sites=(cell_rectangle(32, 16, 8, 8),))
+    requests, profile = profile_requests(support, SCALES)
+    mass, basis = np.asarray(profile["weights"]), np.asarray(profile["basis"])
+    np.testing.assert_allclose(mass @ basis, [0., 0.], atol=1e-14)
+    np.testing.assert_allclose(basis.T @ (mass[:, None] * basis), np.eye(2), atol=1e-14)
+    assert all(item.hard == requests[0].hard for item in requests)
+    target = np.stack([item.preferences[0].desired for item in requests])
+    np.testing.assert_allclose(np.square(target) @ mass, [.25, .25, .25], atol=1e-14)
+    np.testing.assert_allclose((target * mass) @ target.T, 0.375 * np.eye(3) - 0.125, atol=1e-14)
+
+
+def test_response_gradient_coverage_distinguishes_common_error_and_cancelled_gradients():
+    from collections import Counter
+
+    import torch
+
+    from channelthermal.inverse.field_response_fit import _record_effect_gradients
+
+    counts = Counter()
+    prediction = torch.tensor([[[[1.]], [[1.]], [[2.]], [[5.]]]], requires_grad=True)
+    observed = torch.tensor([[[[True]], [[True]], [[True]], [[False]]]])
+    first, second = torch.triu_indices(4, 4, 1)
+    _record_effect_gradients(counts, "measured", prediction, torch.zeros_like(prediction), observed, first, second)
+    (prediction[0, 0] - prediction[0, 1]).sum().backward()
+    assert counts == {"measured_actions_with_gradient": 2, "measured_pairs_with_huber_signal": 2}
+    assert prediction.grad.flatten().tolist() == [1., -1., 0., 0.]

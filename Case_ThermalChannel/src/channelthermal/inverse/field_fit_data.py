@@ -7,11 +7,18 @@ from pathlib import Path
 
 import numpy as np
 
-from honf_inverse_core.assembly.field_encoding import DERIVATIVE, LIMITED
+from honf_inverse_core.assembly.field_encoding import (
+    ALIGNED_RESPONSE, DERIVATIVE, GEOMETRIC_RESPONSE, LIMITED, REASSIGNED_RESPONSE,
+)
 from honf_inverse_core.assembly.field_flow import (
     FieldFlow, ScaleConditionalFieldFlow, field_model_dimensions, stack_field_conditions,
 )
-from honf_inverse_core.assembly.field_recipes import CONTROLS, DONOR_CONTROL, SIGNED, field_recipe
+from honf_inverse_core.assembly.field_flow_batch import PHYSICAL_RESPONSE
+from honf_inverse_core.assembly.field_physical_progress import PROGRESS_WEIGHT
+from honf_inverse_core.assembly.field_recipes import (
+    CONTROLS, DONOR_CONTROL, GEOMETRIC_PROGRESS_FLOW, PHYSICAL_CONFIGURATIONS, PREDICTED_EFFECT_FLOW,
+    REASSIGNED_PROGRESS_FLOW, SHARED_FEATURE_FLOW, SIGNED, field_recipe,
+)
 from honf_inverse_core.assembly.field_visits import (
     QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise, visit_scale_uniforms,
 )
@@ -113,7 +120,7 @@ class FieldTraining:
                  preference_replay=None, weak_velocity_weight=None, include_unguarded_preferences=None,
                  include_protected_reversals=None, analytic_replay_path=None,
                  replay_allocation=None, replay_records=None, effect_mode=None, feasibility_weight=None,
-                 scale_conditional=None):
+                 scale_conditional=None, finite_response_checkpoint=None):
         self.bank_path = Path(bank)
         self.input_paths = dict(r9=r9, normalization_path=normalization_path, response=response, derivatives=derivatives)
         if teaching is not None:
@@ -121,12 +128,31 @@ class FieldTraining:
         if configuration == SIGNED and receiver_values is None:
             raise ValueError("Signed receiver fitting requires detached values from the frozen parent")
         if receiver_values is not None:
-            if configuration not in (*CONTROLS, SIGNED):
+            if configuration not in (*CONTROLS, SIGNED, *PHYSICAL_CONFIGURATIONS):
                 raise ValueError("Only a signed receiver or its matched controls can use projected values")
             self.input_paths["receiver_values"] = str(receiver_values)
         self.projected_values = {}
         self.seed, self.configuration = seed, configuration
         self.recipe = field_recipe(configuration, teaching, bridge_time_schedule=bridge_time_schedule)
+        self.physical = configuration in PHYSICAL_CONFIGURATIONS
+        if self.physical != (finite_response_checkpoint is not None):
+            raise ValueError('Physical field flow requires its matched frozen finite response checkpoint')
+        self.condition_response = PHYSICAL_RESPONSE if self.physical else effect_mode is not None
+        self.receiver_value_dim = None
+        self.progress_weight = None
+        if self.physical:
+            from honf_inverse_core.assembly.field_replay_allocation import MULTI_REQUEST_REPLAY
+
+            if (effect_mode or feasibility_weight is not None or scale_conditional or replay_allocation != MULTI_REQUEST_REPLAY
+                    or receiver_values is None):
+                raise ValueError('Physical field flow requires the matched signed, interleaved replay recipe')
+            if weak_velocity_weight not in (None, 1.):
+                raise ValueError('Physical field flow uses the inherited weak velocity coefficient of one')
+            weak_velocity_weight = 1.
+            self.progress_weight = (0. if configuration in (SHARED_FEATURE_FLOW, PREDICTED_EFFECT_FLOW)
+                                    else PROGRESS_WEIGHT)
+            self.input_paths['finite_response_checkpoint'] = str(finite_response_checkpoint)
+            bridge_time_schedule = self.recipe.bridge_time_schedule
         self.replay_study = None
         self.effect_mode = effect_mode
         self.feasibility_weight = feasibility_weight
@@ -168,6 +194,21 @@ class FieldTraining:
             self.input_paths["bridge_time_schedule"] = self.recipe.bridge_time_schedule
             self._bridge_schedule = QuestionVisitBridgeSchedule()
         self.normalization = json.loads(Path(normalization_path).read_text())["normalization"]
+        if self.physical:
+            from honf_inverse_core.assembly.field_effects import load_finite_response
+            from .field_response_data import MIXED
+
+            self.frozen_encoder, self.frozen_decoder, metadata = load_finite_response(finite_response_checkpoint)
+            expected_treatment = {GEOMETRIC_PROGRESS_FLOW: GEOMETRIC_RESPONSE,
+                                  REASSIGNED_PROGRESS_FLOW: REASSIGNED_RESPONSE}.get(configuration, ALIGNED_RESPONSE)
+            if (metadata['relation_treatment'] != expected_treatment or metadata['seed'] != seed
+                    or not metadata['physical_view'] or metadata['configuration'] != f'{expected_treatment}__{MIXED}'):
+                raise ValueError('The frozen response must match the selected physical relation path and seed')
+            for key in ('coordinate_scales', 'field_mean', 'field_std'):
+                if not np.array_equal(metadata['normalization'][key], self.normalization[key]):
+                    raise ValueError(f'The frozen response uses a different {key} normalization')
+            self.finite_metadata = {key: value for key, value in metadata.items() if key != 'normalization'}
+            self.receiver_value_dim = metadata['dimensions']['receiver_value_dim']
         authority = thermal_authority(r9)
         self.sources = authority.sources
         self.monitor = authority.monitor
@@ -177,6 +218,8 @@ class FieldTraining:
         if self.capture.teacher != authority.inventory["frozen_reader"]:
             raise ValueError("Current source and teacher provenance differ")
         self.parents = dict(observer=self.capture.teacher)
+        if self.physical:
+            self.parents['finite_response'] = dict(checkpoint=str(finite_response_checkpoint), **self.finite_metadata)
         self.guidance = None
         if configuration == DERIVATIVE:
             from .spatial_guidance import SpatialGuidance
@@ -237,7 +280,8 @@ class FieldTraining:
             split: allocation_replay(
                 self, self.input_paths["replay_records"], allocation=self.input_paths["replay_allocation"],
                 batches=ceil(self.size(split) / batch_size), device=device,
-                response=supervised, monitor=split == "monitoring",
+                response=self.condition_response, receiver_value_dim=self.receiver_value_dim,
+                monitor=split == "monitoring",
             ) for split in ("training", "monitoring")
         }
         supervisor = None
@@ -292,10 +336,18 @@ class FieldTraining:
         if self.guidance is not None:
             from .field_flow import ThermalFieldDerivatives
             jacobian = ThermalFieldDerivatives(SourceSnapshot(source, obs), self.guidance, self.input_paths["derivatives"])
-        relation = {"relation_seed": self.seed} if self.configuration == DONOR_CONTROL else {}
-        return prepare_thermal_field(SourceSnapshot(source, obs), self.normalization, contrast=gamma,
-                                     treatment=self.configuration, derivatives=jacobian,
-                                     projected_values=self.projected_values.get(source["capture_id"]), **relation)
+        treatment = DONOR_CONTROL if self.configuration == REASSIGNED_PROGRESS_FLOW else self.configuration
+        relation = {"relation_seed": self.seed} if treatment == DONOR_CONTROL else {}
+        if self.physical:
+            relation.update(response_treatment=self.finite_metadata['relation_treatment'], relation_seed=self.seed)
+        binding = prepare_thermal_field(SourceSnapshot(source, obs), self.normalization, contrast=gamma,
+                                        treatment=treatment, derivatives=jacobian,
+                                        projected_values=self.projected_values.get(source["capture_id"]), **relation)
+        if self.physical:
+            from .field_progress import ThermalFiniteMotion
+
+            return ThermalFiniteMotion(binding)
+        return binding
 
     def _packet(self, index, request_index):
         law = self.bank.power_laws(index)[request_index]
@@ -307,7 +359,16 @@ class FieldTraining:
 
     def model(self):
         index = self.monitor[0]
-        example = stack_field_conditions([self.packet(index, 0)], response=self.effect_mode is not None)
+        example = stack_field_conditions([self.packet(index, 0)], response=self.condition_response,
+                                         receiver_value_dim=self.receiver_value_dim)
+        if self.physical:
+            from honf_inverse_core.assembly.field_physical_flow import PhysicalFieldFlow
+
+            dims = field_model_dimensions(example, response_width=self.finite_metadata['dimensions']['width'])
+            dims.update(finite_response=self.finite_metadata, finite_compatibility=self.configuration != SHARED_FEATURE_FLOW)
+            model = PhysicalFieldFlow(**dims)
+            model.initialize_response(self.frozen_encoder, self.frozen_decoder)
+            return model, dims
         dims = field_model_dimensions(example)
         if self.scale_conditional:
             dims["scale_classes"] = list(THERMAL_SCALE_CLASSES)
@@ -356,4 +417,4 @@ class FieldTraining:
         if self.scale_conditional:
             scale.update(scale_labels=self.bank.action_scale_labels, scale_uniforms=self._scale_uniforms(epoch))
         return pack_visits(visits, self.packet, *self._noise(epoch), device=device, bridge_draws=draws,
-                           response=self.effect_mode is not None, **scale)
+                           response=self.condition_response, receiver_value_dim=self.receiver_value_dim, **scale)

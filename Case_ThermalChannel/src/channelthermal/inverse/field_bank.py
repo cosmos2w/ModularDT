@@ -77,7 +77,8 @@ class FieldBank:
     """One frozen bank, independent public requests, and class-balanced per-source visits."""
 
     def __init__(self, r9, capture, coverage, *, normalization, limited=False, seed=SEED, source_indices=None,
-                 workers=1, preference_focus=None, neutral_preference=False, include_action_scales=False):
+                 workers=1, preference_focus=None, neutral_preference=False, include_action_scales=False,
+                 include_weak=True, include_margins=True):
         self.authority = authority = thermal_authority(r9)
         self.capture = Path(capture)
         self.coverage = Path(coverage)
@@ -101,17 +102,28 @@ class FieldBank:
             raise ValueError("Round 11 needs the saved Thermal standardized coordinate scales")
         parents = tuple(sorted(set(self.indices) | set(self.monitor)))
         endpoints, self.offsets, self.edges, _, _, self.measured, self.valid = measured_panel(authority, parents)
-        self.frozen = source_fields(authority, endpoints, capture)
+        self.frozen = source_fields(authority, endpoints, capture) if include_weak or include_margins else {}
+        measured_set = set(self.edges)
+        self.measured_edges = {idx: tuple(edge for edge in authority.outgoing[idx] if edge in measured_set)
+                               for idx in parents}
         self.slots = defaultdict(list)
+        self.margins = self._make_margins() if include_margins else None
+        self._tables = {}
+        self._focused_tables = {}
+        if include_weak:
+            self._open_weak(parents)
+        if workers > 1:
+            self.prebuild(parents, workers=workers)
+
+    def _open_weak(self, parents):
         parent_set = set(parents)
-        records = [row for row in child_slots(coverage) if row["source_index"] in parent_set]
+        records = [row for row in child_slots(self.coverage) if row["source_index"] in parent_set]
         known = {row["attempt_id"]: row for row in records}
-        self.children = _ChildFields(coverage, known)
+        self.children = _ChildFields(self.coverage, known)
         ledger = self.coverage / "honf_attempts.jsonl"
         paid = {row["task"] for row in read_rows(ledger)} if ledger.exists() else set()
         if not self.children.locations.keys() <= paid:
             raise ValueError("The Thermal child field bank differs from its physically charged slot ledger")
-        measured_set = set(self.edges)
         for row in records:
             index = row["source_index"]
             if row["attempt_id"] not in self.children:
@@ -124,12 +136,6 @@ class FieldBank:
             self.slots[index].append(row)
         for ordinal in self.slots:
             self.slots[ordinal].sort(key=lambda row: row["slot"])
-        self.measured_edges = {idx: tuple(edge for edge in authority.outgoing[idx] if edge in measured_set) for idx in parents}
-        self.margins = self._make_margins()
-        self._tables = {}
-        self._focused_tables = {}
-        if workers > 1:
-            self.prebuild(parents, workers=workers)
 
     def _make_margins(self):
         records = tuple(edge for index in self.monitor for edge in self.measured_edges[index]

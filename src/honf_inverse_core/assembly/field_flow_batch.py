@@ -4,6 +4,9 @@ import numpy as np
 import torch
 
 
+PHYSICAL_RESPONSE = 'physical'
+
+
 def stack_field_conditions(packets, device="cpu", *, owners=None, response=False, receiver_value_dim=None):
     """Pad scene records and keep a sparse map from source atoms to paths."""
     packets = tuple(packets)
@@ -35,7 +38,12 @@ def stack_field_conditions(packets, device="cpu", *, owners=None, response=False
     if response:
         from .field_effect_batch import stack_effect_request
 
-        effect_request = stack_effect_request(packets, device, owners, row_count, receiver_value_dim)
+        if response == PHYSICAL_RESPONSE:
+            if any(packet.motion_map is None or packet.request is None for packet in packets):
+                raise ValueError('Finite response requires physical requests and a realizable motion chart')
+            effect_request = stack_effect_request(packets, device, owners, row_count, receiver_value_dim, physical=True)
+        else:
+            effect_request = stack_effect_request(packets, device, owners, row_count, receiver_value_dim)
     elif any(source.projected_values is not None for source in sources):
         if any(source.projected_values is None for source in sources):
             raise ValueError("Each scene in a signed receiver batch requires an explicit value chart")
@@ -119,4 +127,6 @@ def stack_field_conditions(packets, device="cpu", *, owners=None, response=False
         if effects.projected.shape[-1]:
             result["projected_values"] = effects.projected
             result["projected_values_available"] = effects.projected_valid
+    if response == PHYSICAL_RESPONSE:
+        result['finite_packets'] = packets
     return result

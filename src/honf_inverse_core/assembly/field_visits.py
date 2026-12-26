@@ -34,7 +34,7 @@ def pack_visits(visits, packet, noise, time, *, device, bridge_draws=None, respo
     def weights(rows):
         return tensor([bool(item.weak) for _, _, item in rows]), tensor([float(item.weight) for _, _, item in rows])
 
-    collate = {"response": True, "receiver_value_dim": receiver_value_dim} if response else {}
+    collate = {"response": response, "receiver_value_dim": receiver_value_dim} if response else {}
     direct = paired = None
     if flows:
         conditions = stack_field_conditions([packet(i, item.request_index) for i, _, item in flows], device, **collate)

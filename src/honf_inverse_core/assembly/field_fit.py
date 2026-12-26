@@ -2,6 +2,7 @@
 
 from functools import partial
 import math
+from pathlib import Path
 
 import torch
 
@@ -10,6 +11,7 @@ from honf_runtime.reproducibility import seed_all
 
 from .field_recipes import CONFIGURATIONS
 from .field_feasibility import FEASIBILITY_LOSS
+from .field_physical_progress import PROGRESS_LOSS
 from .field_replay_fit import EFFECT_TERMS, EFFECT_WEIGHTS, record_allocation
 from .field_replay_allocation import REPLAY_STATISTICS
 from .field_replay import PreferenceReplay, REPLAY_DRAWS, REPLAY_TERMS
@@ -19,6 +21,7 @@ from .multiregion_fit import fit_multiregion, resolved_configuration
 from .multiregion_recording import plot_and_link, recording_definitions
 
 CHECKPOINT_SCHEMA = "honf_field_edit_flow_v1"
+PHYSICAL_CHECKPOINT_SCHEMA = 'honf_physical_field_edit_flow_v1'
 DIAGNOSTICS = {
     "measured_discrepancy": "Nonnegative descriptive kernel discrepancy on measured comparisons",
     "weak_discrepancy": "Nonnegative descriptive kernel discrepancy on weak comparisons",
@@ -104,20 +107,23 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     """Keep original source batches and optionally teach paired response at every batch."""
     terms, weights = _loss_spec(data.recipe.velocity, weak_velocity_weight)
     replay = None if replay_batches is None else replay_batches[split]
+    probe_reader = getattr(model, 'probe_reader', None)
     mode = definitions.get("preference_replay")
     if (mode is None) != (replay is None):
         raise ValueError("Saved preference replay mode differs from the active batches")
     all_terms, all_weights = (terms, weights) if replay is None else (terms + REPLAY_TERMS, weights + (1., 1.))
     study = getattr(data, "replay_study", None)
     effects = study is not None and study.effect_mode
-    feasibility = getattr(replay, "feasibility", None)
+    progress = getattr(replay, 'progress', None)
+    rollout = progress or getattr(replay, 'feasibility', None)
+    rollout_loss = PROGRESS_LOSS if progress is not None else FEASIBILITY_LOSS
     scales = getattr(replay, "scale_classes", ())
     if effects:
         all_terms += EFFECT_TERMS
         all_weights += EFFECT_WEIGHTS
-    if feasibility is not None:
-        all_terms += (FEASIBILITY_LOSS,)
-        all_weights += (feasibility.weight,)
+    if rollout is not None:
+        all_terms += (rollout_loss,)
+        all_weights += (rollout.weight,)
     if scales:
         all_terms += (SCALE_LOSS,)
         all_weights += (SCALE_WEIGHT,)
@@ -139,16 +145,17 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     replay_sums = sums.new_zeros(len(REPLAY_TERMS)) if replay is not None else None
 
     stats = dict.fromkeys(REPLAY_STATISTICS, 0.)
-    shared = [p for name, p in model.named_parameters() if not name.startswith("private_decoder.")]
+    shared = [p for name, p in model.named_parameters()
+              if p.requires_grad and not name.startswith("private_decoder.")]
     if effects:
         effect_sums = sums.new_zeros(len(EFFECT_TERMS))
         effect_counts = eligible.new_zeros(len(EFFECT_TERMS))
         private_norms, private_clipped = norms.clone(), clipped.clone()
-    if feasibility is not None:
-        selected_count = len(feasibility.selection(epoch, monitor=not training))
-        feasibility_sum = sums.new_zeros(())
-        feasibility_visits = 0
-        feasibility_statistics = dict.fromkeys((column["name"] for column in feasibility.columns), 0)
+    if rollout is not None:
+        selected_count = len(rollout.selection(epoch, monitor=not training))
+        rollout_sum = sums.new_zeros(())
+        rollout_visits = 0
+        rollout_statistics = dict.fromkeys((column['name'] for column in rollout.columns), 0)
     if scales:
         scale_recording = scale_columns(scales)
         scale_statistics = dict.fromkeys((column["name"] for column in scale_recording), 0)
@@ -175,6 +182,8 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
         updates += 1
 
     for index_in_epoch, indices in enumerate(order.split(batch_size)):
+        if probe_reader is not None:
+            probe_reader.set_stage('ordinary_supervision')
         size = len(indices)
         flow, pairs = data.batch(split, indices.tolist(), epoch=epoch, device=device)
         if training:
@@ -188,6 +197,8 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                 if training and mode == "interleaved":
                     advance()
                     optimizer.zero_grad(set_to_none=True)
+                if probe_reader is not None:
+                    probe_reader.set_stage('paired_replay')
                 extra = replay.calculate(model, index_in_epoch, epoch, monitor=not training)
                 endpoint = None
                 scale = None
@@ -196,7 +207,9 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         stats[name] += value
                     if training:
                         study.append(extra.exposure)
-                    endpoint = extra.feasibility
+                        if extra.progress is not None:
+                            study.append_progress(extra.progress.exposure)
+                    endpoint = extra.progress if progress is not None else extra.feasibility
                     scale = extra.scale
                     extra = extra.scheduled, extra.losses
                 if extra is not None:
@@ -211,12 +224,12 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         for term, weight in zip(errors, EFFECT_WEIGHTS, strict=True):
                             replay_loss = replay_loss + term.sum() * (weight * replay.batches / count)
                     if endpoint is not None:
-                        feasibility_sum += endpoint.loss_sum.detach()
-                        feasibility_visits += endpoint.visits
+                        rollout_sum += endpoint.loss_sum.detach()
+                        rollout_visits += endpoint.visits
                         for name, value in endpoint.statistics.items():
-                            feasibility_statistics[name] += value
-                        if training and feasibility.weight > 0:
-                            replay_loss = replay_loss + endpoint.loss_sum * (feasibility.weight * replay.batches / selected_count)
+                            rollout_statistics[name] += value
+                        if training and rollout.weight > 0:
+                            replay_loss = replay_loss + endpoint.loss_sum * (rollout.weight * replay.batches / selected_count)
                     if scale is not None:
                         scale_sum += scale.loss.detach()
                         scale_visits += scale.visits
@@ -266,15 +279,15 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                 row.update(private_gradient_norm=private_norms.item() / replay.batches,
                            private_clipped_fraction=private_clipped.item() / replay.batches)
         row.update({f"{key}_eligible": replayed for key in REPLAY_TERMS})
-        if feasibility is not None:
-            if feasibility_visits != selected_count:
-                raise ValueError("Feasibility measurement did not cover every selected visit exactly once")
-            row[FEASIBILITY_LOSS] = feasibility_sum.item() / max(1, selected_count)
-            row[f"{FEASIBILITY_LOSS}_eligible"] = feasibility_visits
-            for column in feasibility.columns:
+        if rollout is not None:
+            if rollout_visits != selected_count:
+                raise ValueError('Terminal rollout measurement did not cover every selected visit exactly once')
+            row[rollout_loss] = rollout_sum.item() / max(1, selected_count)
+            row[f'{rollout_loss}_eligible'] = rollout_visits
+            for column in rollout.columns:
                 name = column["name"]
                 convert = int if column["dtype"] == "int" else float
-                row[name] = convert(feasibility_statistics[name])
+                row[name] = convert(rollout_statistics[name])
         if scales:
             row[SCALE_LOSS] = scale_sum.item() / replay.batches
             row[f"{SCALE_LOSS}_eligible"] = scale_visits
@@ -295,11 +308,19 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     return row, gradients
 
 
-def train(data, *, run, device, stop_after=None, resume=False, technical=False, disable_progress=False, started=None):
+def train(data, *, run, device, stop_after=None, resume=False, technical=False, disable_progress=False, started=None,
+          probe_cache_bytes=None):
     from .field_objective import field_edit_objective
 
     seed_all(data.seed)
     model, dimensions = data.model()
+    probe_reader = getattr(model, 'probe_reader', None)
+    if probe_cache_bytes is not None:
+        if probe_reader is None:
+            raise ValueError('Finite probe cache settings require a physical field flow')
+        from .field_finite_condition import FiniteProbeReader
+
+        model.probe_reader = probe_reader = FiniteProbeReader(cache_bytes=probe_cache_bytes)
     config = resolved_configuration(configuration=data.configuration, seed=data.seed, bank=str(data.bank_path),
                                     dimensions=dimensions, parents=data.parents, technical=technical,
                                     recipe="field_conditioned_continuous_action_flow")
@@ -323,7 +344,8 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     if config.get("replay_allocation"):
         batches = data.prepare_replay(run, device, config["batch_size"])
         study = batches["training"]
-        record_allocation(metrics, data.effect_mode, feasibility=study.feasibility, scale_classes=study.scale_classes)
+        record_allocation(metrics, data.effect_mode, feasibility=study.feasibility, scale_classes=study.scale_classes,
+                          progress=study.progress)
     elif mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,
                                            analytic_path=analytic_path,
@@ -344,22 +366,56 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
         review = partial(review_field_gradients, objective=objective, definitions=metrics)
         if batches is not None:
             review = partial(review, replay=batches["monitoring"])
+    runtime_receipt = None
+    if probe_reader is not None:
+        work_path = Path(run) / 'logs/finite_probe_work.jsonl'
+        runtime_receipt = {'finite_probe_cache_limit_bytes': probe_reader.cache_bytes,
+                           'finite_probe_field_cache_limit_bytes': probe_reader.field_capacity,
+                           'finite_probe_score_cache_limit_bytes': probe_reader.score_capacity}
+        measure_epoch = epoch_fn
+        measure_review = review
+
+        def epoch_fn(model, objective, data, split, *, epoch, **options):
+            with probe_reader.record_work(work_path, epoch=epoch, partition=split, stage='ordinary_supervision'):
+                return measure_epoch(model, objective, data, split, epoch=epoch, **options)
+
+        if measure_review is not None:
+            def review(model, data, epoch):
+                with probe_reader.record_work(work_path, epoch=epoch, partition='monitoring', stage='gradient_review'):
+                    return measure_review(model, data, epoch)
+
     return fit_multiregion(
         model.to(device), objective, data, terms=None, config=config, run=run, stop_after=stop_after,
         resume=resume, disable_progress=disable_progress, process_started=started, epoch_fn=epoch_fn,
-        definitions=metrics, checkpoint_schema=CHECKPOINT_SCHEMA, review_diagnostics=review,
+        definitions=metrics,
+        checkpoint_schema=PHYSICAL_CHECKPOINT_SCHEMA if 'finite_response' in dimensions else CHECKPOINT_SCHEMA,
+        review_diagnostics=review,
+        runtime_receipt=runtime_receipt,
         plotter=partial(plot_and_link, exposed_fit=True, monitor_label="Fixed exposed FIT requests"),
     )
 
 
 def restore_model(checkpoint, device):
     from .field_flow import FieldFlow, ScaleConditionalFieldFlow
+    from .field_physical_flow import PhysicalFieldFlow
+    from .field_recipes import PHYSICAL_CONFIGURATIONS
 
     state = load_trusted_checkpoint(checkpoint, map_location="cpu")
-    if state["schema"] != CHECKPOINT_SCHEMA or state["configuration"] not in CONFIGURATIONS:
+    physical = state.get('schema') == PHYSICAL_CHECKPOINT_SCHEMA
+    if physical:
+        if state.get('configuration') not in PHYSICAL_CONFIGURATIONS or 'finite_response' not in state['dimensions']:
+            raise ValueError('Physical field-edit checkpoints must declare the included frozen response')
+        if not any(key.startswith('frozen_decoder.') for key in state['model']):
+            raise ValueError('Physical field-edit checkpoint is missing frozen response decoder weights')
+        if not any(key.startswith('response.') for key in state['model']):
+            raise ValueError('Physical field-edit checkpoint is missing frozen response encoder weights')
+        model = PhysicalFieldFlow(**state['dimensions'])
+    elif state['schema'] != CHECKPOINT_SCHEMA or state['configuration'] not in CONFIGURATIONS \
+            or state['configuration'] in PHYSICAL_CONFIGURATIONS:
         raise ValueError("Expected a field-edit flow checkpoint")
-    cls = ScaleConditionalFieldFlow if "scale_classes" in state["dimensions"] else FieldFlow
-    model = cls(**state["dimensions"])
+    else:
+        cls = ScaleConditionalFieldFlow if "scale_classes" in state["dimensions"] else FieldFlow
+        model = cls(**state["dimensions"])
     public = {key: value for key, value in state["model"].items() if not key.startswith("private_decoder.")}
     model.load_state_dict(public)
     return model.eval().to(device), state["normalization"], state["configuration"], state["seed"], state["epoch"]

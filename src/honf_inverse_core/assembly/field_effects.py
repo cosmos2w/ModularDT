@@ -6,6 +6,8 @@ import torch
 from torch import nn
 from torch.nn.functional import silu
 
+from honf_runtime.compat import load_trusted_checkpoint
+
 from .field_effect_batch import stack_effect_sites
 from .field_effect_scoring import (
     KnownEditScorer, finite_effect_loss, known_edit_order_loss, score_effect_predictions,
@@ -14,8 +16,10 @@ from .inventory_network import mlp
 
 __all__ = [
     "FiniteEffectEncoder", "FiniteEffectDecoder", "KnownEditScorer", "finite_effect_loss",
-    "known_edit_order_loss", "score_effect_predictions", "stack_effect_sites",
+    "known_edit_order_loss", "score_effect_predictions", "stack_effect_sites", "load_finite_response",
 ]
+
+FINITE_RESPONSE_SCHEMA = "honf_finite_response_fit_v1"
 
 
 class EffectFeatures(NamedTuple):
@@ -30,6 +34,9 @@ class FiniteEffectEncoder(nn.Module):
     def __init__(self, member_dim, context_dim, query_dim, axes, fields, contrast_dim,
                  receiver_value_dim=0, *, width=32, row_dim=19):
         super().__init__()
+        self.dimensions = dict(member_dim=member_dim, context_dim=context_dim, query_dim=query_dim,
+                               axes=axes, fields=fields, contrast_dim=contrast_dim,
+                               receiver_value_dim=receiver_value_dim, width=width, row_dim=row_dim)
         self.width = width
         self.member = mlp(member_dim + query_dim + 3 * axes, width, width)
         self.scenario = nn.Linear(context_dim, width)
@@ -118,15 +125,17 @@ class FiniteEffectEncoder(nn.Module):
         returned = batch.incident.transpose(-2, -1)[:, None] @ grouped.flatten(-2)
         return direct + returned.view_as(direct)
 
-    def for_request(self, effect_request, batch):
+    def for_request(self, effect_request, batch, *, features=None, row_combiner=None, row_weight=None):
         effects, member, receiver = effect_request
-        features = self(effects)
+        features = self(effects) if features is None else features
+        row_combiner = self.row_combiner if row_combiner is None else row_combiner
+        row_weight = self.row_weight if row_weight is None else row_weight
         parents, rows, _ = batch["rows"].shape
         contractions = self.request_contractions(features, effects, member, receiver, rows)
         row_data = batch["rows"][:, :, None].expand(-1, -1, effects.free.shape[1], -1)
-        details = self.row_combiner(torch.cat((contractions.flatten(-2), row_data), -1).asinh())
+        details = row_combiner(torch.cat((contractions.flatten(-2), row_data), -1).asinh())
         live = batch["row_valid"][:, :, None] & batch["member_valid"][:, None]
-        weights = self.row_weight(details).squeeze(-1).masked_fill(~live, -1.e4).softmax(1) * live
+        weights = row_weight(details).squeeze(-1).masked_fill(~live, -1.e4).softmax(1) * live
         combined = (details * weights[..., None]).sum(1)
 
         arguments = effects.reference.new_tensor([0., -.25, .25, -1., 1.])
@@ -134,7 +143,11 @@ class FiniteEffectEncoder(nn.Module):
         probes = self.axis_features(features.axes, arguments)
         basis = (probes[:, 1:] - probes[:, :1]).permute(0, 2, 3, 1, 4).flatten(-2)
         summary = combined[..., None, :].expand_as(features.axes)
-        return torch.cat((summary, basis), -1) * (effects.free & (effects.leverage > 0.))[..., None]
+        free = batch.get("free", effects.free)
+        leverage = effects.leverage
+        if "projector" in batch:
+            leverage = batch["projector"].diagonal(dim1=-2, dim2=-1).reshape_as(free)
+        return torch.cat((summary, basis), -1) * (free & (leverage > 0.))[..., None]
 
 
 class FiniteEffectDecoder(nn.Module):
@@ -151,11 +164,11 @@ class FiniteEffectDecoder(nn.Module):
         shape = (parents * sites, *response.shape[1:])
         return response.new_zeros(shape).index_add(0, parent * sites + site, response)
 
-    def forward(self, encoder, batch, actions, *, detached=False, return_parts=False):
+    def forward(self, encoder, batch, actions, *, detached=False, return_parts=False, features=None):
         if (actions.ndim != 4 or actions.shape[0] != batch.free.shape[0]
                 or actions.shape[-2:] != batch.free.shape[1:]):
             raise ValueError("Expected feasible standardized actions [parent, action, member, axis]")
-        features = encoder(batch)
+        features = encoder(batch) if features is None else features
         actions = torch.where((batch.free & (batch.leverage > 0.))[:, None], actions, 0.)
         has_edit = actions.ne(0.).any(-1)
         zero = actions.new_zeros((len(actions), 1, *actions.shape[-2:]))
@@ -187,3 +200,19 @@ class FiniteEffectDecoder(nn.Module):
         if return_parts:
             return restore(direct + coupled), restore(direct), restore(coupled)
         return restore(direct + coupled)
+
+
+def load_finite_response(path, device="cpu"):
+    """Load the independently fitted encoder and decoder for inference or frozen training use."""
+    state = load_trusted_checkpoint(path)
+    if state.get("schema") != FINITE_RESPONSE_SCHEMA:
+        raise ValueError(f"Expected a {FINITE_RESPONSE_SCHEMA} checkpoint at {path}")
+    dimensions = state["dimensions"]
+    encoder = FiniteEffectEncoder(**dimensions)
+    decoder = FiniteEffectDecoder(dimensions["width"], dimensions["axes"])
+    model = nn.ModuleDict({"encoder": encoder, "decoder": decoder})
+    model.load_state_dict(state["model"])
+    model.to(device=device).eval().requires_grad_(False)
+    metadata = {key: state[key] for key in ("configuration", "seed", "epoch", "dimensions", "normalization")}
+    metadata.update({key: state["parents"][key] for key in ("relation_treatment", "physical_view")})
+    return encoder, decoder, metadata

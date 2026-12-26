@@ -15,6 +15,7 @@ from .field_conditional_replay import (
     replay_values,
 )
 from .field_feasibility import FeasibilityEvaluation
+from .field_physical_progress import ProgressEvaluation
 from .field_replay import REPLAY_DRAWS
 from .field_scale import ScaleReplayEvaluation, replay_scale_loss
 
@@ -64,12 +65,13 @@ class ReplayEvaluation:
     statistics: dict
     feasibility: FeasibilityEvaluation | None = None
     scale: ScaleReplayEvaluation | None = None
+    progress: ProgressEvaluation | None = None
 
 
 class StratifiedReplay:
     def __init__(self, original, supplemental, hard, packet, *, allocation, batches, seed,
                  device, response=False, receiver_value_dim=None, monitor=False, feasibility=None,
-                 scale_classes=(), scale_labels=None):
+                 scale_classes=(), scale_labels=None, progress=None):
         if allocation not in REPLAY_ALLOCATIONS or batches < 1:
             raise ValueError("Expected a declared replay allocation and one or more optimizer applications")
         self.strata = tuple(map(tuple, (original, supplemental, hard)))
@@ -83,6 +85,9 @@ class StratifiedReplay:
         self.allocation = allocation
         self.monitor = monitor
         self.feasibility = feasibility
+        self.progress = progress
+        if feasibility is not None and progress is not None:
+            raise ValueError('Use either geometry feasibility or physical progress on the extra rollouts')
         self.scale_classes = tuple(scale_classes)
         self.scale_labels = scale_labels
         if bool(self.scale_classes) != (scale_labels is not None):
@@ -118,6 +123,8 @@ class StratifiedReplay:
         }
         if self.feasibility is not None:
             definition["feasibility"] = self.feasibility.definition
+        if self.progress is not None:
+            definition['physical_progress'] = self.progress.definition
         if self.scale_labels is not None:
             definition["scale_classes"] = list(self.scale_classes)
         return definition
@@ -164,8 +171,9 @@ class StratifiedReplay:
                                    response=self.response, receiver_value_dim=self.receiver_value_dim,
                                    scale_labels=self.scale_labels)
         selected = []
-        if self.feasibility is not None:
-            slots = self.feasibility.selection(epoch, monitor=monitor)
+        rollout = self.feasibility or self.progress
+        if rollout is not None:
+            slots = rollout.selection(epoch, monitor=monitor)
             selected = [i for i, question in enumerate(active) if question.slot_key in slots]
         scaled = self.scale_labels is not None
         context = model.encode(sample.batch.conditions) if selected or scaled else None
@@ -174,7 +182,9 @@ class StratifiedReplay:
         weights = flow.new_tensor(factors) * sample.batch.weight
         exposure = np.empty(0, dtype=REPLAY_EXPOSURE) if monitor else exposure_rows(sample, epoch)
         endpoint = (self.feasibility.evaluate(model, context, sample, selected, sampler=self.sampler, monitor=monitor)
-                    if selected else None)
+                    if selected and self.feasibility is not None else None)
+        progress = (self.progress.evaluate(model, context, sample, selected, sampler=self.sampler, monitor=monitor,
+                                           epoch=epoch) if selected and self.progress is not None else None)
         scale = replay_scale_loss(model, context, sample.batch, weights, values[2]) if scaled else None
         return ReplayEvaluation(((weights * flow).sum(), (weights * velocity).sum()), scheduled, exposure, stats,
-                                endpoint, scale)
+                                endpoint, scale, progress)

@@ -20,7 +20,14 @@ NEUTRAL = "Neutral_Weak_Preference_Control"
 GEOMETRY_CONTROL = "Geometry_Organization_Control"
 DONOR_CONTROL = "Reassigned_Donor_Control"
 CONTROLS = (NEUTRAL, GEOMETRY_CONTROL, DONOR_CONTROL)
-CONFIGURATIONS = LEGACY + TEACHING + (SIGNED,) + CONTROLS
+SHARED_FEATURE_FLOW = 'Shared_Feature_Flow'
+PREDICTED_EFFECT_FLOW = 'Predicted_Effect_Flow'
+PHYSICAL_PROGRESS_FLOW = 'Physical_Progress_Flow'
+GEOMETRIC_PROGRESS_FLOW = 'Geometric_Progress_Flow'
+REASSIGNED_PROGRESS_FLOW = 'Reassigned_Progress_Flow'
+PHYSICAL_CONFIGURATIONS = (SHARED_FEATURE_FLOW, PREDICTED_EFFECT_FLOW, PHYSICAL_PROGRESS_FLOW,
+                           GEOMETRIC_PROGRESS_FLOW, REASSIGNED_PROGRESS_FLOW)
+CONFIGURATIONS = LEGACY + TEACHING + (SIGNED,) + CONTROLS + PHYSICAL_CONFIGURATIONS
 QUESTION_VISIT_BRIDGE_TIME = "question_visit"
 
 
@@ -28,11 +35,12 @@ def public_treatment(configuration):
     """Supervision labels affect neither the condition packet nor the decoder."""
     if configuration in LEGACY:
         return configuration
-    if configuration in TEACHING or configuration in (NEUTRAL, SIGNED):
+    if configuration in TEACHING or configuration in (NEUTRAL, SIGNED, SHARED_FEATURE_FLOW,
+                                                       PREDICTED_EFFECT_FLOW, PHYSICAL_PROGRESS_FLOW):
         return ORGANIZED
-    if configuration == GEOMETRY_CONTROL:
+    if configuration in (GEOMETRY_CONTROL, GEOMETRIC_PROGRESS_FLOW):
         return GEOMETRY
-    if configuration == DONOR_CONTROL:
+    if configuration in (DONOR_CONTROL, REASSIGNED_PROGRESS_FLOW):
         return REASSIGNED
     raise ValueError(f"Unknown field edit configuration {configuration!r}")
 
@@ -47,7 +55,11 @@ class FieldRecipe:
 
 def field_recipe(configuration, teaching=None, *, bridge_time_schedule=None):
     """Controls must explicitly identify the matched teaching law on disk."""
-    if configuration in CONTROLS or configuration == SIGNED:
+    if configuration in PHYSICAL_CONFIGURATIONS:
+        if teaching not in (None, VELOCITY) or bridge_time_schedule not in (None, QUESTION_VISIT_BRIDGE_TIME):
+            raise ValueError('Physical response flow reuses the paired velocity and question-visit schedule')
+        teaching, bridge_time_schedule = VELOCITY, QUESTION_VISIT_BRIDGE_TIME
+    elif configuration in CONTROLS or configuration == SIGNED:
         if teaching not in TEACHING:
             raise ValueError("Specify the selected teaching configuration")
     elif teaching is not None:

@@ -141,3 +141,120 @@ def target_advantage(utilities):
     if values.shape[:2] != (2, 2) or not np.isfinite(values).all():
         raise ValueError("Expected a complete two-by-two table with explicit failure credit")
     return ((values[0, 0] - values[0, 1]) + (values[1, 1] - values[1, 0])) / 2
+
+
+def completed_prefixes(cumulative_costs, limits):
+    """Count whole batches available at each budget, including ties at its boundary."""
+    costs, budgets = (np.asarray(values, dtype=float) for values in (cumulative_costs, limits))
+    if any(values.ndim != 1 or not np.isfinite(values).all() or np.any(values < 0)
+           for values in (costs, budgets)) or np.any(np.diff(costs) < 0):
+        raise ValueError("Require finite nonnegative budgets and nondecreasing cumulative costs")
+    return np.searchsorted(costs, budgets, side="right")
+
+
+def search_outcomes(initial, offers, returns, scores, *, elapsed, reads, deadlines, read_limits):
+    """Assess an issued search without substituting a hindsight choice.
+
+    Offers are batches of realized identities with None for an empty slot.
+    Returns and cumulative costs come from the online policy, including its
+    initial observation. Scores use independent physical measurements. Each
+    unavailable measurement must be explicit and receives zero credit.
+    """
+    count = len(offers)
+    if not count or any(len(items) != count for items in (returns, elapsed, reads)):
+        raise ValueError("Expected one return and both resource totals for each batch")
+    time_indices = completed_prefixes(elapsed, deadlines)
+    read_indices = completed_prefixes(reads, read_limits)
+    if any(int(n) != n or n < 1 for n in reads):
+        raise ValueError("Standalone observation totals must include the initial observation")
+
+    def result(identity):
+        record = scores[identity]
+        if not record["available"]:
+            return 0., False
+        value = float(record["protected"])
+        if not 0 <= value <= 1:
+            raise ValueError("Protected progress must be in [0, 1]")
+        return value, bool(record["passed"])
+
+    offered = {initial}
+    progress, initial_hit = result(initial)
+    curve = [progress]
+    best = progress
+    any_hit = initial_hit
+    first_return = first_offer = 0 if initial_hit else None
+    rows = []
+    attempts = 0
+    for batch, returned in zip(offers, returns, strict=True):
+        if not len(batch):
+            raise ValueError("Keep charged failed attempts as explicit empty slots")
+        for identity in batch:
+            attempts += 1
+            if identity is None or identity in offered:
+                continue
+            offered.add(identity)
+            value, hit = result(identity)
+            best = max(best, value)
+            any_hit |= hit
+            if hit and first_offer is None:
+                first_offer = attempts
+        if returned not in offered:
+            raise ValueError("A return must be the start or an already offered physical identity")
+        value, hit = result(returned)
+        if hit and first_return is None:
+            first_return = attempts
+        curve.append(value)
+        rows.append(dict(attempts=attempts, returned=value, opportunity=best, regret=best - value,
+                         returned_hit=hit, any_hit=any_hit, unique_edits=len(offered) - 1))
+    return dict(prefix=rows, first_offered_hit=first_offer, first_returned_hit=first_return,
+                time_batches=time_indices.tolist(), read_batches=read_indices.tolist(),
+                timed=np.asarray(curve)[time_indices].tolist(), read_matched=np.asarray(curve)[read_indices].tolist(),
+                mean_return=float(np.mean(curve[1:])), mean_opportunity=float(np.mean([r["opportunity"] for r in rows])))
+
+
+def paired_field_energies(prediction, reference, valid, measure):
+    """Decompose two edit errors on identical sites, separately for every field.
+
+    Arrays have axes (edit, site, field). Return weighted sums and the
+    corresponding support mass so unavailable fields remain distinguishable.
+    """
+    import torch
+
+    from .field_effect_scoring import paired_effect_components
+
+    prediction, reference = np.asarray(prediction, float), np.asarray(reference, float)
+    valid, measure = np.asarray(valid, bool), np.asarray(measure, float)
+    if (prediction.ndim != 3 or len(prediction) != 2 or prediction.shape != reference.shape
+            or valid.shape != prediction.shape or measure.shape != prediction.shape[1:2]
+            or not np.isfinite(measure).all() or (measure < 0).any()):
+        raise ValueError("Expected two aligned fields and one nonnegative measure per site")
+    common = valid.all(axis=0) & (measure[:, None] > 0)
+    if not np.isfinite(prediction[:, common]).all() or not np.isfinite(reference[:, common]).all():
+        raise ValueError("Nonfinite field on the declared common support")
+    tensors = (torch.tensor(v[None]) for v in (prediction, reference, np.stack([common, common]), measure))
+    labels, errors, mass = paired_effect_components(*tensors)
+    mean, difference, single = errors[0, 0].numpy().T
+    return dict(mass=mass[0, 0].numpy(), sites=common.sum(0), single_error=single,
+                mean_error=mean, difference_error=difference,
+                mean_energy=labels[0, 0, :, 0].numpy(), difference_energy=labels[0, 0, :, 1].numpy())
+
+
+def spatial_response_matrix(projections, directions):
+    """Measure both axes of steering at one parent using complete matched draws.
+
+    Coordinates have axes (draw, request, spatial component). A missing triple
+    contributes zero to the scheduled response. Its available individual
+    coordinates remain in the cross-scores, with NaN for missing observations.
+    """
+    points = np.asarray(projections, float)
+    unit = np.asarray(directions, float)
+    if (points.ndim != 3 or points.shape[1:] != (3, 2) or not len(points) or np.isinf(points).any()
+            or unit.shape != (3, 2) or not np.allclose(unit.sum(0), 0., atol=1.e-7)
+            or not np.allclose(unit.T @ unit, 1.5 * np.eye(2), atol=1.e-7)):
+        raise ValueError("Expected matched projections and three balanced unit directions in two dimensions")
+    complete = np.isfinite(points).all((1, 2))
+    matrices = (2 / 3) * points[complete].transpose(0, 2, 1) @ unit
+    scheduled = matrices.sum(0) / len(points)
+    return dict(cross_scores=unit @ points.transpose(0, 2, 1), complete=complete,
+                scheduled=scheduled, observed=matrices.mean(0) if complete.any() else None,
+                eigenvalues=np.linalg.eigvalsh((scheduled + scheduled.T) / 2))

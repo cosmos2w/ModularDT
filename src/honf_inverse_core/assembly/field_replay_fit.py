@@ -7,6 +7,7 @@ import torch
 from .field_conditional_replay import REPLAY_EXPOSURE
 from .field_effect_scoring import finite_effect_loss
 from .field_feasibility import FEASIBILITY_LOSS
+from .field_physical_progress import PROGRESS_EXPOSURE, PROGRESS_LOSS
 from .field_replay import REPLAY_TERMS
 from .field_replay_allocation import REPLAY_STATISTICS
 from .field_scale import SCALE_LOSS, SCALE_WEIGHT, scale_columns
@@ -17,7 +18,7 @@ EFFECT_TERMS = ("measured_change", "measured_contrast", "weak_change", "weak_con
 EFFECT_WEIGHTS = (.2 / 1.2, .1 / 1.2, .04 / 1.2, .02 / 1.2)
 
 
-def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
+def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=(), progress=None):
     """Record the coefficient of every term independently of its reduction."""
     if effect_mode:
         effects = recording_definitions(zip(EFFECT_TERMS, EFFECT_WEIGHTS, strict=True))
@@ -86,6 +87,23 @@ def record_allocation(metrics, effect_mode, feasibility=None, scale_classes=()):
             " A sign with no free groups contributes zero. A zero configured weight measures without a gradient."
         )
         metrics["validation_reduction"] += " Measure the terminal loss on the fixed feasibility slots with the saved weight."
+    if progress is not None:
+        metrics['loss_terms'].append(dict(name=PROGRESS_LOSS, weight=progress.weight))
+        metrics['total_accumulation_order'].append(PROGRESS_LOSS)
+        for table in ('training_columns', 'validation_columns'):
+            metrics[table].extend([
+                dict(name=PROGRESS_LOSS, dtype='float', unit='dimensionless',
+                     meaning='Mean confidence-weighted initial physical progress loss per selected replay pair'),
+                dict(name=f'{PROGRESS_LOSS}_eligible', dtype='int', unit='count',
+                     meaning='Scheduled replay pairs including zero-weight unsupported outcomes'),
+                *progress.columns,
+            ])
+        metrics['training_reduction'] += (
+            ' Apply the integrated physical progress loss last, retaining all selected slots in its denominator.'
+            ' Apply inherited confidence once. Gradients pass through realized edits and the frozen response.'
+            ' A zero configured weight takes the same measurements with gradients disabled.'
+        )
+        metrics['validation_reduction'] += ' Measure the matched rollout slots on fixed FIT monitor questions.'
     if scale_classes:
         metrics["loss_terms"].append(dict(name=SCALE_LOSS, weight=SCALE_WEIGHT))
         metrics["total_accumulation_order"].append(SCALE_LOSS)
@@ -120,13 +138,19 @@ class ReplayStudy:
         self.batches = batches
         self.ledger = Path(run) / "metrics/paired_exposures.bin"
         self.rows = 0
+        self.progress_ledger = (Path(run) / 'metrics/physical_progress_exposures.bin'
+                                if getattr(batches.get('training'), 'progress', None) is not None else None)
+        self.progress_rows = 0
         self.effect_mode = effect_mode
         self.supervision = supervision
         if effect_mode is not None and (effect_mode not in EFFECT_MODES or supervision is None):
             raise ValueError("Finite-response fitting requires a private supervision provider and gradient boundary")
 
     def state_dict(self):
-        return {"rows": self.rows, "training": self.batches["training"].state_dict()}
+        state = {"rows": self.rows, "training": self.batches["training"].state_dict()}
+        if self.progress_ledger is not None:
+            state['progress_rows'] = self.progress_rows
+        return state
 
     def load_state_dict(self, state):
         self.batches["training"].load_state_dict(state["training"])
@@ -137,6 +161,14 @@ class ReplayStudy:
                 if stream.seek(0, 2) < length:
                     raise ValueError("Missing paired exposures before the recovery point")
                 stream.truncate(length)
+        if self.progress_ledger is not None:
+            self.progress_rows = state['progress_rows']
+            if self.progress_rows or self.progress_ledger.exists():
+                length = self.progress_rows * PROGRESS_EXPOSURE.itemsize
+                with self.progress_ledger.open('r+b') as stream:
+                    if stream.seek(0, 2) < length:
+                        raise ValueError('Missing physical progress exposures before the recovery point')
+                    stream.truncate(length)
 
     def append(self, exposure):
         if exposure.dtype != REPLAY_EXPOSURE:
@@ -147,6 +179,15 @@ class ReplayStudy:
                 raise ValueError("Unexpected paired exposure append position")
             exposure.tofile(stream)
         self.rows += len(exposure)
+
+    def append_progress(self, exposure):
+        if self.progress_ledger is None or exposure.dtype != PROGRESS_EXPOSURE:
+            raise ValueError('Unexpected physical progress exposure layout')
+        with self.progress_ledger.open('ab') as stream:
+            if stream.tell() != self.progress_rows * PROGRESS_EXPOSURE.itemsize:
+                raise ValueError('Unexpected physical progress exposure append position')
+            exposure.tofile(stream)
+        self.progress_rows += len(exposure)
 
     def effect_terms(self, model, sources, *, epoch, device, training):
         values, counts = [], []

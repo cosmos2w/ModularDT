@@ -5,7 +5,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from .field_encoding import GEOMETRY
+from .field_encoding import GEOMETRIC_RESPONSE, GEOMETRY
 
 
 class EffectSites(NamedTuple):
@@ -50,7 +50,7 @@ def projected_value_chart(sources, owners, value_dim=None):
     values = np.zeros((len(sources), owners, first.contrast.shape[-1], value_dim), "f")
     valid = np.zeros((len(sources), owners), bool)
     for i, source in enumerate(sources):
-        if source.projected_values is not None and source.treatment != GEOMETRY:
+        if source.projected_values is not None and source.treatment not in (GEOMETRY, GEOMETRIC_RESPONSE):
             values[i, :len(source.members)] = source.projected_values
             valid[i, :len(source.members)] = True
     return values, valid
@@ -131,8 +131,16 @@ def _site_tensors(arrays, device):
     return EffectSites(*(torch.as_tensor(arrays[name], device=device) for name in EffectSites._fields))
 
 
-def stack_effect_sites(sources, sites, device="cpu", *, owners=None, receiver_value_dim=None):
+def _physical_source(source):
+    if source.response_scene is None:
+        raise ValueError("No physical response view was prepared for this current observation")
+    return source.response_scene
+
+
+def stack_effect_sites(sources, sites, device="cpu", *, owners=None, receiver_value_dim=None, physical=False):
     """Stack current observations in the caller's site order, with unavailable padding."""
+    if physical:
+        sources = tuple(map(_physical_source, sources))
     return _site_tensors(_effect_arrays(sources, sites, owners, receiver_value_dim), device)
 
 
@@ -149,9 +157,11 @@ def _request_routes(index, site, factor, row, weights, queries, capacity, groups
                                  for value in (path[order], factor[atom[order]], weights[atom[order]], lengths)))
 
 
-def stack_effect_request(packets, device, owners, rows, receiver_value_dim=None):
+def stack_effect_request(packets, device, owners, rows, receiver_value_dim=None, *, physical=False):
     """Map each public atom to raw state features, with signed quadrature once."""
     sources = tuple(packet.source for packet in packets)
+    if physical:
+        sources = tuple(map(_physical_source, sources))
     sites = tuple(np.unique(packet.atom_sites) for packet in packets)
     arrays = _effect_arrays(sources, sites, owners, receiver_value_dim)
     queries = arrays["position"].shape[1]

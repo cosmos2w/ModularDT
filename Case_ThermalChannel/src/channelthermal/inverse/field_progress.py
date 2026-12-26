@@ -1,0 +1,79 @@
+"""Use Thermal's native bound and resource projection for finite field effects."""
+
+from dataclasses import replace
+import numpy as np
+import torch
+
+from honf_inverse_core.assembly.field_finite_motion import RealizedMotions
+
+from .inventory_geometry import LOWER, REQUIRED_FLUID_DISTANCE, UPPER, static_failures
+from .field_scale import edit_scale
+from .joint_chart import project
+from .spatial_conditions import XY
+
+
+class ThermalFiniteMotion:
+    """Produce exact physical coordinates and differentiate within a fixed active set."""
+
+    def __init__(self, binding):
+        self.binding = binding
+        self.current = np.asarray(binding.source['members'], dtype=np.float64)
+        self.count = len(self.current)
+
+    def pack(self, request):
+        return replace(self.binding.pack(request), motion_map=self)
+
+    @staticmethod
+    def measure_scale(motion_map, members):
+        return tuple(edit_scale(motion_map.binding.source, layout).index for layout in members)
+
+    def realize(self, motion):
+        if motion.ndim != 3 or motion.shape[1:] != self.current.shape:
+            raise ValueError('Expected standardized chart motions for the current Thermal members')
+        binding, count = self.binding, self.count
+        raw = motion.detach().cpu().numpy().astype(np.float64, copy=False)
+        tangent = (raw.reshape(len(raw), count * 3) @ binding.projector.T).reshape(raw.shape)
+        candidates = np.zeros((len(raw), *binding.active.shape))
+        candidates[:, :count] = binding.reference + binding.scales * tangent
+        source = binding.source
+        physical = np.empty_like(raw)
+        for index, candidate in enumerate(candidates):
+            physical[index] = project(source, binding.final, binding.active, candidate)[:count]
+        low, high = source['power_bounds']
+        fixed = source['power_mode'] == 'fixed'
+        legal = np.array([
+            not static_failures(row, allowed_counts=source['allowed_counts'], fixed_total=low if fixed else None)
+            for row in physical
+        ], dtype=bool)
+        actual = (physical - self.current) / binding.scales
+        values = torch.as_tensor(actual, dtype=motion.dtype, device=motion.device)
+        if motion.requires_grad:
+            # The native projector returns FP64 coordinates. Its derivative
+            # follows the unsaturated spatial and power axes at that result.
+            def tensor(array):
+                return torch.as_tensor(np.array(array, copy=True), device=motion.device)
+
+            free = binding.active[:count]
+            raw_physical = candidates[:, :count]
+            position_free = ((raw_physical[..., :2] >= LOWER[:2])
+                             & (raw_physical[..., :2] <= UPPER[:2]) & free[:, :2])
+            clipped = np.where(free[:, 2], np.clip(raw_physical[..., 2], LOWER[2], UPPER[2]), self.current[:, 2])
+            total = clipped.sum(1)
+            constrained = tensor(fixed | (total < low) | (total > high))[:, None]
+            interior = (physical[..., 2] > LOWER[2]) & (physical[..., 2] < UPPER[2])
+            within = (raw_physical[..., 2] >= LOWER[2]) & (raw_physical[..., 2] <= UPPER[2])
+            power_free = torch.where(constrained, tensor(interior), tensor(within)) & tensor(free[:, 2])
+            projected = (motion.double().flatten(1) @ tensor(binding.projector).T).reshape_as(motion)
+            power = projected[..., 2] * tensor(binding.scales[:, 2]) * power_free
+            shift = power.sum(1, keepdim=True) / power_free.sum(1, keepdim=True).clamp_min(1)
+            power = (power - shift * constrained * power_free) / tensor(binding.scales[:, 2])
+            shadow = torch.cat((projected[..., :2] * tensor(position_free), power[..., None]), -1)
+            values = values + (shadow - shadow.detach()).to(values)
+        return RealizedMotions(values, physical, legal)
+
+    @staticmethod
+    def site_support(realized, sites):
+        """A site covered by an edited cylinder cannot be a comparable fluid observation."""
+        positions = realized.physical[..., :2]
+        offset = positions[:, :, None] - XY[np.asarray(sites, dtype=int)]
+        return (np.linalg.norm(offset, axis=-1) >= REQUIRED_FLUID_DISTANCE).all(axis=1)

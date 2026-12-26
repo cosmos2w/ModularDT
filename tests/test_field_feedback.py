@@ -114,3 +114,40 @@ def test_feedback_keeps_stopping_record_and_reuses_only_exact_results():
     assert result.parent is result.initial
     assert result.incumbent.state == result.best_edit.state == 1.
     assert [attempt.observed for batch in result.rounds for attempt in batch.attempts] == [True, False, True, False, False]
+
+
+def test_batched_feedback_records_an_unsupported_prefix_at_the_accepted_parent():
+    goal = FieldRequest(compile_rows((SpatialRow((SpatialTerm(0, (0,), 1.),), 'pressure', 1., 1.9, 2.1),)))
+    charges, rounds, proposals = [], [], []
+
+    def read(state):
+        return FieldStateRead(str(state), ObservedScene(observation(state)))
+
+    def compile_goal(goal, original, current):
+        if current.values[0, 0] > original.values[0, 0]:
+            raise FieldSupportUnavailable('mandatory site no longer available for this request')
+        return remaining_field_request(goal, original, current)
+
+    def propose(parent, request, keys):
+        assert charges[-2:] == [('proposal', 0, '0.0'), ('proposal', 1, '0.0')]
+        proposals.append(keys)
+        return tuple(keys)
+
+    def correct(parent, request, actions):
+        assert actions == (.5, .5)
+        assert request.hard.rows[0].low == 1.9
+        return tuple(value + .25 for value in actions)
+
+    result = run_field_feedback(
+        0., goal, identify=str, observe=read, realize=lambda parent, request, action: FieldRealization(action),
+        sample_batch=propose, correct_batch=correct, random_keys=(.5, .5, 1., 1., 1.5, 1.5),
+        budget=6, fixed_prefix=True, compile_request=compile_goal,
+        on_charge=lambda *item: charges.append(item), on_round=rounds.append,
+    )
+    assert proposals == [(.5, .5)]
+    assert len(rounds) == 3 and result.attempts == 6 and result.reads == 2
+    assert [attempt.observed for attempt in rounds[0].attempts] == [True, False]
+    assert [item.incumbent.state for item in rounds] == [.75, .75, .75]
+    assert [item.parent.state for item in rounds] == [.75, .75, .75]
+    assert all('mandatory site' in attempt.failure for row in rounds[1:] for attempt in row.attempts)
+    assert charges[-4:] == [('proposal', slot, '0.75') for slot in range(2, 6)]

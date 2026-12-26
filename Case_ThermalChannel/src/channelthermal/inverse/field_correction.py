@@ -1,5 +1,7 @@
 """Use the frozen Thermal correction on recorded initial motions, including crossed goals."""
 
+from time import perf_counter
+
 import numpy as np
 
 from .inventory_encoding import SLOTS
@@ -44,10 +46,11 @@ def _realized(source, final, active, values, required, slot):
     return stage
 
 
-def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False):
-    """Change only the correction target. Geometry-only realization has a private copy."""
+def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False, proposal_scales=None, timing=None):
+    """Correct in a shared chart and verify the proposal in its original chart."""
     if not draws:
         return []
+    started = perf_counter()
     source = snapshot.source
     fields = snapshot.observation.field
     required = XY[list(hard.required_sites)]
@@ -60,6 +63,7 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False):
     final = np.array([draw["final"] for draw in draws], bool)
     active = np.array([draw["active"] for draw in draws], bool)
     scales = np.asarray(scales, dtype=float)
+    proposal_scales = scales if proposal_scales is None else np.asarray(proposal_scales, dtype=float)
     values = np.zeros(active.shape, float)
     initial, projectors, results = [], [], []
     for i, draw in enumerate(draws):
@@ -77,7 +81,8 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False):
         reference, projector = chart(source, final[i], active[i], scales)
         if not np.array_equal(reference, draw["affine_reference"]):
             raise ValueError("The correction source differs from the initial chart")
-        check = project(source, final[i], active[i], reference + scales * np.asarray(draw["normalized_proposal"]))
+        decoded = reference + proposal_scales * np.asarray(draw["normalized_proposal"])
+        check = project(source, final[i], active[i], decoded)
         if not np.array_equal(check, values[i]):
             raise ValueError("Supplied motion and recorded physical input differ")
         initial.append(first)
@@ -85,8 +90,10 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False):
         if geometry:
             result["geometry"] = _realized(source, final[i], active[i], values[i], required, draw["index"])
         results.append(result)
+    chart_ready = perf_counter()
     values, statuses, history, evaluations, predicted = _correct(
         source, response, final, active, values, projectors, initial, required, scales, True)
+    iterations_done = perf_counter()
     for i, result in enumerate(results):
         if initial[i] is None:
             result.update(corrected=result["initial"], realized=result["initial"], correction_status="unavailable")
@@ -100,6 +107,10 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False):
         result.update(corrected=corrected, realized=realized, correction_history=history[i],
                       correction_status=statuses[i], response_evaluations=evaluations[i],
                       correction_final_linearized_response=predicted[i])
+    if timing is not None:
+        timing.update(source_response_evaluations=1, setup_seconds=chart_ready - started,
+                      interval_iterations_seconds=iterations_done - chart_ready,
+                      realization_seconds=perf_counter() - iterations_done)
     return _plain(results)
 
 

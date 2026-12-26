@@ -49,6 +49,7 @@ class FeedbackRound:
     parent: FeedbackSnapshot
     incumbent: FeedbackSnapshot
     best_edit: FeedbackSnapshot | None
+    failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,10 +71,11 @@ def _checked_read(state, identity, observe):
     return read
 
 
-def run_field_feedback(start, goal, *, identify, observe, sample, realize, budget, draws_per_round=2,
+def run_field_feedback(start, goal, *, identify, observe, realize, budget, sample=None, draws_per_round=2,
                        random_keys=None, initial_read=None, correct=None, online_rank=None, repeat_initial=False,
                        fixed_prefix=False, on_charge=None, compile_request=remaining_field_request,
-                       evaluate=evaluate_field_goal):
+                       evaluate=evaluate_field_goal, sample_batch=None, correct_batch=None,
+                       on_round_start=None, on_round=None):
     """Observe an immutable start and charge each proposal before executing it.
 
     The adapter returns immutable states and identities that include their fixed
@@ -85,12 +87,22 @@ def run_field_feedback(start, goal, *, identify, observe, sample, realize, budge
     A reused read must have the exact realized identity. Every scored layout is
     compared with the initial read. Alternate online ranking can choose the next
     parent while the protected incumbent retains the original score ordering.
+
+    A batched sampler can receive all keys for a round at once, after every slot
+    has been charged. Its optional batch corrector receives those motions with
+    the unmodified outer request. The round callbacks bracket request compilation
+    through selection. A failed request consumes the scheduled slots in a
+    fixed-prefix comparison.
     """
     if type(budget) is not int or budget < 0 or type(draws_per_round) is not int or draws_per_round < 1:
         raise ValueError("A feedback run requires a nonnegative slot budget and positive draws per round")
     keys = tuple(range(budget) if random_keys is None else random_keys)
     if len(keys) != budget:
         raise ValueError("Supply one random key for each budgeted proposal")
+    if (sample is None) == (sample_batch is None) or (correct is not None and correct_batch is not None):
+        raise ValueError("Use one sampler and at most one corrector")
+    if correct_batch is not None and sample_batch is None:
+        raise ValueError("A batched corrector requires a batched sampler")
 
     reads = 0
 
@@ -115,14 +127,55 @@ def run_field_feedback(start, goal, *, identify, observe, sample, realize, budge
     stop_round = 0 if initial.score.passed else None
     used = 0
     while used < budget and (fixed_prefix or stop_round is None):
-        request = compile_request(goal, original_fields, parent.observation)
-        batch = []
-        for slot in range(used, min(used + draws_per_round, budget)):
+        if on_round_start is not None:
+            on_round_start(used)
+        slots = range(used, min(used + draws_per_round, budget))
+        request, request_failure = None, None
+        try:
+            request = compile_request(goal, original_fields, parent.observation)
+        except FieldSupportUnavailable as error:
+            if not fixed_prefix:
+                raise
+            request_failure = str(error)
+
+        def charge(slot):
             if on_charge is not None:
                 on_charge('proposal', slot, parent.read.identity)
-            action = sample(parent, request, keys[slot])
-            corrected = action if correct is None else correct(parent, request, deepcopy(action))
-            realized = realize(parent, request, deepcopy(corrected))
+
+        actions, corrected_actions = (), ()
+        charged_as_batch = request_failure is not None or sample_batch is not None
+        if charged_as_batch:
+            for slot in slots:
+                charge(slot)
+            if request_failure is None:
+                try:
+                    actions = tuple(sample_batch(parent, request, tuple(keys[slot] for slot in slots)))
+                except FieldSupportUnavailable as error:
+                    if not fixed_prefix:
+                        raise
+                    request_failure = str(error)
+                if request_failure is None:
+                    if len(actions) != len(slots):
+                        raise ValueError("The sampler must return one action per charged slot")
+                    if correct_batch is not None:
+                        corrected_actions = tuple(correct_batch(parent, request, deepcopy(actions)))
+                        if len(corrected_actions) != len(slots):
+                            raise ValueError("The corrector must return one action per charged slot")
+
+        batch = []
+        for index, slot in enumerate(slots):
+            if request_failure is not None:
+                action = corrected = None
+                realized = FieldRealization(None, request_failure)
+            else:
+                if not charged_as_batch:
+                    charge(slot)
+                action = sample(parent, request, keys[slot]) if sample_batch is None else actions[index]
+                if correct_batch is not None:
+                    corrected = corrected_actions[index]
+                else:
+                    corrected = action if correct is None else correct(parent, request, deepcopy(action))
+                realized = realize(parent, request, deepcopy(corrected))
             snapshot, observed, failure = None, False, realized.reason
             if realized.state is not None:
                 candidate_id = identify(realized.state)
@@ -151,9 +204,12 @@ def run_field_feedback(start, goal, *, identify, observe, sample, realize, budge
             pool = [parent, incumbent, *eligible]
             key = (lambda item: item.score.rank) if online_rank is None else (lambda item: online_rank(initial, item))
             next_parent = min(pool, key=key)
-        rounds.append(FeedbackRound(parent, request, tuple(batch), next_parent, incumbent, best_edit))
+        round_result = FeedbackRound(parent, request, tuple(batch), next_parent, incumbent, best_edit, request_failure)
+        rounds.append(round_result)
         parent = next_parent
         used += len(batch)
         if stop_round is None and incumbent.score.passed:
             stop_round = len(rounds)
+        if on_round is not None:
+            on_round(round_result)
     return FieldFeedbackResult(initial, parent, incumbent, best_edit, tuple(rounds), used, reads, stop_round)

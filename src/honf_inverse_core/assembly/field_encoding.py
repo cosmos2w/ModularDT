@@ -16,6 +16,12 @@ from .field_recipes import (
 from .spatial_conditions import SpatialCondition, coefficients
 
 
+ALIGNED_RESPONSE = "Aligned_Receiver_Response"
+GEOMETRIC_RESPONSE = "Geometric_Receiver_Response"
+REASSIGNED_RESPONSE = "Reassigned_Receiver_Response"
+RESPONSE_TREATMENTS = (ALIGNED_RESPONSE, GEOMETRIC_RESPONSE, REASSIGNED_RESPONSE)
+
+
 def _readonly(value, dtype=None):
     result = np.array(value, dtype=dtype, copy=True)
     result.setflags(write=False)
@@ -161,6 +167,8 @@ class FieldPacket:
     derivative_available: np.ndarray
     atom_sites: np.ndarray | None = None
     atom_factors: np.ndarray | None = None
+    request: FieldRequest | None = None
+    motion_map: object = None
 
 
 def _rigid_assignment(positions, free, owner_classes, active, key):
@@ -215,7 +223,8 @@ def _source_paths(scene, positions, members, receivers, free, owners, treatment,
                 or projected.shape[-1] < 1 or not np.isfinite(projected).all() or paths.contrasts is None):
             raise ValueError("Projected donor values require aligned native contrasts, members and heads")
     if treatment == GEOMETRY:
-        return environment, contrast, valid, None, None if projected is None else np.zeros_like(projected)
+        return (environment, contrast, valid, None, None if projected is None else np.zeros_like(projected),
+                np.arange(n_members))
     if paths is None:
         raise ValueError("Applied paths are unavailable. Select the geometry configuration explicitly")
     native = np.asarray(paths.indices)
@@ -236,6 +245,7 @@ def _source_paths(scene, positions, members, receivers, free, owners, treatment,
         contrast = np.where(valid[..., None], gamma, 0.)
     elif paths.contrast_valid is not None:
         raise ValueError("Receiver contrast availability needs aligned values")
+    permutation = np.arange(n_members)
     if treatment == REASSIGNED:
         used = np.bincount(donor, weights=weights, minlength=donors)[:n_members] > 0
         permutation = _rigid_assignment(members, free, owners, used, key)
@@ -247,7 +257,7 @@ def _source_paths(scene, positions, members, receivers, free, owners, treatment,
     matrix = csr_matrix((weights, (site, receiver * donors + donor)),
                         shape=(len(positions), len(receivers) * donors))
     matrix.eliminate_zeros()
-    return environment, contrast, valid, matrix, projected
+    return environment, contrast, valid, matrix, projected, permutation
 
 
 class PreparedFieldScene:
@@ -256,6 +266,8 @@ class PreparedFieldScene:
     def __init__(self, scene, treatment, key):
         self.observation = observation = scene.observation
         self.treatment = treatment
+        self.response_scene = None
+        self.geometric_role_mass = None
         if (not np.isfinite(scene.position_scale).all() or (np.asarray(scene.position_scale) <= 0).any()
                 or not np.isfinite(scene.position_origin).all()):
             raise ValueError("Expected a finite physical coordinate origin and positive scales")
@@ -316,9 +328,12 @@ class PreparedFieldScene:
             raise ValueError("Expected a finite vector of prescribed scenario and resource controls")
         self.context = np.r_[context, (weights * self.standard).sum(0), (weights * self.standard ** 2).sum(0),
                              available_measure / total].astype("f")
+        path_treatment = {ALIGNED_RESPONSE: ORGANIZED, GEOMETRIC_RESPONSE: ORGANIZED,
+                          REASSIGNED_RESPONSE: REASSIGNED}.get(treatment, treatment)
         resolved = _source_paths(scene, self.position, self.member_positions, self.receivers,
-                                 self.free, owner_classes, treatment, key)
-        environment, self.contrast, self.contrast_valid, self.paths, self.projected_values = resolved
+                                 self.free, owner_classes, path_treatment, key)
+        (environment, self.contrast, self.contrast_valid, self.paths,
+         self.projected_values, self.donor_assignment) = resolved
         self.environment = np.asarray(environment, dtype=np.float32)
         if not np.isfinite(self.environment).all():
             raise ValueError("Expected finite environment donor coordinates")
@@ -329,7 +344,21 @@ class PreparedFieldScene:
         if measure.shape != (len(receivers),) or not np.isfinite(measure).all() or (measure < 0).any():
             raise ValueError("Expected nonnegative receiver measures in receiver order")
         self.receiving = np.column_stack((self.receivers, np.arcsinh(measure / max(measure.sum(), 1e-20)))).astype("f")
-        if treatment == GEOMETRY:
+        if treatment == GEOMETRIC_RESPONSE:
+            _, roles = np.unique(owner_classes, axis=0, return_inverse=True)
+            owner_roles = np.eye(int(roles.max()) + 1, dtype=np.float32)[roles]
+            self.geometric_role = roles
+            environment_mass = np.ones((len(self.environment), 1), dtype=np.float32)
+            donor_roles = np.zeros((len(self.members) + len(self.environment), owner_roles.shape[1] + 1), "f")
+            donor_roles[:len(self.members), :-1] = owner_roles
+            donor_roles[len(self.members):, -1:] = environment_mass
+            self.geometric_role_mass = self.paths @ np.tile(donor_roles, (len(receivers), 1))
+            self.contrast = np.zeros_like(self.contrast)
+            self.contrast_valid = np.zeros_like(self.contrast_valid)
+            if self.projected_values is not None:
+                self.projected_values = np.zeros_like(self.projected_values)
+            self.paths = None
+        if treatment in (GEOMETRY, GEOMETRIC_RESPONSE):
             self._prepare_geometry(scene.geometry_length)
 
     def _prepare_geometry(self, length):
@@ -349,6 +378,12 @@ class PreparedFieldScene:
         self.geometric_receivers = order[index], (probability / probability.sum(1, keepdims=True)).astype("f")
         self.geometric_members = _geometry_probability(self.position, self.member_positions, 2 * length)
         self.geometric_environment = None if donor_tree is None else donor_tree.query(self.receivers)[1]
+        if self.geometric_role_mass is not None:
+            for role in np.unique(self.geometric_role):
+                group = self.geometric_role == role
+                probability = self.geometric_members[:, group]
+                self.geometric_members[:, group] = (probability / probability.sum(1, keepdims=True)
+                                                     * self.geometric_role_mass[:, role, None])
 
     def _geometry_edges(self, sites):
         index, probability = (item[sites] for item in self.geometric_receivers)
@@ -357,7 +392,10 @@ class PreparedFieldScene:
         mass = probability[..., None] * members[:, None]
         if self.geometric_environment is not None:
             owners = np.concatenate((owners, (len(self.members) + self.geometric_environment[index])[..., None]), -1)
-            mass = np.concatenate((mass, probability[..., None]), -1)
+            environment = probability
+            if self.geometric_role_mass is not None:
+                environment = environment * self.geometric_role_mass[sites, -1, None]
+            mass = np.concatenate((mass, environment[..., None]), -1)
         count = len(self.members) + len(self.environment)
         return (index[..., None] * count + owners).reshape(len(sites), -1), mass.reshape(len(sites), -1)
 
@@ -373,6 +411,9 @@ class PreparedFieldScene:
         else:
             selected = self.paths[sites].tocoo(copy=False)
             rows, address, mass = selected.row, selected.col, selected.data
+        if self.geometric_role_mass is not None:
+            present = mass > 0.
+            rows, address, mass = rows[present], address[present], mass[present]
         receiver, donor = np.divmod(address, len(self.members) + len(self.environment))
         order = np.lexsort((donor, receiver, rows))
         return rows[order], receiver[order], donor[order], mass[order]
@@ -383,11 +424,17 @@ class PreparedFieldScene:
         measure = self.measure * self.observation.valid.any(1)
         owners, receivers = len(self.members), len(self.receivers)
         if self.paths is None:
-            sites, receiver, donor, mass = self.effect_paths(np.arange(len(measure)))
-            module = donor < owners
-            incidence = np.bincount(receiver[module] * owners + donor[module],
-                                    weights=measure[sites[module]] * mass[module],
-                                    minlength=receivers * owners).reshape(receivers, owners)
+            if self.geometric_role_mass is not None:
+                index, probability = self.geometric_receivers
+                weighted = self.geometric_members * measure[:, None]
+                incidence = np.zeros((receivers, owners))
+                np.add.at(incidence, index, probability[..., None] * weighted[:, None])
+            else:
+                sites, receiver, donor, mass = self.effect_paths(np.arange(len(measure)))
+                module = donor < owners
+                incidence = np.bincount(receiver[module] * owners + donor[module],
+                                        weights=measure[sites[module]] * mass[module],
+                                        minlength=receivers * owners).reshape(receivers, owners)
         else:
             incidence = (self.paths.T @ measure).reshape(receivers, -1)[:, :owners]
         total = incidence.sum(1, keepdims=True)
@@ -405,6 +452,9 @@ class PreparedFieldScene:
         else:
             selected = self.paths[sites[atom]].tocoo(copy=False)
             atom, address, weight = atom[selected.row], selected.col, selected.data
+        if self.geometric_role_mass is not None:
+            present = weight > 0.
+            atom, address, weight = atom[present], address[present], weight[present]
         key = (2 * row[atom] + side[atom]) * (receivers * donors) + address
         outputs, inverse = np.unique(key, return_inverse=True)
         group, address = np.divmod(outputs, receivers * donors)
@@ -413,6 +463,19 @@ class PreparedFieldScene:
         operator = csr_matrix(((mass[atom] * weight).astype("f"), (inverse, atom)),
                               shape=(len(edge), len(sites)))
         return edge, operator
+
+    def attach_response(self, response):
+        """Use identical realized receiver paths in both views of this observation."""
+        if self.member_ids != response.member_ids or self.observation is not response.observation:
+            raise ValueError("The inverse chart and physical response must describe the same observed state")
+        self.response_scene = response
+        for attribute in ("paths", "contrast", "contrast_valid", "projected_values", "geometric_role_mass",
+                          "donor_assignment"):
+            setattr(self, attribute, getattr(response, attribute))
+        if response.geometric_role_mass is not None:
+            for attribute in ("geometric_receivers", "geometric_members", "geometric_environment"):
+                setattr(self, attribute, getattr(response, attribute))
+        self.__dict__.pop("effect_incidence", None)
 
     def _hard(self, row, global_available):
         # Expand products in the shared polynomial basis. Shifted and expanded
@@ -525,7 +588,8 @@ class PreparedFieldScene:
         elif derivative is not None:
             raise ValueError("Source derivatives are exclusive to the derivative-assisted configuration")
         return FieldPacket(self, np.asarray(features, dtype="f"), np.asarray(centers, dtype="f"), atoms,
-                           atom_rows, mass, edges, edge_map, jacobian, present, atom_sites, np.concatenate(factors))
+                           atom_rows, mass, edges, edge_map, jacobian, present, atom_sites, np.concatenate(factors),
+                           request)
 
 
 def _has_support(valid, sites, factors):
@@ -547,3 +611,10 @@ def _row_features(low=0., high=0., has_low=False, has_high=False, low_closed=Fal
 
 def prepare_field_scene(scene, treatment=ORGANIZED, *, key=""):
     return PreparedFieldScene(scene, public_treatment(treatment), key)
+
+
+def prepare_response_scene(scene, treatment=ALIGNED_RESPONSE, *, key=""):
+    """Build a physical view with the binding's physically present axes and types."""
+    if treatment not in RESPONSE_TREATMENTS:
+        raise ValueError(f"Unknown physical response treatment {treatment!r}")
+    return PreparedFieldScene(scene, treatment, key)

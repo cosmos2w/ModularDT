@@ -64,6 +64,78 @@ class FiniteEffectLoss(NamedTuple):
     total: torch.Tensor
 
 
+class FunctionalEffectLoss(NamedTuple):
+    value: torch.Tensor
+    available: torch.Tensor
+    calibrated: torch.Tensor
+    weight: torch.Tensor
+
+
+def functional_effect_loss(prediction, changes, valid, operators, channels, margins=None):
+    """Score signed pair contrasts on fixed physical measurements and channel scales.
+
+    Predictions and labels are standardized in the same channel units. The
+    operator layout is two means, two centered projections and one difference,
+    interleaved by footprint. Margins are the two-edit error allowance in the
+    corresponding standardized units, with nonfinite entries uncalibrated.
+    """
+    if prediction.shape != changes.shape or prediction.shape != valid.shape or prediction.ndim != 4:
+        raise ValueError("Expected matched finite changes and masks [parent, action, site, field]")
+    parents, actions, sites, fields = prediction.shape
+    if operators.shape != (parents, 5, sites) or channels.shape != (parents, fields):
+        raise ValueError("Expected five nominated measurements and physically available fields per parent")
+    first, second = torch.triu_indices(actions, actions, offset=1, device=prediction.device)
+    common = valid[:, first] & valid[:, second]
+    requested = operators != 0.
+    support = requested.any(-1)[:, None, :, None] & channels[:, None, None]
+    missing = torch.bmm(requested.to(prediction), (~common).transpose(1, 2).flatten(2).to(prediction))
+    missing = missing.reshape(parents, 5, len(first), fields).transpose(1, 2)
+    available = support & (missing == 0.)
+
+    def apply(values):
+        difference = torch.where(common, values[:, first] - values[:, second], 0.)
+        result = torch.bmm(operators, difference.transpose(1, 2).flatten(2))
+        return result.reshape(parents, 5, len(first), fields).transpose(1, 2)
+
+    target = apply(changes)
+    error = torch.where(available, apply(prediction) - target, 0.)
+    calibrated = available
+    weight = available.to(prediction)
+    if margins is not None:
+        if margins.shape != available.shape:
+            raise ValueError("Expected one error allowance per contrast, physical measurement and field")
+        calibrated = available & torch.isfinite(margins) & (margins >= 0.)
+        scale = torch.where(calibrated, margins.clamp_min(1.e-8), 1.)
+        weight = torch.where(calibrated, (target.abs() / scale).clamp(max=1.), 0.)
+    cost = F.huber_loss(error, torch.zeros_like(error), reduction="none") * weight
+    # Give all three measurement types equal weight, including absent slots.
+    type_scale = cost.new_tensor([.5, .5, .5, .5, 1.])
+    denominator = 3 * max(1, len(first)) * channels.sum(1).clamp_min(1)
+    return FunctionalEffectLoss((cost * type_scale[:, None]).sum((1, 2, 3)) / denominator,
+                                available, calibrated, weight)
+
+
+def paired_effect_components(prediction, changes, valid, weights):
+    """Energy and squared error of common and distinguishing changes on identical sites."""
+    first, second = torch.triu_indices(prediction.shape[1], prediction.shape[1], offset=1,
+                                      device=prediction.device)
+    common = valid[:, first] & valid[:, second]
+    measure = weights[:, None, :, None] * common
+    labels = torch.where(valid, changes, 0.).double()
+    error = torch.where(valid, prediction - changes, 0.).double()
+
+    def squared(values):
+        return (values.square() * measure).sum(2)
+
+    def parts(values):
+        mean = (values[:, first] + values[:, second]) / 2.
+        difference = values[:, first] - values[:, second]
+        direct = (squared(values[:, first]) + squared(values[:, second])) / 2.
+        return torch.stack((squared(mean), squared(difference), direct), dim=-1)
+
+    return parts(labels), parts(error), measure.sum(2)
+
+
 def finite_effect_loss(prediction, changes, valid, weights, *, action_valid=None, spatial_contrast=False):
     """Reduce standardized Huber errors by site measure then channel within each parent.
 

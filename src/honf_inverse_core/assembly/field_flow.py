@@ -41,6 +41,7 @@ class FieldFlowContext(NamedTuple):
     signed_axes: torch.Tensor | None = None
     response_axes: torch.Tensor | None = None
     scale_features: torch.Tensor | None = None
+    finite_axes: torch.Tensor | None = None
 
     def select_rows(self, indices):
         return FieldFlowContext(*(value.index_select(0, indices) if value is not None else None for value in self))
@@ -60,7 +61,7 @@ class FieldFlow(nn.Module):
 
     def __init__(self, member_dim, context_dim, query_dim, axes, row_dim, atom_dim,
                  contrast_dim, width=96, heads=4, receiver_value_dim=None, response_width=None,
-                 response_fields=None):
+                 response_fields=None, finite_width=0):
         super().__init__()
         path = self.path_width = width // 4
         self.query_dim = query_dim
@@ -100,7 +101,7 @@ class FieldFlow(nn.Module):
         if receiver_value_dim is not None:
             from .field_signed_receiver import SignedReceiver
             self.signed_receiver = SignedReceiver(receiver_value_dim, contrast_dim, width, query_dim, axes, path,
-                                                  response_width=response_width)
+                                                  response_width=response_width, finite_width=finite_width)
         self.response = None
         if response_width is not None:
             from .field_effects import FiniteEffectEncoder
@@ -112,7 +113,7 @@ class FieldFlow(nn.Module):
                                                 contrast_dim, receiver_value_dim or 0, width=response_width,
                                                 row_dim=row_dim)
             if self.signed_receiver is None:
-                self.response_motion = ResponseMotion(response_width, path)
+                self.response_motion = ResponseMotion(response_width, path, finite_width=finite_width)
 
     @classmethod
     def from_conditions(cls, batch, *, width=96, heads=4, response_width=32):
@@ -209,12 +210,15 @@ class FieldFlow(nn.Module):
             if "projected_values" not in batch:
                 raise ValueError("Signed receiver requires projected values or an explicit unavailable chart")
             signed_axes = self.signed_receiver(batch, atoms, members)
-        response_axes = None
-        if self.response is not None:
-            response_axes = self.response.for_request(batch["effect_request"], batch)
+        response_axes, finite_axes = self._response_condition(batch, weight)
         return FieldFlowContext(members, batch["member_valid"], axis_state, detail, weight,
                                 to_receiver, to_member, own_weight, geometry, direction,
-                                batch["axis_reference"], free, batch["projector"], signed_axes, response_axes)
+                                batch["axis_reference"], free, batch["projector"], signed_axes, response_axes,
+                                finite_axes=finite_axes)
+
+    def _response_condition(self, batch, attention):
+        axes = None if self.response is None else self.response.for_request(batch["effect_request"], batch)
+        return axes, None
 
     def velocity(self, context, state, time):
         """Share each noisy member's motion with the receivers it actually supports."""
@@ -249,9 +253,10 @@ class FieldFlow(nn.Module):
         exchanged = self.motion_exchange(tokens.flatten(0, 1), token_mask.flatten(0, 1)).reshape_as(tokens)
         linked = self.motion_axis(exchanged)[..., None, :].expand_as(axes)
         if self.signed_receiver is not None:
-            linked = linked + self.signed_receiver.motion(context.signed_axes, state, tau, context.response_axes)
+            linked = linked + self.signed_receiver.motion(context.signed_axes, state, tau, context.response_axes,
+                                                          context.finite_axes)
         elif self.response is not None:
-            linked = linked + self.response_motion(context.response_axes, state, tau)
+            linked = linked + self.response_motion(context.response_axes, state, tau, context.finite_axes)
         velocity, gate = self.velocity_head(torch.cat((axes, linked), -1)).unbind(-1)
         velocity = project(context.projector, (velocity + gate.sigmoid() * context.direction[:, None]) * free)
         return velocity[:, 0] if single else velocity

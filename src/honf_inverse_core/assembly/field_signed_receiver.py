@@ -11,19 +11,28 @@ from .joint_network import _pool
 class ResponseMotion(nn.Module):
     """Combine signed response summaries, axis probes, time and noisy motion."""
 
-    def __init__(self, width, path):
+    def __init__(self, width, path, *, finite_width=0):
         super().__init__()
         self.output = mlp(5 * width + 2, width, path)
+        self.finite = None
+        if finite_width:
+            with torch.random.fork_rng(devices=[]):
+                self.finite = nn.Linear(finite_width, path, bias=False)
+            nn.init.zeros_(self.finite.weight)
 
-    def forward(self, features, state, time):
+    def forward(self, features, state, time, finite=None):
         condition = features[:, None].expand(*state.shape, -1)
-        return self.output(torch.cat((condition, state[..., None], time[..., None]), -1))
+        output = self.output(torch.cat((condition, state[..., None], time[..., None]), -1))
+        if self.finite is not None:
+            output = output + self.finite(finite)[:, None]
+        return output
 
 
 class SignedReceiver(nn.Module):
     """The extra branch starts at zero, leaving the shared flow intact."""
 
-    def __init__(self, value_dim, heads, member_dim, query_dim, axes, path, width=32, response_width=None):
+    def __init__(self, value_dim, heads, member_dim, query_dim, axes, path, width=32, response_width=None,
+                 finite_width=0):
         super().__init__()
         self.width = width
         self.value = nn.Linear(value_dim, width, bias=False)
@@ -38,7 +47,8 @@ class SignedReceiver(nn.Module):
         self.noisy = nn.Linear(2, width)
         self.output = nn.Linear(width, path, bias=False)
         nn.init.zeros_(self.output.weight)
-        self.response_motion = None if response_width is None else ResponseMotion(response_width, path)
+        self.response_motion = (None if response_width is None else
+                                ResponseMotion(response_width, path, finite_width=finite_width))
 
     def forward(self, batch, sites, members):
         n, owners, _ = members.shape
@@ -94,9 +104,9 @@ class SignedReceiver(nn.Module):
         reduced = self.sides(pooled.transpose(2, 3).flatten(-2))
         return reduced * (weight.sum((1, 3)) > 0)
 
-    def motion(self, features, state, time, response=None):
+    def motion(self, features, state, time, response=None, finite=None):
         details = features[:, None] + self.noisy(torch.stack((state, time), -1))
         motion = self.output(silu(details))
         if self.response_motion is not None:
-            motion = motion + self.response_motion(response, state, time)
+            motion = motion + self.response_motion(response, state, time, finite)
         return motion

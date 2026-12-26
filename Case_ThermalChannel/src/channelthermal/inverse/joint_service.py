@@ -207,6 +207,10 @@ class JointGenerator:
             raise ValueError("Checkpoint configuration differs from the requested joint generator")
         return cls(model, normalization, state["configuration"], state["seed"], state["epoch"], guidance)
 
+    def clear_cache(self):
+        """Discard the state encoders and any derivatives retained by them."""
+        self._encoders.clear()
+
     def encoder(self, snapshot):
         key = id(snapshot)
         if key not in self._encoders:

@@ -2,13 +2,15 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import zip_longest
 from typing import NamedTuple
 
 import numpy as np
 import torch
 
 from honf_inverse_core.assembly.field_effect_batch import EffectSites, stack_effect_sites
+from honf_inverse_core.assembly.field_response_supervision import (
+    effect_quadrature as _quadrature, interleave_effect_ranges, rotating_effect_actions,
+)
 
 from .field_bank_diagnostics import eligible_child
 from .inventory_geometry import separation
@@ -41,26 +43,6 @@ class EffectSupervisionBatch(NamedTuple):
     weights: torch.Tensor
     action_valid: torch.Tensor
     exposure: tuple[EffectExposure, ...]
-
-
-def _quadrature(observation, count, rng, restricted=None):
-    measure = observation.measure
-    support = (measure > 0.) & observation.valid.any(1)
-    if restricted is not None:
-        nominated = np.zeros_like(support)
-        nominated[np.asarray(restricted, dtype=int)] = True
-        support &= nominated
-    sites = np.flatnonzero(support)
-    if len(sites) <= count:
-        return sites, measure[sites]
-    # Draw systematically in cumulative physical measure. Each draw represents
-    # an equal mass, including when several draws land on one large cell.
-    candidates = rng.permutation(sites)
-    cumulative = np.cumsum(measure[candidates])
-    step = cumulative[-1] / count
-    draws = np.searchsorted(cumulative, step * (rng.random() + np.arange(count)), side="right")
-    selected, multiples = np.unique(candidates[draws], return_counts=True)
-    return selected, step * multiples
 
 
 class ThermalEffectSupervision:
@@ -98,10 +80,9 @@ class ThermalEffectSupervision:
             return tuple(ordered)
         # Interleave achieved-distance bands and rotate through physical actions
         # without replacement within a visit.
-        bands = np.array_split(ordered, count)
-        cycle = tuple(i for group in zip_longest(*bands) for i in group if i is not None)
-        start = ((epoch - 1) * count) % len(cycle)
-        return (cycle + cycle)[start:start + count]
+        cycle = interleave_effect_ranges(ordered, count)
+        return rotating_effect_actions(cycle, count, epoch, horizon=epoch, seed=self.seed,
+                                       parent_identity=source, fidelity=fidelity, rotate=False)
 
     @staticmethod
     def _check_alignment(label, parent):

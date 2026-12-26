@@ -124,7 +124,7 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
             supplemental.append(SupplementalReplay.with_patterns(repeat, rows))
         hard = [_bank_question(source, visit.pairs[0], "hard") for source in sources
                 for _, visit in data.bank.protected_reversals(source)]
-    feasibility = None
+    feasibility = progress = None
     if getattr(data, "feasibility_weight", None) is not None:
         from honf_inverse_core.assembly.field_feasibility import ReplayFeasibility
         from .field_feasibility import ThermalFieldFeasibility
@@ -140,9 +140,16 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
 
         slots = (*original, *(item.repeated for item in supplemental), *hard)
         feasibility = ReplayFeasibility(data.feasibility_weight, ThermalFieldFeasibility(binding), slots)
+    if getattr(data, 'progress_weight', None) is not None:
+        from honf_inverse_core.assembly.field_physical_progress import ReplayPhysicalProgress
+        from .field_progress import ThermalFiniteMotion
+
+        slots = (*original, *(item.repeated for item in supplemental), *hard)
+        progress = ReplayPhysicalProgress(data.progress_weight, slots, measure_scale=ThermalFiniteMotion.measure_scale,
+                                          scale_classes=THERMAL_SCALE_CLASSES)
     scale = {}
     if getattr(data, "scale_conditional", False):
         scale.update(scale_classes=THERMAL_SCALE_CLASSES, scale_labels=data.bank.action_scale_labels)
     return StratifiedReplay(original, supplemental, hard, packet, allocation=allocation, batches=batches,
                             seed=data.seed, device=device, response=response, receiver_value_dim=receiver_value_dim,
-                            monitor=monitor, feasibility=feasibility, **scale)
+                            monitor=monitor, feasibility=feasibility, progress=progress, **scale)
