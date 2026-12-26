@@ -13,6 +13,7 @@ from honf_inverse_core.assembly.field_effect_scoring import (
     finite_effect_loss, functional_effect_loss, paired_effect_components,
 )
 from honf_inverse_core.assembly.field_effects import FINITE_RESPONSE_SCHEMA, FiniteEffectDecoder, FiniteEffectEncoder
+from honf_inverse_core.assembly.field_response_supervision import decision_response_loss
 from honf_inverse_core.assembly.multiregion_fit import _fit_epoch, fit_multiregion, resolved_configuration
 from honf_inverse_core.assembly.multiregion_recording import plot_and_link, recording_definitions
 from honf_runtime.reproducibility import seed_all
@@ -28,7 +29,12 @@ def _terms(recipe):
             continue
         terms[f"{fidelity}_single"] = coefficient
         terms[f"{fidelity}_difference"] = .5 * coefficient
-        if recipe.functional:
+        if recipe.decision_contrast:
+            terms[f"{fidelity}_measurement_single"] = .25 * .75 * .5 * coefficient
+            terms[f"{fidelity}_measurement_paired"] = .25 * .75 * .5 * coefficient
+            terms[f"{fidelity}_edge_demand"] = .25 * .25 * .5 * coefficient
+            terms[f"{fidelity}_edge_guard"] = .25 * .25 * .5 * coefficient
+        elif recipe.functional:
             terms[f"{fidelity}_functional"] = .25 * coefficient
     return terms
 
@@ -57,7 +63,17 @@ def _loss(data, model, batch):
             _record_effect_gradients(data.epoch_counts, fidelity, prediction, view.targets, observed, first, second)
         result[f"{fidelity}_single"] = base.absolute, observed.any((1, 2, 3))
         result[f"{fidelity}_difference"] = base.contrast, (observed[:, first] & observed[:, second]).any((1, 2, 3))
-        if data.recipe.functional:
+        if view.decision is not None:
+            requested, scales, edges, widths, uncertainty = view.decision
+            measured = decision_response_loss(prediction, view.targets, view.valid, view.operators, requested,
+                                              scales, edges, widths, weak=fidelity == "weak", uncertainty=uncertainty)
+            result[f"{fidelity}_measurement_single"] = measured.single, measured.available.any((1, 2, 3))
+            result[f"{fidelity}_measurement_paired"] = measured.paired, (measured.paired_weight > 0.).any((1, 2, 3))
+            result[f"{fidelity}_edge_demand"] = measured.demand, measured.edge_available[:, :, :-1].any((1, 2, 3))
+            result[f"{fidelity}_edge_guard"] = measured.guard, measured.edge_available[:, :, -1].any((1, 2))
+            if model.training:
+                data.epoch_counts[f"{fidelity}_functional_weight"] += float(measured.paired_weight.detach().sum())
+        elif data.recipe.functional:
             measured = functional_effect_loss(prediction, view.targets, view.valid, view.operators,
                                                view.channels, view.margins)
             result[f"{fidelity}_functional"] = measured.value, (measured.weight > 0.).any((1, 2, 3))
@@ -71,8 +87,11 @@ def _count_columns(data):
              "actions_with_gradient", "pairs_with_huber_signal")
     if data.recipe.functional:
         names += ("functional_available", "functional_calibrated", "functional_weight")
-        names += tuple(f"{operator}_{kind}" for operator in MONITOR_OPERATOR_TYPES
+        types = data.operator_types if data.recipe.decision_contrast else MONITOR_OPERATOR_TYPES
+        names += tuple(f"{operator}_{kind}" for operator in types
                        for kind in ("available", "calibrated"))
+        if data.recipe.decision_contrast:
+            names += ("single_projection_sites", "edge_available")
     return tuple(f"{fidelity}_{name}" for fidelity in data.fidelities for name in names)
 
 
@@ -188,6 +207,8 @@ def fit_thermal_response(data, *, name, device, stop=None, resume=False, process
     config.update(total_epochs=recipe.horizon, review_epochs=[100, 300, recipe.horizon], batch_size=16,
                   technical_limit=2, technical_review_every_epoch=True)
     config["schedule"].update(schedule_epochs=recipe.horizon, peak_lr=.001, final_lr=.0001)
+    if recipe.decision_contrast:
+        config["recipe"]["decision_contrast"] = True
     terms = _terms(recipe)
     return fit_multiregion(
         model, partial(_loss, data), data, terms=terms, config=config, run=data.run, stop_after=stop, resume=resume,

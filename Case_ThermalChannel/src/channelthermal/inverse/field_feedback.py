@@ -15,6 +15,7 @@ from honf_inverse_core.assembly.field_feedback_goals import (
 from .field_correction import complete_draws, projected_draws
 from .field_flow import thermal_field_observation
 from .field_goals import centroid_condition, centroid_verdict, field_request
+from .field_redistribution import REDISTRIBUTION, redistribution_request
 from .inventory_encoding import SLOTS, SourceSnapshot
 from .inventory_solver import physical_identity
 from .joint_chart import chart
@@ -26,7 +27,8 @@ EXCHANGED = "Exchanged_Request_Feedback"
 RESTARTS = "Requested_Restarts"
 LINEAR = "Linear_Response_Feedback"
 BLIND = "Unconditioned_Edit_Feedback"
-POLICIES = (REQUESTED, EXCHANGED, RESTARTS, LINEAR, BLIND)
+DIRECT = "Direct_Finite_Response_Search"
+POLICIES = (REQUESTED, EXCHANGED, RESTARTS, LINEAR, BLIND, DIRECT)
 
 
 def _field_data(observation):
@@ -71,6 +73,8 @@ class ThermalFeedbackGoal:
 
 
 def thermal_feedback_goal(task, orientation, support, scales):
+    if task == REDISTRIBUTION:
+        return ThermalFeedbackGoal(task, orientation, scales, redistribution_request(support, scales, orientation))
     if orientation not in (0, 1) or task not in ("mixed_fields", "outlet_centroid", "conservation"):
         raise ValueError("Expected a Thermal feedback task and one paired orientation")
     original = None if task == "outlet_centroid" else field_request(task, orientation, support, scales)
@@ -206,6 +210,9 @@ class ThermalFeedbackService:
         first, count = slots[0], len(slots)
         if tuple(slots) != tuple(range(first, first + count)):
             raise ValueError("Thermal batches require consecutive global proposal slots")
+        if policy == DIRECT:
+            return self.generator.direct(scene.snapshot, request, scene.contrast, scene.projected,
+                                         first_slot=first, count=count)
         if policy == LINEAR:
             record = self.linear.draw(scene.snapshot, request.hard, seed=seed, count=count, trace=True,
                                       slot_offset=first, keep_inventory=True, correct=False)

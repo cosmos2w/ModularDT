@@ -12,13 +12,23 @@ class FieldSupportUnavailable(ValueError):
 
 
 def validate_field_alignment(initial, current):
-    """Require the same prescribed conditions, frame and ordered physical sites."""
+    """Align stationary rows in world space and attached rows on their owners."""
     if (initial.frame != current.frame or initial.scenario != current.scenario
-            or not np.array_equal(initial.site_ids, current.site_ids)
-            or not np.array_equal(initial.positions, current.positions)
+            or initial.site_ids != current.site_ids
+            or initial.attachment_ids != current.attachment_ids
             or not np.array_equal(initial.measure, current.measure)
+            or initial.positions.shape != current.positions.shape
             or np.shape(initial.values) != np.shape(current.values)):
         raise FieldSupportUnavailable("Field reads do not share a scenario, frame and physical site support")
+    if initial.attachment_ids is None:
+        stationary = slice(None)
+    else:
+        attached = np.array([owner is not None for owner in initial.attachment_ids], dtype=bool)
+        if not np.array_equal(initial.local_positions[attached], current.local_positions[attached]):
+            raise FieldSupportUnavailable("Attached field reads do not share the same local coordinates")
+        stationary = ~attached
+    if not np.array_equal(initial.positions[stationary], current.positions[stationary]):
+        raise FieldSupportUnavailable("Stationary field reads do not share the same world positions")
 
 
 def _levels(goal, initial, current):
@@ -59,6 +69,8 @@ def remaining_field_request(goal, initial, current):
     preferences = []
     for preference in goal.preferences:
         remaining = _preference_residual(preference, initial, current)
+        if remaining is None and preference.mandatory:
+            raise FieldSupportUnavailable("A required preference site is unavailable")
         if remaining is not None:
             preferences.append(replace(preference, desired=remaining[0]))
     return replace(goal, hard=hard, preferences=tuple(preferences))
@@ -98,6 +110,8 @@ def evaluate_field_goal(goal, initial, current):
     errors = []
     for preference in goal.preferences:
         residual = _preference_residual(preference, initial, current)
+        if residual is None and preference.mandatory:
+            return FieldGoalScore(False, False, False)
         if residual is not None:
             delta, mass = residual
             scaled = delta / preference.scale

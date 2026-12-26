@@ -207,8 +207,6 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         stats[name] += value
                     if training:
                         study.append(extra.exposure)
-                        if extra.progress is not None:
-                            study.append_progress(extra.progress.exposure)
                     endpoint = extra.progress if progress is not None else extra.feasibility
                     scale = extra.scale
                     extra = extra.scheduled, extra.losses
@@ -238,6 +236,9 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         replay_loss = replay_loss + SCALE_WEIGHT * scale.loss
                     if training:
                         replay_loss.backward()
+                        if progress is not None and endpoint is not None:
+                            # Grouped exposures include the gradients of the actual weighted loss.
+                            study.append_progress(endpoint.exposure)
         with torch.no_grad():
             seen += size
             components = [getattr(values, key) for key in (*terms, "measured_discrepancy", "weak_discrepancy")]
@@ -335,7 +336,13 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     if config.get("include_unguarded_preferences"):
         metrics["training_reduction"] += " Include unguarded preference pairs only in supplementary training replay."
         metrics["validation_reduction"] += " The replay monitor uses only the original guarded preference pairs."
-    if config.get("include_protected_reversals"):
+    from .field_recipes import GROUPED_CONFIGURATIONS
+    if data.configuration in GROUPED_CONFIGURATIONS:
+        metrics["training_reduction"] += (
+            " Replay rotates multi-direction measured and weak questions with all eligible alternatives."
+        )
+        metrics["validation_reduction"] += " Monitor the unchanged historical guarded preference questions."
+    elif config.get("include_protected_reversals"):
         metrics["training_reduction"] += (
             " Include protected multi-demand hard reversals in the replay mean with their original progress rules."
         )

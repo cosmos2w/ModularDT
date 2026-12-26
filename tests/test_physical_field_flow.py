@@ -218,3 +218,45 @@ def test_probe_chunks_permissions_and_embedded_response_reload(tmp_path, physica
     torch.save(state, checkpoint)
     with pytest.raises(ValueError, match='missing frozen response decoder'):
         restore_model(checkpoint, 'cpu')
+
+
+def test_mandatory_preference_drops_partial_support_only_when_requested(physical_scene):
+    from honf_inverse_core.assembly.field_multi_request import read_request, write_request
+    from honf_inverse_core.assembly.field_pair_progress import partial_preferences
+
+    optional = request()
+    mandatory = replace(optional, preferences=(replace(optional.preferences[0], mandatory=True),))
+    assert 'mandatory' not in write_request(optional)['preferences'][0]
+    assert read_request(write_request(mandatory)).preferences[0].mandatory
+    live = np.array([[True, True, False], [True, True, True], [False, True, True]])
+    for target in (optional, mandatory):
+        packet = physical_scene.pack(target)
+        sites = packet_sites(packet)
+        score = score_request(packet, sites, torch.zeros((3, 3, 2)), live)
+        assert score.available.tolist() == [target is optional, True, False]
+        assert partial_preferences(packet, sites, live).tolist() == [target is mandatory, False, False]
+
+
+def test_direct_ranking_uses_sampler_probes_and_respects_missing_support(physical_scene):
+    motion_map = FixtureMotion(physical_scene)
+    packet = replace(physical_scene.pack(request()), motion_map=motion_map)
+    sites = stack_effect_sites([physical_scene], [np.arange(3)], physical=True)
+    encoder = FiniteEffectEncoder.from_sites(sites, width=8).eval()
+    decoder = FiniteEffectDecoder(8, 2).eval()
+    with torch.no_grad():
+        for parameter in decoder.parameters():
+            parameter.zero_()
+    options = dict(owners=2, rows=len(packet.rows), device='cpu')
+    for compact in (True, False):
+        reader = FiniteProbeReader(site_chunk=2, compact=compact, retain_catalogue=True)
+        reader.read(encoder, decoder, [packet], **options)
+        probes, order, utility = reader.rank_probes(encoder, decoder, packet)
+        np.testing.assert_array_equal(probes.physical, reader.last_catalogue[0])
+        assert len(np.unique(probes.physical, axis=0)) == len(order) > 1
+        np.testing.assert_array_equal(order, np.arange(len(order)))
+        np.testing.assert_array_equal(utility, np.repeat(utility[0], len(order)))
+        assert reader.last_work['finite_probe_decoder_calls'] == 0
+        missing = FixtureMotion(physical_scene)
+        missing.site_support = lambda actions, sites: np.zeros((len(actions.actions), len(sites)), bool)
+        _, order, _ = reader.rank_probes(encoder, decoder, replace(packet, motion_map=missing))
+        assert not len(order)

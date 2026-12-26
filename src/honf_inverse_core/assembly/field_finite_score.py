@@ -93,6 +93,8 @@ def score_request(packet, sites, change, support, *, coupled=None):
         else:
             preference = request.preferences[row - hard_count]
             available = available & live.any(-1)
+            if preference.mandatory:
+                available = available & (supported[:, atoms] | (weights <= 0.)).all(-1)
             weights = weights * live
             weights = weights / weights.sum(-1, keepdim=True).clamp_min(1.e-12)
             scale = float(source.field_scale[preference.factor] / preference.scale)

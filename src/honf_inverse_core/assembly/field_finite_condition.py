@@ -43,11 +43,15 @@ class ProbeFields:
 class FiniteProbeReader:
     """Chunk the actual response computation, keeping training state out of the cache."""
 
-    def __init__(self, *, site_chunk=SITE_CHUNK, action_chunk=ACTION_CHUNK, cache_bytes=PROBE_CACHE_BYTES):
+    def __init__(self, *, site_chunk=SITE_CHUNK, action_chunk=ACTION_CHUNK, cache_bytes=PROBE_CACHE_BYTES,
+                 compact=False, retain_catalogue=False):
         if min(site_chunk, action_chunk) < 1:
             raise ValueError('Finite response chunks must be positive')
         if not isinstance(cache_bytes, int) or cache_bytes < 0:
             raise ValueError('Finite probe cache capacity must be a nonnegative byte count')
+        self.compact = compact
+        self.retain_catalogue = retain_catalogue
+        self.last_catalogue = None
         self.site_chunk = site_chunk
         self.action_chunk = action_chunk
         self.cache_bytes = cache_bytes
@@ -68,6 +72,7 @@ class FiniteProbeReader:
 
     def clear_cache(self):
         """Discard derived fields and request scores between independent searches."""
+        self.last_catalogue = None
         self._fields.clear()
         self._scores.clear()
         self._field_bytes = self._score_bytes = 0
@@ -165,12 +170,12 @@ class FiniteProbeReader:
             progress['progress_response_dispatch_seconds'] += perf_counter() - started
         return result
 
-    def _block(self, encoder, decoder, packet, parent, key, block, start, stop, work):
+    def _block(self, encoder, decoder, packet, parent, key, block, start, stop, work, *, sites=None):
         if block in parent.blocks:
             work['finite_probe_block_hits'] += 1
             return parent.blocks[block]
         work['finite_probe_block_misses'] += 1
-        addressed = np.arange(start, stop)
+        addressed = np.arange(start, stop) if sites is None else sites
         prediction = self.predict(encoder, decoder, packet.source, addressed, parent.motions.realized.actions,
                                   parts=True, work=work).cpu().numpy()
         work['finite_probe_sites_computed'] += len(addressed)
@@ -194,11 +199,11 @@ class FiniteProbeReader:
         self._score_bytes += size
 
     @torch.no_grad()
-    def _read(self, encoder, decoder, packet, work):
+    def _read(self, encoder, decoder, packet, work, *, ranking=False):
         parameters = encoder.axis_identity
         key = packet.source, id(packet.motion_map), parameters.device, parameters.dtype
         score_key = (*key, id(packet.request))
-        if score_key in self._scores:
+        if not ranking and score_key in self._scores:
             work['finite_probe_score_hits'] += 1
             self._scores.move_to_end(score_key)
             if key in self._fields:
@@ -216,7 +221,14 @@ class FiniteProbeReader:
         work['finite_probe_action_site_pairs_requested'] += len(sites) * actions
         total_sites, fields = packet.source.standard.shape
         requested = np.empty((2, actions, len(sites), fields), dtype=np.float32)
-        if actions:
+        if actions and self.compact:
+            # Sorted packet sites give the same chunks regardless of earlier queries.
+            for start in range(0, len(sites), self.site_chunk):
+                block_sites = sites[start:start + self.site_chunk]
+                stop = start + len(block_sites)
+                requested[:, :, start:stop] = self._block(
+                    encoder, decoder, packet, parent, key, block_sites.tobytes(), start, stop, work, sites=block_sites)
+        elif actions:
             # Native site addresses define the chunks, independently of row
             # support and cache warmth. Keep GEMM shapes identical on resume.
             blocks = np.unique(sites // self.site_chunk)
@@ -228,7 +240,10 @@ class FiniteProbeReader:
                 requested[:, :, first:last] = prediction[:, :, sites[first:last] - start]
         changes, coupled = torch.from_numpy(requested)
         support = parent.motion_map.site_support(motions.realized, sites)
-        scores = score_request(packet, sites, changes, support, coupled=coupled).rows.numpy()
+        compatibility = score_request(packet, sites, changes, support, coupled=coupled)
+        if ranking:
+            return compatibility, motions
+        scores = compatibility.rows.numpy()
         count = len(motions.index)
         values = np.zeros((len(packet.rows), count, FEATURE_COUNT + 3), dtype=np.float32)
         live = motions.index >= 0
@@ -241,10 +256,25 @@ class FiniteProbeReader:
         self._save_score(score_key, packet, values, motions, len(sites), work)
         return values, motions
 
+    def rank_probes(self, encoder, decoder, packet):
+        """Rank the same distinct legal actions using their full request scores."""
+        started = perf_counter()
+        work = dict.fromkeys(READER_WORK, 0)
+        scores, motions = self._read(encoder, decoder, packet, work, ranking=True)
+        utility = scores.utility.numpy()
+        eligible = np.flatnonzero(scores.available.numpy() & np.isfinite(utility))
+        order = eligible[np.argsort(-utility[eligible], kind='stable')]
+        work.update(finite_probe_slots=len(motions.index), finite_probe_unique_actions=len(utility),
+                    finite_probe_available_slots=len(eligible), finite_preparation_seconds=perf_counter() - started)
+        self.last_work = work
+        return motions.realized, order, utility
+
     def read(self, encoder, decoder, packets, *, owners, rows, device):
         started = perf_counter()
         work = dict.fromkeys(READER_WORK, 0)
         items = [self._read(encoder, decoder, packet, work) for packet in packets]
+        if self.retain_catalogue:
+            self.last_catalogue = tuple(probes.realized.physical for _, probes in items)
         width = max(1, *(len(probes.index) for _, probes in items))
         axes = packets[0].source.free.shape[-1]
         conditions = np.zeros((len(items), rows, width, FEATURE_COUNT + 3), dtype=np.float32)

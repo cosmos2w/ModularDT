@@ -135,6 +135,9 @@ class StratifiedReplay:
     def load_state_dict(self, state):
         self.sampler.load_state_dict(state)
 
+    def resolve(self, question):
+        return question
+
     def calculate(self, model, index, epoch, *, monitor):
         if not 0 <= index < self.batches or monitor != self.monitor:
             raise ValueError("Replay batch position or partition differs from the declared schedule")
@@ -154,6 +157,7 @@ class StratifiedReplay:
                     item = item.question(visit, repeat=self.allocation == REPEATED_ANCHOR_REPLAY)
                     stats["replay_supplemental_fallback"] += item.fallback
                     stats["replay_supplemental_direct_patterns"] += item.direct_patterns
+                item = self.resolve(item)
                 active.append(item)
                 factors.append(self.batches * share / count)
                 stats[f"replay_{stratum}_drawn"] += 1

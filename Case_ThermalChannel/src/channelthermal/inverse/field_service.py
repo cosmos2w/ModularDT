@@ -12,6 +12,7 @@ from honf_inverse_core.assembly.field_flow_batch import PHYSICAL_RESPONSE
 from honf_inverse_core.assembly.field_recipes import DONOR_CONTROL, REASSIGNED_PROGRESS_FLOW
 from honf_inverse_core.assembly.field_scale import sample_scale
 
+from .field_amplitudes import unavailable_stage
 from .field_correction import projected_draws
 from .field_flow import prepare_thermal_field
 from .field_scale import edit_scale
@@ -80,7 +81,10 @@ class FieldGenerator:
         proposals = projected_draws(source, request.hard, self.normalization["coordinate_scales"], motions,
                                     paths=paths, velocities=velocities, first_slot=first_slot)
         if physical is not None:
-            proposals[0]['finite_preparation'] = {**self.model.probe_reader.last_work, 'shared_draws': count}
+            reader = self.model.probe_reader
+            proposals[0]['finite_preparation'] = {**reader.last_work, 'shared_draws': count}
+            if reader.retain_catalogue:
+                proposals[0]['finite_catalogue'] = reader.last_catalogue[0].tolist()
         if classes:
             used, predicted = distribution[0].tolist(), learned[0].tolist()
             for proposal, intended in zip(proposals, scale[0].tolist(), strict=True):
@@ -90,6 +94,37 @@ class FieldGenerator:
                                          spatial_distance=actual.spatial_distance, control_magnitude=actual.control_magnitude,
                                          control_only=actual.control_only)
         return proposals
+
+    @torch.no_grad()
+    def direct(self, snapshot, request, contrast, projected_values, *, first_slot=0, count=2):
+        """Submit distinct finite motions from the same reader used to condition the sampler."""
+        if getattr(self.model, 'finite_response', None) is None or count < 1:
+            raise ValueError("Direct search requires a finite response and a positive slot count")
+        binding = self._prepare_finite(snapshot, contrast, projected_values)
+        reader = self.model.probe_reader
+        probes, order, utility = reader.rank_probes(self.model.response, self.model.frozen_decoder,
+                                                  binding.pack(request))
+        selected = order[:count]
+        if probes.tangent is None:
+            raise ValueError("Direct Thermal proposals require the realized probe chart")
+        motions = [*probes.tangent[selected]]
+        motions.extend(np.zeros_like(binding.current) for _ in range(count - len(selected)))
+        draws = projected_draws(snapshot.source, request.hard, self.normalization["coordinate_scales"],
+                                motions, first_slot=first_slot, tangent=True)
+        for i, draw in enumerate(draws):
+            draw["nfe"] = 0
+            if i >= len(selected):
+                draw['initial'] = unavailable_stage("no_distinct_supported_probe")
+                continue
+            j = selected[i]
+            if not np.array_equal(draw["initial"]["members"], probes.physical[j]):
+                raise ValueError("A selected finite probe changed before correction")
+            draw.update(probe_index=int(j), predicted_utility=float(utility[j]))
+        if reader.retain_catalogue:
+            draws[0]['finite_catalogue'] = probes.physical.tolist()
+        draws[0]["finite_preparation"] = dict(reader.last_work, shared_draws=count,
+                                              ranked_indices=order.tolist(), ranked_utility=utility[order].tolist())
+        return draws
 
     def clear_cache(self):
         """End the lifetime of the prepared state and its finite predictions together."""

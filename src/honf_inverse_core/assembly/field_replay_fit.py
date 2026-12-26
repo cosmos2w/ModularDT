@@ -141,6 +141,8 @@ class ReplayStudy:
         self.progress_ledger = (Path(run) / 'metrics/physical_progress_exposures.bin'
                                 if getattr(batches.get('training'), 'progress', None) is not None else None)
         self.progress_rows = 0
+        self.progress_dtype = getattr(getattr(batches.get('training'), 'progress', None),
+                                      'exposure_dtype', PROGRESS_EXPOSURE)
         self.effect_mode = effect_mode
         self.supervision = supervision
         if effect_mode is not None and (effect_mode not in EFFECT_MODES or supervision is None):
@@ -164,7 +166,7 @@ class ReplayStudy:
         if self.progress_ledger is not None:
             self.progress_rows = state['progress_rows']
             if self.progress_rows or self.progress_ledger.exists():
-                length = self.progress_rows * PROGRESS_EXPOSURE.itemsize
+                length = self.progress_rows * self.progress_dtype.itemsize
                 with self.progress_ledger.open('r+b') as stream:
                     if stream.seek(0, 2) < length:
                         raise ValueError('Missing physical progress exposures before the recovery point')
@@ -181,10 +183,10 @@ class ReplayStudy:
         self.rows += len(exposure)
 
     def append_progress(self, exposure):
-        if self.progress_ledger is None or exposure.dtype != PROGRESS_EXPOSURE:
+        if self.progress_ledger is None or exposure.dtype != self.progress_dtype:
             raise ValueError('Unexpected physical progress exposure layout')
         with self.progress_ledger.open('ab') as stream:
-            if stream.tell() != self.progress_rows * PROGRESS_EXPOSURE.itemsize:
+            if stream.tell() != self.progress_rows * self.progress_dtype.itemsize:
                 raise ValueError('Unexpected physical progress exposure append position')
             exposure.tofile(stream)
         self.progress_rows += len(exposure)

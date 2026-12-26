@@ -25,14 +25,23 @@ PREDICTED_EFFECT_FLOW = 'Predicted_Effect_Flow'
 PHYSICAL_PROGRESS_FLOW = 'Physical_Progress_Flow'
 GEOMETRIC_PROGRESS_FLOW = 'Geometric_Progress_Flow'
 REASSIGNED_PROGRESS_FLOW = 'Reassigned_Progress_Flow'
+INDIVIDUAL_PROGRESS_FLOW = 'Individual_Progress_Flow'
+USEFUL_PAIR_FLOW = 'Useful_Pair_Flow'
+GEOMETRY_USEFUL_PAIR_FLOW = 'Geometry_Useful_Pair_Flow'
+GROUPED_CONFIGURATIONS = (INDIVIDUAL_PROGRESS_FLOW, USEFUL_PAIR_FLOW, GEOMETRY_USEFUL_PAIR_FLOW)
+SAME_SUPPORT_GEOMETRIC_RESPONSE = 'Same_Support_Geometric_Receiver_Response'
 PHYSICAL_CONFIGURATIONS = (SHARED_FEATURE_FLOW, PREDICTED_EFFECT_FLOW, PHYSICAL_PROGRESS_FLOW,
-                           GEOMETRIC_PROGRESS_FLOW, REASSIGNED_PROGRESS_FLOW)
+                           GEOMETRIC_PROGRESS_FLOW, REASSIGNED_PROGRESS_FLOW, *GROUPED_CONFIGURATIONS)
 CONFIGURATIONS = LEGACY + TEACHING + (SIGNED,) + CONTROLS + PHYSICAL_CONFIGURATIONS
 QUESTION_VISIT_BRIDGE_TIME = "question_visit"
 
 
 def public_treatment(configuration):
     """Supervision labels affect neither the condition packet nor the decoder."""
+    if configuration == GEOMETRY_USEFUL_PAIR_FLOW:
+        return SAME_SUPPORT_GEOMETRIC_RESPONSE
+    if configuration in GROUPED_CONFIGURATIONS:
+        return ORGANIZED
     if configuration in LEGACY:
         return configuration
     if configuration in TEACHING or configuration in (NEUTRAL, SIGNED, SHARED_FEATURE_FLOW,

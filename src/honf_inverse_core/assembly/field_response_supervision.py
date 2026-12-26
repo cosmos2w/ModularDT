@@ -3,9 +3,12 @@
 from dataclasses import dataclass
 from itertools import zip_longest
 from math import gcd
+from typing import NamedTuple
 from zlib import crc32
 
 import numpy as np
+import torch
+from torch.nn import functional as F
 
 
 def interleave_effect_ranges(actions, count):
@@ -58,6 +61,144 @@ class ResponseSites:
     indices: np.ndarray
     quadrature: np.ndarray
     operators: np.ndarray
+
+
+DECISION_OPERATOR_TYPES = ("local_mean", "local_slope", "centered_projection", "second_mean", "second_slope",
+                           "second_centered_projection", "region_difference", "protected_integral")
+DECISION_SUPPORT_TYPES = ("compact", "separated", "boundary", "protected")
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionResponseSites(ResponseSites):
+    stratum: str
+    draw_sites: tuple[np.ndarray, ...]
+    region_centers: tuple[np.ndarray, ...]
+    center_probabilities: tuple[float, float]
+    inclusion: tuple[np.ndarray, ...]
+
+
+def _decision_region_rows(position, measure, center, radius, direction):
+    """A mean and two orthonormal mean-removed shapes on one measured footprint."""
+    area = measure / measure.sum()
+    argument = (position - center) @ direction / radius
+    rows = [area]
+    slope = argument - area @ argument
+    smooth = np.cos(np.pi * argument + .4)
+    smooth -= area @ smooth
+    for values in (slope, smooth):
+        if len(rows) == 2:
+            values -= (rows[1] @ values) * np.divide(rows[1], area)
+        rms = np.sqrt(area @ values ** 2)
+        rows.append(area * values / rms if rms > 1.e-8 else np.zeros_like(area))
+    return rows
+
+
+def decision_response_sites(observation, rng, regions, stratum, *, forbidden_supports=(), guard_measure_factor=0.,
+                            center_probabilities=(1., 1.), full_operators=False):
+    """Use fixed global quadrature and two local draws shared by all edits on a parent.
+
+    Each local region gives original candidate sites, center, radius and a normalized
+    direction. Conditional on the regions, first-order inclusion probabilities are
+    min(1, draws * site measure / total measure) for systematic quadrature.
+    """
+    ordinary, global_measure = effect_quadrature(observation, 64, rng)
+    count = len(observation.measure) if full_operators else 32
+    pools = (None, *(region[0] for region in regions))
+    quadratures = ((ordinary, global_measure), *(effect_quadrature(observation, count, rng, pool)
+                                                for pool in pools[1:]))
+    indices = np.unique(np.concatenate(tuple(sites for sites, _ in quadratures)))
+    quadrature = np.zeros(len(indices))
+    quadrature[np.searchsorted(indices, ordinary)] = global_measure
+    operators = np.zeros((len(DECISION_OPERATOR_TYPES), len(indices)))
+    inclusion = []
+    mass = observation.measure * observation.valid.any(1)
+    for index, (pool, (sites, measure)) in enumerate(zip(pools, quadratures, strict=True)):
+        pool_mass = mass if pool is None else mass[pool]
+        total = pool_mass.sum()
+        draws = 64 if pool is None else count
+        probability = (np.ones(len(sites)) if np.count_nonzero(pool_mass) <= draws
+                       else np.minimum(1., mass[sites] * draws / total))
+        inclusion.append(probability)
+        if not index:
+            continue
+        permitted = pool[mass[pool] > 0.]
+        if (not len(sites) or frozenset(permitted) in forbidden_supports or frozenset(sites) in forbidden_supports):
+            continue
+        _, center, radius, direction = regions[index - 1]
+        columns = np.searchsorted(indices, sites)
+        begin = (index - 1) * 3
+        rows = _decision_region_rows(observation.positions[sites], measure, center, radius, direction)
+        operators[begin:begin + 3, columns] = rows
+        if index == 2 and guard_measure_factor > 0.:
+            operators[-1, columns] = guard_measure_factor * measure
+    if len(regions) == 2 and operators[0].any() and operators[3].any():
+        operators[-2] = operators[0] - operators[3]
+    return DecisionResponseSites(indices, quadrature, operators, stratum, tuple(sites for sites, _ in quadratures),
+                                 tuple(region[1] for region in regions), center_probabilities, tuple(inclusion))
+
+
+class DecisionResponseLoss(NamedTuple):
+    single: torch.Tensor
+    paired: torch.Tensor
+    demand: torch.Tensor
+    guard: torch.Tensor
+    available: torch.Tensor
+    paired_available: torch.Tensor
+    paired_weight: torch.Tensor
+    edge_available: torch.Tensor
+
+
+def response_projections(values, valid, operators, requested):
+    """Reduce signed field changes only when every nonzero coefficient is supported."""
+    parents, actions, _, fields = values.shape
+    count = operators.shape[1]
+    nonzero = operators != 0.
+    invalid = (~valid).transpose(1, 2).flatten(2).to(values)
+    missing = torch.bmm(nonzero.to(values), invalid).reshape(parents, count, actions, fields).transpose(1, 2)
+    available = requested[:, None] & (missing == 0.)
+    finite = torch.where(valid, values, 0.).transpose(1, 2).flatten(2)
+    projections = torch.bmm(operators, finite).reshape(parents, count, actions, fields).transpose(1, 2)
+    return torch.where(available, projections, 0.), available
+
+
+def decision_response_loss(prediction, changes, valid, operators, requested, scales, edges, widths, *,
+                           weak=False, uncertainty=None):
+    """Score single and paired measurement errors and both sides of physical bands."""
+    if prediction.shape != changes.shape or prediction.shape != valid.shape or prediction.ndim != 4:
+        raise ValueError("Expected matched finite changes and masks [parent, action, site, field]")
+    p, available = response_projections(prediction, valid, operators, requested)
+    y, _ = response_projections(changes, valid, operators, requested)
+    first, second = torch.triu_indices(p.shape[1], p.shape[1], offset=1, device=p.device)
+    pair_available = available[:, first] & available[:, second]
+    pairs = y[:, first] - y[:, second]
+    error = (p - y) / scales[:, None]
+    pair_error = error[:, first] - error[:, second]
+    weight = pair_available.to(p)
+    if weak:
+        pair_allowance = 2. * uncertainty[:, None]
+        calibrated = torch.isfinite(pair_allowance) & (pair_allowance > 0.)
+        confidence = pairs.abs() / torch.where(calibrated, pair_allowance, 1.)
+        weight = torch.where(pair_available & calibrated, confidence.clamp(max=1.), 0.)
+
+    def huber(values, contribution, count):
+        cost = F.huber_loss(values, torch.zeros_like(values), reduction="none") * contribution
+        return cost.sum((1, 2, 3)) / (requested.sum((1, 2)) * count).clamp_min(1)
+
+    single = huber(error, available, p.shape[1])
+    paired = huber(pair_error, weight, len(first))
+    # Distance is positive on the allowed side of each edge, including upper edges.
+    directions = p.new_tensor((1., -1.))
+    defined = torch.isfinite(widths) & (widths > 0.)
+    width = torch.where(defined, widths, 1.)[:, None, :, :, None]
+    edge_available = available & defined[:, None]
+    predicted_edges = torch.sigmoid((p[..., None] - edges[:, None]) * directions / width)
+    observed_edges = torch.sigmoid((y[..., None] - edges[:, None]) * directions / width)
+    squared = (predicted_edges - observed_edges).square().mean(-1)
+    squared = torch.where(edge_available, squared, 0.)
+    # The adapter supplies one protected group in the final row.
+    demand = squared[:, :, :-1].sum((1, 2, 3)) / (p.shape[1] * requested[:, :-1].sum((1, 2))).clamp_min(1)
+    guard = squared[:, :, -1].sum((1, 2)) / (p.shape[1] * requested[:, -1].sum(1)).clamp_min(1)
+    return DecisionResponseLoss(single, paired, demand, guard, available, pair_available, weight, edge_available)
 
 
 def response_sites(observation, count, rng, *, compact=None, forbidden_supports=()):

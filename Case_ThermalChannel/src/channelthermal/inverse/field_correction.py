@@ -13,7 +13,7 @@ from .joint_service import _correct, _realize, _stage
 from .spatial_conditions import XY, row_levels
 
 
-def projected_draws(source, hard, scales, motions, *, paths=None, velocities=None, first_slot=0):
+def projected_draws(source, hard, scales, motions, *, paths=None, velocities=None, first_slot=0, tangent=False):
     """Expose the full joint displacement and FP64 analytic projection before correction."""
     count = len(source["members"])
     final = np.arange(SLOTS) < count
@@ -27,7 +27,12 @@ def projected_draws(source, hard, scales, motions, *, paths=None, velocities=Non
     for index, motion in enumerate(motions):
         z = np.zeros_like(reference)
         z[:count] = motion[:count]
-        z = (projector @ z.ravel()).reshape(z.shape)
+        projected = (projector @ z.ravel()).reshape(z.shape)
+        if tangent:
+            if not np.allclose(z, projected, rtol=0., atol=1.e-12):
+                raise ValueError("Supplied probe does not lie in the allowed tangent space")
+        else:
+            z = projected
         decoded = reference + scales * z
         values = project(source, final, active, decoded)
         initial = _stage(source, final, values, required, source["member_ids"])

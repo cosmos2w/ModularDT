@@ -13,6 +13,8 @@ from honf_inverse_core.assembly.field_conditional_replay import ReplayQuestion, 
 from honf_inverse_core.assembly.field_multi_request import MIN_PREFERENCE_VARIATION, read_request
 from honf_inverse_core.assembly.field_replay_allocation import StratifiedReplay, SupplementalReplay
 
+from honf_inverse_core.assembly.field_recipes import GROUPED_CONFIGURATIONS, INDIVIDUAL_PROGRESS_FLOW
+
 from .field_scale import THERMAL_SCALE_CLASSES
 
 
@@ -99,6 +101,24 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
                       monitor=False):
     """Use the historical guarded weak anchors and protected hard reversals on the declared sources."""
     sources = data.monitor if monitor else data.train_indices
+    grouped = getattr(data, "configuration", None) in GROUPED_CONFIGURATIONS
+    if grouped:
+        from honf_inverse_core.assembly.field_grouped_replay import GroupedReplay
+        from honf_inverse_core.assembly.field_pair_progress import PairProgress
+        from .joint_bank_teacher import owner
+
+        medians = json.loads(Path(records).with_suffix(".json").read_text())["medians"]
+        pair_reward = data.configuration != INDIVIDUAL_PROGRESS_FLOW
+        if not monitor:
+            technical = len(sources) < len(data.sources)
+            selected = frozenset(sources)
+            return GroupedReplay(
+                (row for row in _order_rows(records) if row["source"] in selected),
+                owner=lambda index: owner(data.sources[index]), pack=data.extra_packet,
+                medians=medians, pair_reward=pair_reward, count=16 * batches if technical else 1930,
+                progress_weight=data.progress_weight, batches=batches, seed=data.seed, device=device,
+                response=response, receiver_value_dim=receiver_value_dim,
+            )
     original = tuple(_bank_question(source, visit.pairs[0], "original") for source in sources
                      for _, visit in data.bank.preference_examples(source))
     options = packet_declarations = {}
@@ -140,7 +160,9 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
 
         slots = (*original, *(item.repeated for item in supplemental), *hard)
         feasibility = ReplayFeasibility(data.feasibility_weight, ThermalFieldFeasibility(binding), slots)
-    if getattr(data, 'progress_weight', None) is not None:
+    if grouped:
+        progress = PairProgress(data.progress_weight, original, medians, pair_reward=pair_reward)
+    elif getattr(data, 'progress_weight', None) is not None:
         from honf_inverse_core.assembly.field_physical_progress import ReplayPhysicalProgress
         from .field_progress import ThermalFiniteMotion
 

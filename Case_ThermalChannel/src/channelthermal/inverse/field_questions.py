@@ -37,10 +37,36 @@ def _supports():
     return historical, withheld
 
 
+@lru_cache(maxsize=1)
+def _reserved_squares():
+    return tuple(frozenset(cell_rectangle(*box)) for box in rectangle_reservations()[0] if box[2:] == (8, 8))
+
+
+def covers_held_redistribution(request):
+    """Exclude even a re-basing of all three 8-by-8 regional measurements.
+
+    Recovering the joint operator requires each of 192 temperature coordinates.
+    Conservatively exclude their entire footprint regardless of row rank or units.
+    """
+    sites = {term.site for row in request.hard.rows for term in row.terms if 4 in term.factors}
+    for preference in request.preferences:
+        if preference.factor == 4:
+            sites.update(preference.sites)
+    if len(sites) < 192:
+        return False
+    covered = [square for square in _reserved_squares() if square <= sites]
+    for i, first in enumerate(covered):
+        for j in range(i + 1, len(covered)):
+            second = covered[j]
+            if first.isdisjoint(second) and any((first | second).isdisjoint(last) for last in covered[j + 1:]):
+                return True
+    return False
+
+
 def thermal_training_allowed(request):
     """Preserve historical restrictions and exclude direct equivalents of new outer terms."""
     hard = request.hard
-    if not fitting_allowed(hard):
+    if not fitting_allowed(hard) or covers_held_redistribution(request):
         return False
     active = set()
     for row in hard.rows:

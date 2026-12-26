@@ -18,6 +18,7 @@ class RealizedMotions:
     actions: torch.Tensor
     physical: np.ndarray
     legal: np.ndarray
+    tangent: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class FiniteMotions:
     def buffer_bytes(self):
         arrays = (self.realized.physical, self.realized.legal, self.index, self.share,
                   self.lane, self.amplitude, self.repeated)
+        if self.realized.tangent is not None:
+            arrays += (self.realized.tangent,)
         return sum(array.nbytes for array in arrays) + self.realized.actions.untyped_storage().nbytes()
 
 
@@ -90,6 +93,7 @@ def finite_motions(source, motion_map):
         # its own axis. A compensated direction is credited by participation.
         absent = (magnitude == 0.) & (slot < 4 * len(free))
         share.reshape(len(share), -1)[slot[absent], free[slot[absent] // 4]] = 1.
-    return FiniteMotions(RealizedMotions(realized.actions[keep], realized.physical[keep], realized.legal[keep]),
+    tangent = None if realized.tangent is None else realized.tangent[keep]
+    return FiniteMotions(RealizedMotions(realized.actions[keep], realized.physical[keep], realized.legal[keep], tangent),
                          index, share.astype('f'), lane, np.broadcast_to(amplitudes, (len(directions), 4)).ravel(),
                          repeated)

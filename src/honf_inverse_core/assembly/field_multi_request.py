@@ -32,7 +32,12 @@ def read_request(record):
 
 
 def write_request(request):
-    return asdict(request)
+    record = asdict(request)
+    # Keep historical records byte-compatible when no extra support is requested.
+    for preference in record["preferences"]:
+        if not preference["mandatory"]:
+            del preference["mandatory"]
+    return record
 
 
 def hard_key(hard):
@@ -60,6 +65,8 @@ def preference_key(request, *, sign=1):
         total = fsum(importance) or 1.
         records.append((pref.factor, pref.sites, pref.projection, pref.specified_mean, round(pref.scale, 12),
                         tuple(np.round(importance / total, 12)), tuple(np.round(sign * pref.desired, 12))))
+        if pref.mandatory:
+            records[-1] += ("mandatory",)
     return tuple(records)
 
 

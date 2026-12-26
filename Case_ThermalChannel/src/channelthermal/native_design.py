@@ -100,6 +100,16 @@ def build_native_field_inputs(config: Mapping[str, Any], fluid_xy_source: np.nda
     return structure, thermal_input, fluid
 
 
+def native_material_coordinates(local_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the ordered local disk positions at source and model precision."""
+    if local_size < 2:
+        raise ValueError("Native material sampling needs at least two points per axis.")
+    axis = np.linspace(-1.0, 1.0, local_size, dtype=np.float64)
+    local_x, local_y = np.meshgrid(axis, axis)
+    disk = local_x * local_x + local_y * local_y <= 1.0
+    return np.stack((local_x[disk], local_y[disk]), axis=-1), _local_disk_query_points(disk)
+
+
 def build_native_design(config: Mapping[str, Any], case_id: str, *,
                         member_ids: Sequence[str] | None = None,
                         device: torch.device | str = "cpu") -> NativeThermalDesign:
@@ -132,10 +142,7 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
         owner[_disk_contains(xx, yy, cx, cy, radius)] = slot
     fluid_xy = np.stack((xx.ravel(), yy.ravel()), axis=-1)
 
-    axis = np.linspace(-1.0, 1.0, local_size, dtype=np.float64)
-    local_x, local_y = np.meshgrid(axis, axis)
-    disk = local_x * local_x + local_y * local_y <= 1.0
-    local_source = np.stack((local_x[disk], local_y[disk]), axis=-1)
+    local_source, local_query = native_material_coordinates(local_size)
     # Stored raw interface normals have FP32 precision before the reference
     # adapter reconstructs attached world coordinates.
     theta = np.linspace(0.0, 2.0 * np.pi, ntheta, endpoint=False, dtype=np.float64)
@@ -154,7 +161,7 @@ def build_native_design(config: Mapping[str, Any], case_id: str, *,
     structure = {key: tensor(array) for key, array in arrays.items()}
     return NativeThermalDesign(
         case_id=case_id, member_ids=ids, structure=structure, heat=tensor(thermal_input),
-        fluid_xy=tensor(fluid_xy.astype(np.float32)), local_query_points=tensor(_local_disk_query_points(disk)),
+        fluid_xy=tensor(fluid_xy.astype(np.float32)), local_query_points=tensor(local_query),
         module_id_grid=owner, fluid_xy_source=fluid_xy, surface_xy_source=surface,
         outside_xy_source=outside, material_xy_source=material,
         fluid_ids=tuple(f"grid:{j}:{i}" for j in range(ny) for i in range(nx)),

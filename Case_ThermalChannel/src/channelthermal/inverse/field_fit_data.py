@@ -17,7 +17,8 @@ from honf_inverse_core.assembly.field_flow_batch import PHYSICAL_RESPONSE
 from honf_inverse_core.assembly.field_physical_progress import PROGRESS_WEIGHT
 from honf_inverse_core.assembly.field_recipes import (
     CONTROLS, DONOR_CONTROL, GEOMETRIC_PROGRESS_FLOW, PHYSICAL_CONFIGURATIONS, PREDICTED_EFFECT_FLOW,
-    REASSIGNED_PROGRESS_FLOW, SHARED_FEATURE_FLOW, SIGNED, field_recipe,
+    REASSIGNED_PROGRESS_FLOW, SHARED_FEATURE_FLOW, SIGNED, field_recipe, GEOMETRY_USEFUL_PAIR_FLOW,
+    GROUPED_CONFIGURATIONS, SAME_SUPPORT_GEOMETRIC_RESPONSE,
 )
 from honf_inverse_core.assembly.field_visits import (
     QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise, visit_scale_uniforms,
@@ -199,10 +200,17 @@ class FieldTraining:
             from .field_response_data import MIXED
 
             self.frozen_encoder, self.frozen_decoder, metadata = load_finite_response(finite_response_checkpoint)
-            expected_treatment = {GEOMETRIC_PROGRESS_FLOW: GEOMETRIC_RESPONSE,
+            expected_treatment = {GEOMETRY_USEFUL_PAIR_FLOW: SAME_SUPPORT_GEOMETRIC_RESPONSE,
+                                  GEOMETRIC_PROGRESS_FLOW: GEOMETRIC_RESPONSE,
                                   REASSIGNED_PROGRESS_FLOW: REASSIGNED_RESPONSE}.get(configuration, ALIGNED_RESPONSE)
+            expected_name = f'{expected_treatment}__{MIXED}'
+            if configuration in GROUPED_CONFIGURATIONS:
+                if metadata['epoch'] != 600:
+                    raise ValueError('Grouped generator fitting requires the terminal epoch-600 response')
+                expected_name = ('Geometry_Decision_Contrast_Response' if configuration == GEOMETRY_USEFUL_PAIR_FLOW
+                                 else 'Decision_Contrast_Response')
             if (metadata['relation_treatment'] != expected_treatment or metadata['seed'] != seed
-                    or not metadata['physical_view'] or metadata['configuration'] != f'{expected_treatment}__{MIXED}'):
+                    or not metadata['physical_view'] or metadata['configuration'] != expected_name):
                 raise ValueError('The frozen response must match the selected physical relation path and seed')
             for key in ('coordinate_scales', 'field_mean', 'field_std'):
                 if not np.array_equal(metadata['normalization'][key], self.normalization[key]):
@@ -213,6 +221,19 @@ class FieldTraining:
         self.sources = authority.sources
         self.monitor = authority.monitor
         self.train_indices = self.monitor if technical else tuple(range(len(self.sources)))
+        if technical and configuration in GROUPED_CONFIGURATIONS:
+            from .field_replay import _order_rows
+
+            # The new teaching roster excludes diagnostic-only owners. Exercise
+            # both fidelities on actual training sources during qualification.
+            subset = {True: set(), False: set()}
+            for row in _order_rows(replay_records):
+                owners = subset[row["weak"]]
+                if len(owners) < 8:
+                    owners.add(row["source"])
+                if min(map(len, subset.values())) >= 8:
+                    break
+            self.train_indices = tuple(sorted(subset[True] | subset[False]))
         inventory = None if technical else _inventory_identity(self.bank_path, len(self.sources))
         self.capture = SpatialCapture(self.bank_path / "capture")
         if self.capture.teacher != authority.inventory["frozen_reader"]:
@@ -254,7 +275,8 @@ class FieldTraining:
         self.exposures = Path(run) / "metrics/exposures.bin"
         self.records = 0
         self.observations = {}
-        for key in sorted((self.sources[i]["capture_id"] for i in self.train_indices), key=self.capture.locations.__getitem__):
+        for key in sorted((self.sources[i]["capture_id"] for i in set(self.train_indices) | set(self.monitor)),
+                          key=self.capture.locations.__getitem__):
             obs = self.capture[key]
             self.observations[key] = obs, load_contrast(self.bank_path, key, obs)
             if receiver_values is not None:

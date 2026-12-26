@@ -1,5 +1,6 @@
 """Thermal FIT membership, exact action identities and response-only batches."""
 
+import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -7,26 +8,31 @@ from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
 
+import h5py
 import numpy as np
 import torch
 from scipy.spatial import cKDTree
 
+from honf_inverse_core.assembly.field_bank import FieldAlternative, FieldExampleJoin
 from honf_inverse_core.assembly.field_effect_batch import EffectSites, stack_effect_sites
 from honf_inverse_core.assembly.field_response_supervision import (
-    OPERATOR_TYPES, interleave_effect_ranges, response_sites, rotating_effect_actions,
+    DECISION_OPERATOR_TYPES, DECISION_SUPPORT_TYPES, OPERATOR_TYPES, interleave_effect_ranges, response_sites,
+    rotating_effect_actions,
 )
 
 from .field_bank import FieldBank
-from .field_bank_diagnostics import eligible_child
+from .field_bank_diagnostics import class_key, eligible_child
 from .field_effect_supervision import ThermalEffectSupervision
 from .field_flow import prepare_thermal_field, prepare_thermal_response_scene
 from .field_questions import OUTLET, _supports
 from .field_reader import load_contrast, load_projected_values
+from .field_response_measurements import NATIVE_NUMERICAL_FLOOR, ThermalDecisionMeasurements
+from .inventory_bank import read_rows
 from .inventory_encoding import SourceSnapshot
 from .inventory_geometry import separation
-from .inventory_solver import physical_identity
+from .inventory_solver import SCHEMA as NATIVE_SOLVE_SCHEMA, physical_identity
 from .joint_bank_teacher import owner
-from .spatial_conditions import XY
+from .spatial_conditions import XY, native_observations
 from .spatial_reader import SpatialCapture
 
 
@@ -112,6 +118,7 @@ class ResponseRunRecipe:
     rotate: bool = True
     functional: bool = True
     horizon: int = 600
+    decision_contrast: bool = False
 
 
 class ResponseBatch(NamedTuple):
@@ -123,6 +130,7 @@ class ResponseBatch(NamedTuple):
     operators: torch.Tensor
     margins: torch.Tensor | None
     channels: torch.Tensor
+    decision: tuple[torch.Tensor, ...] | None = None
 
 
 class _ResponseCatalog(NamedTuple):
@@ -196,10 +204,70 @@ MONITOR_EXPOSURE = np.dtype([
 ])
 
 
+class ThermalResponseLabels:
+    """Read added FIT observations by reference to their issued inputs and native archives."""
+
+    def __init__(self, manifest, bank, parents, withheld, measured, *, monitoring):
+        self.enabled = manifest is not None
+        self.records = defaultdict(list)
+        self.edges = set()
+        if manifest is None:
+            return
+        manifest = Path(manifest)
+        entry = json.loads(manifest.read_text())
+        role = "fit_monitor" if monitoring else "fit_training"
+        if entry["role"] != role:
+            raise ValueError(f"Expected {role} native Thermal response labels")
+        monitor_owners = {owner(bank.sources[index]) for index in bank.monitor}
+        for part in entry["archives"]:
+            archive = (manifest.parent / part["native"]).resolve(strict=True)
+            issued = (manifest.parent / part["issued"]).resolve(strict=True)
+            records = read_rows(issued)
+            with h5py.File(archive, "r") as physical:
+                if (physical.attrs.get("schema") != NATIVE_SOLVE_SCHEMA or "xy" not in physical
+                        or not np.allclose(physical["xy"][:].reshape(-1, 2), XY, atol=1.e-12, rtol=0.)):
+                    raise ValueError("Added response fields must share native Thermal coordinates and schema")
+                cases = physical["cases"]
+                for row in records:
+                    if not row["legal"]:
+                        continue
+                    source = row["source_index"]
+                    if source not in bank.indices:
+                        raise ValueError("Added response labels require an original FIT parent")
+                    parent = bank.sources[source]
+                    diagnostic = owner(parent) in monitor_owners
+                    if (diagnostic != monitoring or (monitoring and source not in bank.monitor)
+                            or row["source_id"] != parent["source_id"] or row["reynolds"] != parent["reynolds"]):
+                        raise ValueError("Added response labels disagree with the FIT owner allocation")
+                    layout = np.asarray(row["members"], dtype=float)
+                    identity = physical_identity(layout, row["reynolds"], unordered=True)
+                    ordered = physical_identity(layout, row["reynolds"])
+                    edge = _transition(parents[source], identity)
+                    if (identity != row["physical_id"] or parents[source] == identity or edge in withheld or edge in measured
+                            or edge in self.edges or not eligible_child(parent, layout, row["resource_law"])):
+                        raise ValueError("An added response transition duplicates, crosses a holdout or exceeds its permissions")
+                    self.edges.add(edge)
+                    if ordered not in cases:
+                        continue
+                    saved = cases[ordered]
+                    if saved.attrs["reynolds"] != parent["reynolds"] or not np.array_equal(saved["members"][:], layout):
+                        raise ValueError("Native addendum does not match its issued physical input")
+                    self.records[source].append((archive, ordered, identity, layout))
+
+    def alternatives(self, source, parent):
+        origin = np.asarray(parent["members"], dtype=float)
+        for archive, ordered, identity, layout in self.records[source]:
+            with h5py.File(archive, "r") as physical:
+                record = physical["cases"][ordered]
+                values, valid = native_observations(record["field"][:], record["module_id"][:], layout)
+            yield FieldAlternative(identity, values, valid, class_key(origin, layout)), layout
+
+
 class ThermalResponseData:
     """Read authorized labels and prepare one matched minibatch of finite physical changes."""
 
-    def __init__(self, *, bank, r9, normalization, response_values, recipe, run, technical=False):
+    def __init__(self, *, bank, r9, normalization, response_values, recipe, run, technical=False,
+                 fitted_labels=None, monitor_labels=None):
         self.run = Path(run)
         self.recipe = recipe
         self.normalization = normalization
@@ -219,7 +287,7 @@ class ThermalResponseData:
         calibration_edges = frozenset((a, b) for a, b in self.measured_edges
                                       if _transition(self.parent_ids[a], self.parent_ids[b]) in self.measured_selected)
         self.envelope = (_MeasuredErrorEnvelope(self.bank, calibration_edges, self.field_scale)
-                         if recipe.budget == MIXED and recipe.functional else None)
+                         if recipe.budget == MIXED and recipe.functional and not recipe.decision_contrast else None)
         self._prepared = lru_cache(maxsize=None)(self._prepared)
         self._catalog = lru_cache(maxsize=None)(self._catalog)
         self._compact_support = lru_cache(maxsize=None)(self._compact_support)
@@ -227,6 +295,21 @@ class ThermalResponseData:
         self._compact_permitted = np.ones(len(XY), dtype=bool)
         self._compact_permitted[list(OUTLET)] = False
         self._reserved = _supports()[1]
+        self.operator_types = DECISION_OPERATOR_TYPES if recipe.decision_contrast else OPERATOR_TYPES
+        self.decision_measurements = None
+        self.fitted_labels = self.monitor_labels = None
+        if recipe.decision_contrast:
+            self.decision_measurements = ThermalDecisionMeasurements(
+                self.bank, self._compact_support, self._compact_permitted, self._reserved, calibration_edges,
+                self.field_scale,
+            )
+            self.monitor_labels = ThermalResponseLabels(monitor_labels, self.bank, self.parent_ids, self.weak_held,
+                                                        measured_keys, monitoring=True)
+            self.fitted_labels = ThermalResponseLabels(fitted_labels, self.bank, self.parent_ids,
+                                                       self.weak_held | self.monitor_labels.edges, measured_keys,
+                                                       monitoring=False)
+        elif fitted_labels is not None or monitor_labels is not None:
+            raise ValueError("Added FIT observations require the decision-contrast response recipe")
         self.monitors = tuple(self.bank.monitor)
         self.train = tuple(self.bank.indices)
         if technical:
@@ -263,6 +346,20 @@ class ThermalResponseData:
             operator_types=list(OPERATOR_TYPES), exposure_columns=MONITOR_EXPOSURE.descr,
             operator_scale="Inherited FIT field standard deviation with normalized spatial weights",
         )
+        if self.decision_measurements is not None:
+            self.provider.update(
+                fitted_labels=str(fitted_labels) if fitted_labels is not None else None,
+                monitor_labels=str(monitor_labels) if monitor_labels is not None else None,
+                fitted_child_count=sum(map(len, self.fitted_labels.records.values())),
+                monitor_child_count=sum(map(len, self.monitor_labels.records.values())),
+                compact_footprints="64 global sites and up to 32 sites in each of two physical footprints with a rotating second footprint",
+                footprint_strata=list(DECISION_SUPPORT_TYPES), operator_types=list(self.operator_types),
+                operator_scale="Maximum of the 75th percentile of matched FIT projection amplitudes, geometry-owner frozen residual 90th percentile and native-grid floor",
+                calibration_source_ordinals=self.decision_measurements.calibration_parents,
+                calibration_measure="Same operator quadrature rule as training; six fixed footprints per stratum",
+                native_numerical_floor=NATIVE_NUMERICAL_FLOOR,
+                site_sampling="Weighted centers and systematic measure-proportional draws; exact inclusion min(1, draws * measure / mass) conditional on each footprint, or 1 when enumerated",
+            )
 
     def _prepared(self, source):
         record = self.bank.sources[source]
@@ -283,6 +380,12 @@ class ThermalResponseData:
         record = self.bank.sources[source]
         if fidelity == "measured":
             joined, layouts = self.bank._measured_bank(source, record)
+            if self.fitted_labels is not None:
+                extra = tuple(self.fitted_labels.alternatives(source, record)) + tuple(self.monitor_labels.alternatives(source, record))
+                if extra:
+                    options, native_layouts = zip(*extra, strict=True)
+                    joined = FieldExampleJoin(joined.observation, (*joined.alternatives, *options))
+                    layouts = np.concatenate((layouts, np.stack(native_layouts)))
         else:
             joined, layouts, _ = self.bank._weak_bank(source, record)
         origin = np.asarray(record["members"])
@@ -290,8 +393,8 @@ class ThermalResponseData:
         edges = tuple(_transition(self.parent_ids[source], identity) for identity in identifiers)
         non_hold = [index for index, alternative in enumerate(joined.alternatives) if not alternative.hold]
         held = tuple(index for index in non_hold if edges[index] in self.weak_held)
-        allowed = [index for index in non_hold if index not in held
-                   and (fidelity == "weak" or edges[index] in self.measured_selected)]
+        measured = self.measured_selected if self.fitted_labels is None else self.measured_selected | self.fitted_labels.edges
+        allowed = [index for index in non_hold if index not in held and (fidelity == "weak" or edges[index] in measured)]
         distances = {index: separation(origin, layouts[index]) for index in allowed}
         allowed.sort(key=lambda index: (distances[index]["spatial"], distances[index]["power_sq"], identifiers[index]))
         train = interleave_effect_ranges(allowed, CADENCE[fidelity])
@@ -307,6 +410,8 @@ class ThermalResponseData:
 
     def _sites(self, observation, source, fidelity, epoch, *, monitor=False):
         seed = 0 if monitor else self.recipe.seed
+        if self.decision_measurements is not None:
+            return self.decision_measurements.select(observation, source, epoch, seed=seed)
         rng = np.random.default_rng([seed, source, epoch, int(fidelity == "weak"), 0])
         if not self.recipe.functional and not monitor:
             return response_sites(observation, 128, rng)
@@ -340,6 +445,9 @@ class ThermalResponseData:
                                            seed=self.recipe.seed, parent_identity=self.parent_ids[source],
                                            fidelity=fidelity, rotate=self.recipe.rotate)
         if fidelity == "measured":
+            if self.monitor_labels is not None and self.monitor_labels.enabled:
+                return tuple(index for index in entry.monitor_only if _transition(self.parent_ids[source], entry.identities[index])
+                             in self.monitor_labels.edges)
             return tuple(sorted((*entry.train, *entry.held, *entry.monitor_only)))
         rng = np.random.default_rng([0, source, 601, 31])
         seen = tuple(rng.permutation(entry.train)[:4])
@@ -375,9 +483,10 @@ class ThermalResponseData:
         targets = np.zeros((parents, offered, queries, fields), dtype=np.float32)
         valid = np.zeros(targets.shape, dtype=bool)
         quadrature = np.zeros((parents, queries), dtype=np.float32)
-        operators = np.zeros((parents, len(OPERATOR_TYPES) if self.recipe.functional else 0, queries), dtype=np.float32)
+        operators = np.zeros((parents, len(self.operator_types) if self.recipe.functional else 0, queries), dtype=np.float32)
         margins = np.full((parents, len(pair_order), operators.shape[1], fields), np.nan, dtype=np.float32)
         channels = np.zeros((parents, fields), dtype=bool)
+        decision = []
         exposure = []
         records = zip(sources, scenes, catalogs, choices, selections, strict=True)
         for index, (source, scene, entry, chosen, selection) in enumerate(records):
@@ -396,16 +505,50 @@ class ThermalResponseData:
                 valid[index, :len(chosen), :count] = common
             else:
                 common = np.empty((0, count, fields), dtype=bool)
-            owner_min, available, calibrated = self._audit_batch_parent(
-                source, fidelity, entry, chosen, selection, common, margins[index], pair_order, monitor,
-            )
+            if self.decision_measurements is None:
+                owner_min, available, calibrated = self._audit_batch_parent(
+                    source, fidelity, entry, chosen, selection, common, margins[index], pair_order, monitor,
+                )
+            else:
+                weak = fidelity == "weak"
+                bands = self.decision_measurements.bands(selection, owner(self.bank.sources[source]),
+                                                         tuple(entry.owners[i] for i in chosen), channels[index], weak)
+                owner_min, available, calibrated = self._audit_decision_parent(
+                    fidelity, selection, common, pair_order, bands, monitor,
+                )
+                decision.append(bands[:5])
             if not monitor and source in self._monitor_set:
                 exposure.append(self._exposure(epoch, source, fidelity, chosen, selection, common,
                                                owner_min, available, calibrated))
         self._append_exposure(exposure)
         arrays = (actions, targets, valid, quadrature, operators, margins, channels)
         tensors = tuple(torch.as_tensor(array, device=device) for array in arrays)
-        return ResponseBatch(sites, *tensors[:5], tensors[5] if fidelity == "weak" else None, tensors[6])
+        decision_tensors = tuple(torch.as_tensor(np.asarray(values, dtype=bool if index == 0 else np.float32), device=device)
+                                 for index, values in enumerate(zip(*decision, strict=True))) if decision else None
+        return ResponseBatch(sites, *tensors[:5], tensors[5] if fidelity == "weak" else None, tensors[6], decision_tensors)
+
+    def _audit_decision_parent(self, fidelity, selection, common, pair_order, bands, monitor):
+        requested, _, _, widths, uncertainty, owner_counts = bands
+        counts = self.epoch_counts
+        support = selection.operators != 0.
+        available = requested[None] & ((~support[None, :, :, None]) | common[:, None]).all(2)
+        observed_pairs = [available[first] & available[second] for first, second in pair_order if second < len(common)]
+        pair = sum(observed_pairs, start=np.zeros_like(requested, dtype=int))
+        calibrated = pair * (np.isfinite(uncertainty) if fidelity == "weak" else True)
+        if not monitor:
+            counts[f"{fidelity}_actions"] += len(common)
+            counts[f"{fidelity}_nonempty"] += bool(len(common))
+            counts[f"{fidelity}_pairs"] += len(observed_pairs)
+            counts[f"{fidelity}_quadrature_sites"] += int(np.count_nonzero(selection.quadrature))
+            counts[f"{fidelity}_functional_available"] += int(pair.sum())
+            counts[f"{fidelity}_functional_calibrated"] += int(calibrated.sum())
+            counts[f"{fidelity}_single_projection_sites"] += int(available.sum())
+            counts[f"{fidelity}_edge_available"] += int((available & np.isfinite(widths)[None]).sum())
+            for index, name in enumerate(self.operator_types):
+                counts[f"{fidelity}_{name}_available"] += int(pair[index].sum())
+                counts[f"{fidelity}_{name}_calibrated"] += int(calibrated[index].sum())
+        minimum = int(owner_counts[pair > 0].min()) if pair.any() else None
+        return minimum, int(pair.sum()), int(calibrated.sum())
 
     def _audit_batch_parent(self, source, fidelity, entry, chosen, selection, common, margins, pair_order, monitor):
         counts = self.epoch_counts

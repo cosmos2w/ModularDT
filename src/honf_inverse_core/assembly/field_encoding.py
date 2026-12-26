@@ -11,7 +11,8 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 from .field_recipes import (
-    LEGACY as CONFIGURATIONS, DERIVATIVE, GEOMETRY, LIMITED, ORGANIZED, REASSIGNED, public_treatment,
+    LEGACY as CONFIGURATIONS, DERIVATIVE, GEOMETRY, LIMITED, ORGANIZED, REASSIGNED, SAME_SUPPORT_GEOMETRIC_RESPONSE,
+    public_treatment,
 )
 from .spatial_conditions import SpatialCondition, coefficients
 
@@ -19,7 +20,7 @@ from .spatial_conditions import SpatialCondition, coefficients
 ALIGNED_RESPONSE = "Aligned_Receiver_Response"
 GEOMETRIC_RESPONSE = "Geometric_Receiver_Response"
 REASSIGNED_RESPONSE = "Reassigned_Receiver_Response"
-RESPONSE_TREATMENTS = (ALIGNED_RESPONSE, GEOMETRIC_RESPONSE, REASSIGNED_RESPONSE)
+RESPONSE_TREATMENTS = (ALIGNED_RESPONSE, GEOMETRIC_RESPONSE, REASSIGNED_RESPONSE, SAME_SUPPORT_GEOMETRIC_RESPONSE)
 
 
 def _readonly(value, dtype=None):
@@ -30,7 +31,7 @@ def _readonly(value, dtype=None):
 
 @dataclass(frozen=True, slots=True)
 class FieldObservation:
-    """Physical values and comparable support in scene-local observation order."""
+    """Physical values and support, with local coordinates for attached rows."""
 
     values: np.ndarray
     valid: np.ndarray
@@ -39,6 +40,8 @@ class FieldObservation:
     site_ids: tuple | None = None
     frame: str = ""
     scenario: object = None
+    attachment_ids: tuple | None = None
+    local_positions: np.ndarray | None = None
 
     def __post_init__(self):
         values = np.asarray(self.values)
@@ -54,6 +57,16 @@ class FieldObservation:
         site_ids = tuple(range(len(values))) if self.site_ids is None else tuple(self.site_ids)
         if len(site_ids) != len(values) or len(set(site_ids)) != len(site_ids):
             raise ValueError("Each physical observation needs a distinct stable site ID")
+        if self.attachment_ids is not None or self.local_positions is not None:
+            if self.attachment_ids is None or self.local_positions is None:
+                raise ValueError("Attached observations need both owner IDs and local coordinates")
+            attachment_ids = tuple(self.attachment_ids)
+            local = np.asarray(self.local_positions, dtype=float)
+            if (len(attachment_ids) != len(values) or local.ndim != 2 or len(local) != len(values)
+                    or not local.shape[1] or not np.isfinite(local).all()):
+                raise ValueError("Attached coordinates must align with every observation row")
+            object.__setattr__(self, "attachment_ids", attachment_ids)
+            object.__setattr__(self, "local_positions", _readonly(local))
         object.__setattr__(self, "values", _readonly(np.where(valid, values, 0.)))
         object.__setattr__(self, "valid", _readonly(valid))
         object.__setattr__(self, "positions", _readonly(positions))
@@ -72,6 +85,7 @@ class FieldPreference:
     scale: float = 1.
     projection: str = "demeaned"
     specified_mean: bool = False
+    mandatory: bool = False
 
     def __post_init__(self):
         sites = tuple(int(site) for site in self.sites)
@@ -329,6 +343,7 @@ class PreparedFieldScene:
         self.context = np.r_[context, (weights * self.standard).sum(0), (weights * self.standard ** 2).sum(0),
                              available_measure / total].astype("f")
         path_treatment = {ALIGNED_RESPONSE: ORGANIZED, GEOMETRIC_RESPONSE: ORGANIZED,
+                          SAME_SUPPORT_GEOMETRIC_RESPONSE: ORGANIZED,
                           REASSIGNED_RESPONSE: REASSIGNED}.get(treatment, treatment)
         resolved = _source_paths(scene, self.position, self.member_positions, self.receivers,
                                  self.free, owner_classes, path_treatment, key)
@@ -344,6 +359,8 @@ class PreparedFieldScene:
         if measure.shape != (len(receivers),) or not np.isfinite(measure).all() or (measure < 0).any():
             raise ValueError("Expected nonnegative receiver measures in receiver order")
         self.receiving = np.column_stack((self.receivers, np.arcsinh(measure / max(measure.sum(), 1e-20)))).astype("f")
+        if treatment == SAME_SUPPORT_GEOMETRIC_RESPONSE:
+            self._reweight_native_paths(scene.geometry_length, owner_classes)
         if treatment == GEOMETRIC_RESPONSE:
             _, roles = np.unique(owner_classes, axis=0, return_inverse=True)
             owner_roles = np.eye(int(roles.max()) + 1, dtype=np.float32)[roles]
@@ -362,14 +379,8 @@ class PreparedFieldScene:
             self._prepare_geometry(scene.geometry_length)
 
     def _prepare_geometry(self, length):
-        addresses = cKDTree(self.receivers)
         donor_tree = cKDTree(self.environment) if len(self.environment) else None
-        if length is None:
-            separation = addresses.query(self.receivers, k=2)[0][:, 1]
-            usable = separation[np.isfinite(separation) & (separation > 0)]
-            length = np.median(usable) if len(usable) else 1.
-        if not np.isfinite(length) or length <= 0:
-            raise ValueError("Expected a positive spatial range for geometry-only paths")
+        length = self._geometry_length(length)
         count = min(4, len(self.receivers))
         # Sort physical positions to settle equal distances independently of slot order.
         order = np.lexsort(self.receivers.T[::-1])
@@ -384,6 +395,38 @@ class PreparedFieldScene:
                 probability = self.geometric_members[:, group]
                 self.geometric_members[:, group] = (probability / probability.sum(1, keepdims=True)
                                                      * self.geometric_role_mass[:, role, None])
+
+    def _geometry_length(self, length):
+        if length is None:
+            separation = cKDTree(self.receivers).query(self.receivers, k=2)[0][:, 1]
+            usable = separation[np.isfinite(separation) & (separation > 0)]
+            length = np.median(usable) if len(usable) else 1.
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("Expected a positive spatial range for geometry-only paths")
+        return length
+
+    def _reweight_native_paths(self, length, owner_classes):
+        """Redistribute native site/role mass using distances on the same nonzero tuples."""
+        length = self._geometry_length(length)
+        donors = np.concatenate((self.member_positions, self.environment)).astype(np.float64)
+        _, member_roles = np.unique(owner_classes, axis=0, return_inverse=True)
+        environment_role = int(member_roles.max()) + 1
+        roles = np.r_[member_roles, np.full(len(self.environment), environment_role)]
+        site = np.repeat(np.arange(self.paths.shape[0]), np.diff(self.paths.indptr))
+        receiver, donor = np.divmod(self.paths.indices, len(donors))
+        group = site * (environment_role + 1) + roles[donor]
+        receivers = self.receivers[receiver].astype(np.float64)
+        distance = ((self.position[site] - receivers) ** 2 + (receivers - donors[donor]) ** 2).sum(1)
+        minimum = np.full(len(self.position) * (environment_role + 1), np.inf)
+        np.minimum.at(minimum, group, distance)
+        kernel = np.exp(-.5 * (distance - minimum[group]) / length ** 2)
+        native_mass = np.bincount(group, weights=self.paths.data)
+        kernel_mass = np.bincount(group, weights=kernel)
+        replacement = (kernel / kernel_mass[group]) * native_mass[group]
+        # The Gaussian is positive on every original tuple. Preserve that support
+        # when a very small coefficient cannot be represented in the reader's dtype.
+        smallest = np.nextafter(np.float32(0), np.float32(1))
+        self.paths.data[:] = np.maximum(replacement, smallest)
 
     def _geometry_edges(self, sites):
         index, probability = (item[sites] for item in self.geometric_receivers)
@@ -525,7 +568,10 @@ class PreparedFieldScene:
         desired = np.asarray(pref.desired) / pref.scale
         if pref.projection == "demeaned" and not pref.specified_mean and unsigned.sum() > 0:
             desired = desired - (unsigned @ desired) / unsigned.sum()
-        features = _row_features(available=bool((live & (weights > 0)).any()), preference=True,
+        available = bool((live & (weights > 0)).any())
+        if pref.mandatory and not live[weights > 0].all():
+            available = False
+        features = _row_features(available=available, preference=True,
                                  projection=pref.projection, specified_mean=pref.specified_mean,
                                  supported_mass=float(weights[live].sum()))
         factor = np.full(len(sites), pref.factor)
@@ -610,7 +656,8 @@ def _row_features(low=0., high=0., has_low=False, has_high=False, low_closed=Fal
 
 
 def prepare_field_scene(scene, treatment=ORGANIZED, *, key=""):
-    return PreparedFieldScene(scene, public_treatment(treatment), key)
+    resolved = treatment if treatment == SAME_SUPPORT_GEOMETRIC_RESPONSE else public_treatment(treatment)
+    return PreparedFieldScene(scene, resolved, key)
 
 
 def prepare_response_scene(scene, treatment=ALIGNED_RESPONSE, *, key=""):
