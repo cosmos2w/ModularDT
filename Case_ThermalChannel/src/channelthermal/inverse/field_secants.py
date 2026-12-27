@@ -17,8 +17,10 @@ class SecantCompetition(ThermalCompetition):
         source = scene.snapshot.source
         if kind == 'flow':
             return self.service.draw(scene, request, REQUESTED, seed, slots)
+        if kind == 'zero':
+            return [dict(normalized_proposal=np.zeros_like(source['members'], dtype=float).tolist()) for _ in slots]
         if kind != 'gaussian':
-            raise ValueError("Expected a flow or Gaussian prior")
+            raise ValueError("Expected a flow, Gaussian or zero prior")
         scales = self.service.generator.normalization['coordinate_scales']
         noise = matched_inputs(source, seed, len(slots), slots[0], self.service.device)[1]
         return projected_draws(source, request.hard, scales, noise.cpu().numpy(), first_slot=slots[0])

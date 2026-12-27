@@ -41,6 +41,18 @@ class FiniteMotions:
         return sum(array.nbytes for array in arrays) + self.realized.actions.untyped_storage().nbytes()
 
 
+def prescribed_joint_directions(source):
+    """The two historical random joint directions in the free chart."""
+    owners, axes = source.free.shape
+    group = np.array([
+        [np.random.default_rng([20261224, ordinal, crc32(str(member).encode())]).standard_normal(axes)
+         for member in source.member_ids]
+        for ordinal in range(2)
+    ]).reshape(2, owners * axes) @ source.projector
+    norm = np.linalg.norm(group, axis=1, keepdims=True)
+    return group / np.maximum(norm, 1.e-14)
+
+
 def finite_motions(source, motion_map):
     """Return four probes per free axis and eight coordinated probes."""
     owners, axes = source.free.shape
@@ -51,13 +63,7 @@ def finite_motions(source, motion_map):
     if source.rank:
         # Normalize the projected directions so ordering and the number of
         # locked coordinates do not change their amplitude in the free chart.
-        group = np.array([
-            [np.random.default_rng([20261224, ordinal, crc32(str(member).encode())]).standard_normal(axes)
-             for member in source.member_ids]
-            for ordinal in range(2)
-        ]).reshape(2, owners * axes) @ source.projector
-        norm = np.linalg.norm(group, axis=1, keepdims=True)
-        directions = np.concatenate((directions, group / np.maximum(norm, 1.e-14)))
+        directions = np.concatenate((directions, prescribed_joint_directions(source)))
     amplitudes = np.asarray(PROBE_AMPLITUDES)
     chart = (directions[:, None] * amplitudes[None, :, None]).reshape(-1, owners, axes)
     realized = motion_map.realize(torch.from_numpy(chart))

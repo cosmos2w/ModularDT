@@ -58,7 +58,7 @@ class ThermalVerification:
         self.work["forecast_queries"] += (len(layouts) + 1) * len(sites)
         return forecast_change(source, self.guidance, layouts, sites)
 
-    def screen(self, parent, request, motions):
+    def screen(self, parent, request, motions, *, forecasts=None):
         self.work["screen_batches"] += 1
         positions = [i for i, motion in enumerate(motions) if motion["initial"]["members"] is not None]
         features = [None] * len(motions)
@@ -68,7 +68,18 @@ class ThermalVerification:
         sites = list(request.hard.required_sites)
         observation = parent.observation
         baseline = observation.values[np.ix_(sites, FACTORS)]
-        changes = self._forecast(parent.state, layouts, sites)
+        if forecasts is None:
+            changes = self._forecast(parent.state, layouts, sites)
+        else:
+            # Reuse only this batch's finite checks about this same parent.
+            # A shortened motion has a different physical key.
+            keys = [np.asarray(layout, dtype=float).tobytes() for layout in layouts]
+            missing = {key: layout for key, layout in zip(keys, layouts, strict=True) if key not in forecasts}
+            if missing:
+                extra = self._forecast(parent.state, list(missing.values()), sites)
+                forecasts.update(zip(missing, extra, strict=True))
+            self.work['screen_reused'] = self.work.get('screen_reused', 0) + len(keys) - len(missing)
+            changes = [forecasts[key] for key in keys]
         for index, layout, delta in zip(positions, layouts, changes, strict=True):
             motion = motions[index]
             candidate = _updated(observation, sites, baseline + delta)

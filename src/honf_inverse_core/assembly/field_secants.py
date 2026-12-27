@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .field_interval import fit_response, midpoint_offsets
+
 
 def conditional_offsets(actions, effects, bounds, anchors, priors, *, radius=.5):
     """Move each prior toward the requested bands using the shared finite response.
@@ -22,18 +24,6 @@ def conditional_offsets(actions, effects, bounds, anchors, priors, *, radius=.5)
         raise ValueError("Inconsistent finite actions, row intervals or continuous priors")
     if not len(indices) or not y.shape[1]:
         return np.zeros_like(noise)
-    # Give short and large probes comparable leverage. The ridge keeps
-    # prohibited and unobserved directions out of the inferred response.
-    weight = 1. / np.maximum(np.square(x).sum(1), .25 ** 2)
-    cross = x.T * weight
-    response = np.linalg.solve(cross @ x + .01 * np.eye(x.shape[1]), cross @ y)
-    low, high = limits.T
-    target = np.clip(y[indices], low, high)
-    both = np.isfinite(low) & np.isfinite(high)
-    target[:, both] = (low[both] + high[both]) / 2
-    residual = target - y[indices] - noise @ response
-    # Penalize departures from the prior in directions that have little
-    # predicted influence. This solve has one coordinate per physical row.
-    system = response.T @ response + .01 * np.eye(y.shape[1])
-    offsets = noise + np.linalg.solve(system, residual.T).T @ response.T
+    response = fit_response(x, y)
+    offsets = midpoint_offsets(response, y[indices], limits, noise)
     return offsets * (radius / np.maximum(radius, np.linalg.norm(offsets, axis=1, keepdims=True)))
