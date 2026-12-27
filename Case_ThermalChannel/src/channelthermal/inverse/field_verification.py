@@ -80,7 +80,8 @@ class ThermalVerification:
                     scale, motion["initial"]["legal"], motion.get("novelty", 0.),
                 ).tolist()
         eligible = [i for i in positions if features[i] is not None]
-        order = screen_order([features[i] for i in eligible], self.recipe.get("ridge"))
+        order = screen_order([features[i] for i in eligible], self.recipe.get("ridge"),
+                             guard_first=self.recipe.get("guard_first", False))
         return [eligible[i] for i in order], features
 
     def verify(self, goal, root_read, child_read):

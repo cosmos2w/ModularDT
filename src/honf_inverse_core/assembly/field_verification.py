@@ -32,11 +32,15 @@ def screen_features(worst, guard_deficits, prior, scale, legal, novelty):
     return features
 
 
-def screen_order(features, ridge=None):
+def screen_order(features, ridge=None, *, guard_first=False):
     """Preserve input order on ties. Empty proposal positions are excluded by the caller."""
     if not len(features):
         return np.empty(0, dtype=int)
     values = np.asarray(features, dtype=float)
+    if guard_first:
+        if ridge is not None:
+            raise ValueError("Guard priority and learned ordering are separate screening rules")
+        return np.lexsort((values[:, 0], values[:, 1]))
     if ridge is None:
         return np.lexsort((values[:, 1], values[:, 0]))
     standardized = (values - ridge["center"]) / ridge["scale"]

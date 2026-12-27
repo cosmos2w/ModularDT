@@ -47,7 +47,7 @@ class ThermalCompetition:
         return parent.read.identity, repr(write_request(request))
 
     @torch.no_grad()
-    def probes(self, scene, request, count, *, previous=None):
+    def _table(self, scene, request):
         generator = self.service.generator
         model = generator.model
         source = scene.snapshot.source
@@ -64,6 +64,15 @@ class ThermalCompetition:
         table = model.probe_reader.candidate_table(
             model.response, model.frozen_decoder, packet,
             forecast=forecast if self.ordering == 'potential' else None)
+        return packet, table
+
+    def probes(self, scene, request, count, *, previous=None):
+        _, table = self._table(scene, request)
+        return self._select_probes(scene, request, table, count, previous)
+
+    def _select_probes(self, scene, request, table, count, previous):
+        source = scene.snapshot.source
+        generator = self.service.generator
         indices = self.history.untried(previous, table.order, count)
         probes = table.motions.realized
         draws = projected_draws(source, request.hard, generator.normalization['coordinate_scales'],
@@ -115,6 +124,10 @@ class ThermalCompetition:
                 raw.extend(dict(item, origin='generated') for item in draws)
             elif kind != 'direct':
                 raise ValueError("Expected direct, blind, perturbed or guided proposals")
+        return self._screen(parent, request, slots, raw, report, scales)
+
+    def _screen(self, parent, request, slots, raw, report, scales):
+        source = parent.state
         pool, candidates = [], []
         for i, draw in enumerate(raw):
             trial, attempts = shorten(source, request, scales, draw)
