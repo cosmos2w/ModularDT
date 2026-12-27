@@ -17,6 +17,14 @@ class FeedbackSnapshot:
     state: object
     read: FieldStateRead
     score: FieldGoalScore
+    public_score: FieldGoalScore | None = None
+    expected_progress: float | None = None
+
+    @property
+    def rank(self):
+        if self.expected_progress is None:
+            return self.score.rank
+        return -self.expected_progress, max(self.score.deficits, default=0.)
 
     @property
     def observation(self):
@@ -75,7 +83,7 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
                        random_keys=None, initial_read=None, correct=None, online_rank=None, repeat_initial=False,
                        fixed_prefix=False, on_charge=None, compile_request=remaining_field_request,
                        evaluate=evaluate_field_goal, sample_batch=None, correct_batch=None,
-                       on_round_start=None, on_round=None):
+                       on_round_start=None, on_round=None, verify=None):
     """Observe an immutable start and charge each proposal before executing it.
 
     The adapter returns immutable states and identities that include their fixed
@@ -87,6 +95,10 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
     A reused read must have the exact realized identity. Every scored layout is
     compared with the initial read. Alternate online ranking can choose the next
     parent while the protected incumbent retains the original score ordering.
+
+    An optional verifier receives both reads before eligibility. Its point
+    decision governs guard survival and its expected progress orders all
+    eligible choices including hold. Compilation always uses public fields.
 
     A batched sampler can receive all keys for a round at once, after every slot
     has been charged. Its optional batch corrector receives those motions with
@@ -120,6 +132,14 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
     initial = FeedbackSnapshot(start, original, evaluate(goal, original_fields, original_fields))
     if not initial.score.available:
         raise FieldSupportUnavailable("The starting observation lacks mandatory field support")
+    def verified(state, candidate, public):
+        if verify is None or not public.available:
+            return FeedbackSnapshot(state, candidate, public)
+        score, expected = verify(goal, original, candidate)
+        return FeedbackSnapshot(state, candidate, score, public, expected)
+
+    if verify is not None:
+        initial = verified(start, original, initial.score)
     registry = {initial_id: (initial, None)}
     parent = incumbent = initial
     best_edit = None
@@ -184,8 +204,8 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
                     try:
                         candidate = read(realized.state, candidate_id, slot)
                         score = evaluate(goal, original_fields, candidate.scene.observation)
-                        result = FeedbackSnapshot(realized.state, candidate, score)
-                        registry[candidate_id] = (result, None if score.available else 'missing mandatory support')
+                        result = verified(realized.state, candidate, score)
+                        registry[candidate_id] = (result, None if result.score.available else 'missing mandatory support')
                     except FieldSupportUnavailable as error:
                         registry[candidate_id] = (None, str(error))
                 snapshot, failure = registry[candidate_id]
@@ -193,16 +213,16 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
         eligible = [item.snapshot for item in batch if item.snapshot is not None
                     and item.snapshot.read.identity != initial_id and item.snapshot.score.available
                     and item.snapshot.score.guards_preserved]
-        round_edit = min(eligible, key=lambda item: item.score.rank, default=None)
+        round_edit = min(eligible, key=lambda item: item.rank, default=None)
         if round_edit is not None:
-            if best_edit is None or round_edit.score.rank < best_edit.score.rank:
+            if best_edit is None or round_edit.rank < best_edit.rank:
                 best_edit = round_edit
-            if round_edit.score.rank < incumbent.score.rank:
+            if round_edit.rank < incumbent.rank:
                 incumbent = round_edit
         next_parent = parent
         if not repeat_initial:
             pool = [parent, incumbent, *eligible]
-            key = (lambda item: item.score.rank) if online_rank is None else (lambda item: online_rank(initial, item))
+            key = (lambda item: item.rank) if online_rank is None else (lambda item: online_rank(initial, item))
             next_parent = min(pool, key=key)
         round_result = FeedbackRound(parent, request, tuple(batch), next_parent, incumbent, best_edit, request_failure)
         rounds.append(round_result)

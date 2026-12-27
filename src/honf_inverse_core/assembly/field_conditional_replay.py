@@ -57,13 +57,16 @@ class ReplayQuestion:
     category: str = ""
     fallback: bool = False
     direct_patterns: bool = False
+    slot_source: int | None = None
 
     @property
     def slot_key(self):
         # Allocation arms match supplemental noise by anchor. The concentrated
         # lesson can teach several of its questions during one owner visit.
         key = self.pair.request_indices if self.slot == "concentrated" else self.anchor
-        return (int(self.source), REPLAY_SLOTS.index(self.slot), int(self.pair.weak), *sorted(map(int, key)))
+        # An owner queue can rotate between equivalent starting views at the same slot.
+        source = self.source if self.slot_source is None else self.slot_source
+        return (int(source), REPLAY_SLOTS.index(self.slot), int(self.pair.weak), *sorted(map(int, key)))
 
     @property
     def question_key(self):
@@ -90,9 +93,10 @@ class ReplayBatch:
     question_visits: tuple[int, ...]
 
 
-def replay_values(model, replay, *, context=None, return_work=False):
+def replay_values(model, replay, *, context=None, return_work=False, nearest=None):
     """Return both private flow losses per question, before confidence or allocation weights."""
-    return replay_loss_values(model, replay.batch, replay.uniforms, replay.times, context=context, return_work=return_work)
+    return replay_loss_values(model, replay.batch, replay.uniforms, replay.times, context=context, return_work=return_work,
+                              nearest=nearest)
 
 
 def _member_address(identity):

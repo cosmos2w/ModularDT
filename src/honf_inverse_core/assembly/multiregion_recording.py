@@ -62,7 +62,8 @@ def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=Fals
     directory = run / "plots/training"
     directory.mkdir(parents=True, exist_ok=True)
     terms = definitions["loss_terms"]
-    rows = (len(terms) + 3) // 2
+    motion_choice = any(t['name'] == 'probe_cross_entropy' for t in terms)
+    rows = (len(terms) + 3 + int(motion_choice)) // 2
 
     def render(history, held, suffix=""):
         monitor = [record for record in held if record["partition"] == "monitoring"]
@@ -74,12 +75,21 @@ def plot_and_link(run, definitions, *, title, stop_reason=None, exposed_fit=Fals
         validation_series = (fixed_train, dev) if exposed_fit else (dev,)
         validation_title = "Exposed FIT validation total" if exposed_fit else "Development monitor total"
         panels = [("TRAIN total", "total", train_series), (validation_title, "total", validation_series)]
+        if motion_choice:
+            panels[0] = ("TRAIN sum across successive updates", "total", train_series)
+            panels[1] = ("Fixed FIT total over available terms", "total", validation_series)
         for term in terms:
             key = term["name"]
             panel_title = key.replace("_", " ").capitalize()
             if term["weight"] != 1:
                 panel_title = f"{panel_title} (weight {term['weight']:g})"
-            panels.append((panel_title, key, (sampled, dev, fixed_train)))
+            series = (sampled, dev, fixed_train)
+            if motion_choice and key in ('raw_contrast', 'corrected_value'):
+                series = (sampled,)
+                panel_title += " · FIT monitor unavailable"
+            panels.append((panel_title, key, series))
+        if motion_choice:
+            panels.append(("TRAIN gradient norm before clipping", "gradient_norm", train_series))
 
         figure = Figure(figsize=(10, 2.65 * rows))
         figure.suptitle(title)

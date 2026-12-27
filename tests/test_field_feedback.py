@@ -151,3 +151,34 @@ def test_batched_feedback_records_an_unsupported_prefix_at_the_accepted_parent()
     assert [item.parent.state for item in rounds] == [.75, .75, .75]
     assert all('mandatory site' in attempt.failure for row in rounds[1:] for attempt in row.attempts)
     assert charges[-4:] == [('proposal', slot, '0.75') for slot in range(2, 6)]
+
+
+def test_verification_precedes_eligibility_and_preserves_public_parent():
+    goal = FieldRequest(compile_rows((
+        SpatialRow((SpatialTerm(0, (0,), 1.),), 'target', 1., 1.9, 2.1),
+        SpatialRow((SpatialTerm(1, (0,), 1.),), 'guard', 1., -.1, 1.5, role='guard'),
+    )))
+    verified, parents = [], []
+
+    def verify(aim, root, child):
+        verified.append(child.identity)
+        change = float(child.identity)
+        corrected = observation(change)
+        values = corrected.values.copy()
+        values[1, 0] = 3. + (2. if change == .5 else 0.)
+        corrected = replace(corrected, values=values)
+        return evaluate_field_goal(aim, root.scene.observation, corrected), change / 2
+
+    def sample(parent, request, keys):
+        parents.append((parent.state, parent.observation.values[1, 0]))
+        return keys
+
+    result = run_field_feedback(
+        0., goal, identify=str, observe=lambda s: FieldStateRead(str(s), ObservedScene(observation(s))),
+        realize=lambda parent, request, action: FieldRealization(action), sample_batch=sample, verify=verify,
+        budget=4, random_keys=(.5, 1., .5, 0.), fixed_prefix=True)
+    assert verified == ['0.0', '0.5', '1.0']
+    assert parents == [(0., 3.), (1., 5.)]
+    assert result.incumbent.state == 1. and result.incumbent.score.guards_preserved
+    assert not result.incumbent.public_score.guards_preserved
+    assert not result.rounds[0].attempts[0].snapshot.score.guards_preserved

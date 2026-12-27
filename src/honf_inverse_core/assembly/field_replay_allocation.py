@@ -66,6 +66,7 @@ class ReplayEvaluation:
     feasibility: FeasibilityEvaluation | None = None
     scale: ScaleReplayEvaluation | None = None
     progress: ProgressEvaluation | None = None
+    choice: tuple | None = None
 
 
 class StratifiedReplay:
@@ -180,10 +181,16 @@ class StratifiedReplay:
             slots = rollout.selection(epoch, monitor=monitor)
             selected = [i for i, question in enumerate(active) if question.slot_key in slots]
         scaled = self.scale_labels is not None
-        context = model.encode(sample.batch.conditions) if selected or scaled else None
-        values = replay_values(model, sample, context=context, return_work=scaled)
+        choice = nearest = None
+        choosing = hasattr(self, 'prepare_choice')
+        context = model.encode(sample.batch.conditions) if selected or scaled or choosing else None
+        if choosing:
+            context, nearest, terms, counts = self.prepare_choice(model, sample, context)
+        values = replay_values(model, sample, context=context, return_work=scaled, nearest=nearest)
         flow, velocity = values[:2]
         weights = flow.new_tensor(factors) * sample.batch.weight
+        if choosing:
+            choice = tuple((weights * term).sum() for term in terms), counts
         exposure = np.empty(0, dtype=REPLAY_EXPOSURE) if monitor else exposure_rows(sample, epoch)
         endpoint = (self.feasibility.evaluate(model, context, sample, selected, sampler=self.sampler, monitor=monitor)
                     if selected and self.feasibility is not None else None)
@@ -191,4 +198,4 @@ class StratifiedReplay:
                                            epoch=epoch) if selected and self.progress is not None else None)
         scale = replay_scale_loss(model, context, sample.batch, weights, values[2]) if scaled else None
         return ReplayEvaluation(((weights * flow).sum(), (weights * velocity).sum()), scheduled, exposure, stats,
-                                endpoint, scale, progress)
+                                endpoint, scale, progress, choice)

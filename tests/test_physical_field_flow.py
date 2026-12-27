@@ -260,3 +260,19 @@ def test_direct_ranking_uses_sampler_probes_and_respects_missing_support(physica
         missing.site_support = lambda actions, sites: np.zeros((len(actions.actions), len(sites)), bool)
         _, order, _ = reader.rank_probes(encoder, decoder, replace(packet, motion_map=missing))
         assert not len(order)
+
+
+def test_choice_slots_preserve_realized_identity_and_mask_duplicates(physical_scene):
+    packet = replace(physical_scene.pack(request()), motion_map=FixtureMotion(physical_scene))
+    sites = stack_effect_sites([physical_scene], [np.arange(3)], physical=True)
+    encoder = FiniteEffectEncoder.from_sites(sites, width=8).eval()
+    decoder = FiniteEffectDecoder(8, 2).eval()
+    reader = FiniteProbeReader(compact=True)
+    table = reader.candidate_table(encoder, decoder, packet)
+    _, _, _, actions, valid = reader.read(encoder, decoder, [packet], owners=2, rows=len(packet.rows),
+                                         device='cpu', include_actions=True)
+    assert valid.sum().item() == len(table.order)
+    assert table.motions.repeated.any()
+    assert not valid[0, table.motions.repeated].any()
+    torch.testing.assert_close(actions[0, valid[0]], table.motions.realized.actions.float())
+    assert reader.last_work['finite_probe_action_site_pairs'] == 0

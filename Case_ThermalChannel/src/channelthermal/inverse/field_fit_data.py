@@ -18,7 +18,7 @@ from honf_inverse_core.assembly.field_physical_progress import PROGRESS_WEIGHT
 from honf_inverse_core.assembly.field_recipes import (
     CONTROLS, DONOR_CONTROL, GEOMETRIC_PROGRESS_FLOW, PHYSICAL_CONFIGURATIONS, PREDICTED_EFFECT_FLOW,
     REASSIGNED_PROGRESS_FLOW, SHARED_FEATURE_FLOW, SIGNED, field_recipe, GEOMETRY_USEFUL_PAIR_FLOW,
-    GROUPED_CONFIGURATIONS, SAME_SUPPORT_GEOMETRIC_RESPONSE,
+    GROUPED_CONFIGURATIONS, SAME_SUPPORT_GEOMETRIC_RESPONSE, CHOICE_CONFIGURATIONS, GEOMETRY_FIELD_CHOICE_FLOW,
 )
 from honf_inverse_core.assembly.field_visits import (
     QuestionVisitBridgeSchedule, pack_visits, visit_bridge_draws, visit_noise, visit_scale_uniforms,
@@ -200,14 +200,15 @@ class FieldTraining:
             from .field_response_data import MIXED
 
             self.frozen_encoder, self.frozen_decoder, metadata = load_finite_response(finite_response_checkpoint)
-            expected_treatment = {GEOMETRY_USEFUL_PAIR_FLOW: SAME_SUPPORT_GEOMETRIC_RESPONSE,
+            expected_treatment = {GEOMETRY_FIELD_CHOICE_FLOW: SAME_SUPPORT_GEOMETRIC_RESPONSE,
+                                  GEOMETRY_USEFUL_PAIR_FLOW: SAME_SUPPORT_GEOMETRIC_RESPONSE,
                                   GEOMETRIC_PROGRESS_FLOW: GEOMETRIC_RESPONSE,
                                   REASSIGNED_PROGRESS_FLOW: REASSIGNED_RESPONSE}.get(configuration, ALIGNED_RESPONSE)
             expected_name = f'{expected_treatment}__{MIXED}'
             if configuration in GROUPED_CONFIGURATIONS:
                 if metadata['epoch'] != 600:
                     raise ValueError('Grouped generator fitting requires the terminal epoch-600 response')
-                expected_name = ('Geometry_Decision_Contrast_Response' if configuration == GEOMETRY_USEFUL_PAIR_FLOW
+                expected_name = ('Geometry_Decision_Contrast_Response' if expected_treatment == SAME_SUPPORT_GEOMETRIC_RESPONSE
                                  else 'Decision_Contrast_Response')
             if (metadata['relation_treatment'] != expected_treatment or metadata['seed'] != seed
                     or not metadata['physical_view'] or metadata['configuration'] != expected_name):
@@ -388,7 +389,9 @@ class FieldTraining:
 
             dims = field_model_dimensions(example, response_width=self.finite_metadata['dimensions']['width'])
             dims.update(finite_response=self.finite_metadata, finite_compatibility=self.configuration != SHARED_FEATURE_FLOW)
-            model = PhysicalFieldFlow(**dims)
+            from honf_inverse_core.assembly.field_choice_flow import FieldChoiceFlow
+            cls = FieldChoiceFlow if self.configuration in CHOICE_CONFIGURATIONS else PhysicalFieldFlow
+            model = cls(**dims)
             model.initialize_response(self.frozen_encoder, self.frozen_decoder)
             return model, dims
         dims = field_model_dimensions(example)

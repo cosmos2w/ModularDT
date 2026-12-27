@@ -10,6 +10,7 @@ from honf_runtime.compat import load_trusted_checkpoint
 from honf_runtime.reproducibility import seed_all
 
 from .field_recipes import CONFIGURATIONS
+from .field_choice_replay import CHOICE_TERMS
 from .field_feasibility import FEASIBILITY_LOSS
 from .field_physical_progress import PROGRESS_LOSS
 from .field_replay_fit import EFFECT_TERMS, EFFECT_WEIGHTS, record_allocation
@@ -118,6 +119,10 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     rollout = progress or getattr(replay, 'feasibility', None)
     rollout_loss = PROGRESS_LOSS if progress is not None else FEASIBILITY_LOSS
     scales = getattr(replay, "scale_classes", ())
+    choice_weights = getattr(replay, 'choice_weights', ())
+    if choice_weights:
+        all_terms += CHOICE_TERMS
+        all_weights += choice_weights
     if effects:
         all_terms += EFFECT_TERMS
         all_weights += EFFECT_WEIGHTS
@@ -144,6 +149,9 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
     replayed = 0
     replay_sums = sums.new_zeros(len(REPLAY_TERMS)) if replay is not None else None
 
+    if choice_weights:
+        choice_sums = sums.new_zeros(len(CHOICE_TERMS))
+        choice_counts = eligible.new_zeros(len(CHOICE_TERMS))
     stats = dict.fromkeys(REPLAY_STATISTICS, 0.)
     shared = [p for name, p in model.named_parameters()
               if p.requires_grad and not name.startswith("private_decoder.")]
@@ -209,9 +217,15 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
                         study.append(extra.exposure)
                     endpoint = extra.progress if progress is not None else extra.feasibility
                     scale = extra.scale
+                    choice = extra.choice
                     extra = extra.scheduled, extra.losses
                 if extra is not None:
                     replay_loss = sum(extra[1])
+                    if choice_weights and choice is not None:
+                        choice_sums += torch.stack(choice[0]).detach().double()
+                        choice_counts += choice[1]
+                        for coefficient, term in zip(choice_weights, choice[0], strict=True):
+                            replay_loss = replay_loss + coefficient * term
                     if effects:
                         sources = data.train_indices if training else data.monitor
                         errors, observed = study.effect_terms(
@@ -271,6 +285,9 @@ def fit_epoch(model, objective, data, split, *, epoch, batch_size, definitions, 
             raise ValueError("Replay did not cover every comparison exactly once")
         denominator = replayed if study is None else replay.batches
         row.update(zip(REPLAY_TERMS, (replay_sums / denominator).tolist(), strict=True))
+        if choice_weights:
+            row.update(zip(CHOICE_TERMS, (choice_sums / denominator).tolist(), strict=True))
+            row.update({f'{name}_eligible': count for name, count in zip(CHOICE_TERMS, choice_counts.tolist(), strict=True)})
         if study is not None:
             row.update({key: value if key.endswith("_mass") else int(value) for key, value in stats.items()})
         if effects:
@@ -351,8 +368,22 @@ def train(data, *, run, device, stop_after=None, resume=False, technical=False, 
     if config.get("replay_allocation"):
         batches = data.prepare_replay(run, device, config["batch_size"])
         study = batches["training"]
+        if hasattr(study, 'choice_weights'):
+            names = ('Probe cross entropy', 'Raw four-score Huber loss', 'Paired measured correction Huber loss')
+            for term, weight, label in zip(CHOICE_TERMS, study.choice_weights, names, strict=True):
+                metrics['loss_terms'].append(dict(name=term, weight=weight))
+                metrics['total_accumulation_order'].append(term)
+                for table in ('training_columns', 'validation_columns'):
+                    metrics[table].extend([
+                        dict(name=term, dtype='float', unit='dimensionless', meaning=label + ' per scheduled group'),
+                        dict(name=term + '_eligible', dtype='int', unit='count', meaning='Groups supporting ' + label),
+                    ])
         record_allocation(metrics, data.effect_mode, feasibility=study.feasibility, scale_classes=study.scale_classes,
                           progress=study.progress)
+        if hasattr(study, 'choice_weights'):
+            metrics['validation_reduction'] += (
+                ' Probe targets use fixed monitoring laws. Raw contrasts and measured corrected values are unavailable'
+                ' on this panel and recorded as zeros with zero eligible counts.')
     elif mode is not None:
         batches = {split: PreferenceReplay(data.replay_examples(split), data.packet, seed=data.seed, device=device,
                                            analytic_path=analytic_path,
@@ -416,7 +447,10 @@ def restore_model(checkpoint, device):
             raise ValueError('Physical field-edit checkpoint is missing frozen response decoder weights')
         if not any(key.startswith('response.') for key in state['model']):
             raise ValueError('Physical field-edit checkpoint is missing frozen response encoder weights')
-        model = PhysicalFieldFlow(**state['dimensions'])
+        from .field_choice_flow import FieldChoiceFlow
+        from .field_recipes import CHOICE_CONFIGURATIONS
+        cls = FieldChoiceFlow if state['configuration'] in CHOICE_CONFIGURATIONS else PhysicalFieldFlow
+        model = cls(**state['dimensions'])
     elif state['schema'] != CHECKPOINT_SCHEMA or state['configuration'] not in CONFIGURATIONS \
             or state['configuration'] in PHYSICAL_CONFIGURATIONS:
         raise ValueError("Expected a field-edit flow checkpoint")

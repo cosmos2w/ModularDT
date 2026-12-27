@@ -45,6 +45,25 @@ class ThermalFiniteMotion:
     def measure_scale(motion_map, members):
         return tuple(edit_scale(motion_map.binding.source, layout).index for layout in members)
 
+    def nearest_probes(self, actions, probes):
+        """Exact range-normalized assignment, pruning by the independent row minima."""
+        origin = self.current / RANGE
+        targets = origin + actions * (self.binding.scales / RANGE)
+        candidates = origin + probes * (self.binding.scales / RANGE)
+        source = self.binding.source
+        protected = np.asarray(source['locked_axes'], bool).any(1) | np.asarray(source['locked_survival'], bool)
+        protected |= np.isin(source['member_ids'], source.get('named_member_ids', ()))
+        blocked = protected[:, None] & ~np.eye(self.count, dtype=bool)
+        chosen = []
+        for target in targets:
+            cost = np.square(target[None, :, None] - candidates[:, None]).sum(-1)
+            cost[:, blocked] = np.inf
+            upper = cost.diagonal(axis1=1, axis2=2).sum(-1).min()
+            possible = np.flatnonzero(cost.min(-1).sum(-1) <= upper + 1.e-14)
+            distances = [cost[i][linear_sum_assignment(cost[i])].sum() for i in possible]
+            chosen.append(possible[np.argmin(distances)])
+        return np.asarray(chosen)
+
     def separation_squared(self, realized, first, second):
         """Differentiate the realized distance at the minimizing physical assignment."""
         order = admissible_assignment(self.binding.source, realized.physical[first], realized.physical[second])

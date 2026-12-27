@@ -79,7 +79,7 @@ def analytic_path_targets(projector, actions, probabilities, origin, time):
     return state, target, steps.to(time.dtype) / FLOW_EVALUATIONS
 
 
-def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False, context=None, return_work=False):
+def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False, context=None, return_work=False, nearest=None):
     """Absolute and relative velocity loss per paired comparison before confidence."""
     if context is None:
         context = model.encode(batch.conditions)
@@ -98,6 +98,10 @@ def replay_loss_values(model, batch, uniforms, time, *, analytic_path=False, con
         times = time.repeat_interleave(2, dim=0)
         state = origin + times[..., None, None] * velocity
     absolute_context = context
+    if nearest is not None:
+        indices = nearest.gather(1, choice.flatten(0, 1))
+        free = (context.choice_uniforms[..., 1] < .25) | ~context.probe_valid.any(-1, keepdim=True)
+        absolute_context = model.condition(context, indices.masked_fill(free, -1))
     if batch.action_scale is not None:
         classes = batch.action_scale[:, None].expand_as(batch.probabilities).gather(2, choice).flatten(0, 1)
         absolute_context = model.condition_rollout_scale(context, classes)

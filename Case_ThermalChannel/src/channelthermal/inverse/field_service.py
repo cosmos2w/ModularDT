@@ -63,6 +63,11 @@ class FieldGenerator:
         uniforms, noise = matched_inputs(source, seed, count, first_slot, device)
         context = batch
         classes = getattr(self.model, "scale_classes", ())
+        if hasattr(self.model, 'motion_score'):
+            context = self.model.encode(batch)
+            paired = torch.stack((uniforms['hold'], uniforms['inventory']), -1)[None]
+            chosen = self.model.select(context, paired)
+            context = self.model.condition(context, chosen)
         if classes:
             context = self.model.encode(batch)
             learned = self.model.rollout_scale_distribution(context)
@@ -85,6 +90,11 @@ class FieldGenerator:
             proposals[0]['finite_preparation'] = {**reader.last_work, 'shared_draws': count}
             if reader.retain_catalogue:
                 proposals[0]['finite_catalogue'] = reader.last_catalogue[0].tolist()
+        if hasattr(self.model, 'motion_score'):
+            probabilities = self.model.distribution(context)[0].tolist()
+            for proposal, index in zip(proposals, chosen[0].tolist(), strict=True):
+                proposal['probe_choice'] = dict(slot=index, free=index < 0, no_valid_probe=not any(probabilities),
+                                                probability=probabilities[index] if index >= 0 else None)
         if classes:
             used, predicted = distribution[0].tolist(), learned[0].tolist()
             for proposal, intended in zip(proposals, scale[0].tolist(), strict=True):

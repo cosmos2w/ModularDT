@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import os
 from time import perf_counter, time_ns
@@ -11,8 +12,8 @@ import torch
 from torch import nn
 
 from .field_effect_batch import stack_effect_sites
-from .field_finite_motion import PROBE_LANES, finite_motions
-from .field_finite_score import FEATURE_COUNT, SIGNED_FEATURE_PERMUTATION, packet_sites, score_request
+from .field_finite_motion import PROBE_LANES, FiniteMotions, finite_motions
+from .field_finite_score import Compatibility, FEATURE_COUNT, SIGNED_FEATURE_PERMUTATION, packet_sites, score_request
 from .inventory_network import mlp
 
 
@@ -28,6 +29,16 @@ READER_WORK = (
     'finite_probe_sites_computed', 'finite_probe_decoder_calls', 'finite_probe_action_site_pairs',
     'finite_preparation_seconds',
 )
+
+
+@dataclass(frozen=True)
+class CandidateTable:
+    """One entry per distinct realized motion, ordered only on supported actions."""
+
+    motions: FiniteMotions
+    scores: Compatibility
+    order: np.ndarray
+    work: dict
 
 
 class ProbeFields:
@@ -256,20 +267,39 @@ class FiniteProbeReader:
         self._save_score(score_key, packet, values, motions, len(sites), work)
         return values, motions
 
-    def rank_probes(self, encoder, decoder, packet):
+    def candidate_table(self, encoder, decoder, packet, *, forecast=None):
         """Rank the same distinct legal actions using their full request scores."""
         started = perf_counter()
         work = dict.fromkeys(READER_WORK, 0)
-        scores, motions = self._read(encoder, decoder, packet, work, ranking=True)
+        if forecast is None:
+            scores, motions = self._read(encoder, decoder, packet, work, ranking=True)
+        else:
+            parameters = encoder.axis_identity
+            key = packet.source, id(packet.motion_map), parameters.device, parameters.dtype
+            parent = self._parent(key, packet, work)
+            motions = parent.motions
+            sites = packet_sites(packet)
+            count = len(motions.realized.actions)
+            support = parent.motion_map.site_support(motions.realized, sites)
+            changes = forecast(motions.realized.physical, sites)
+            scores = score_request(packet, sites, changes, support)
+            work.update(finite_probe_sites_requested=len(sites), finite_probe_sites_computed=len(sites),
+                        finite_probe_action_site_pairs_requested=count * len(sites),
+                        finite_probe_action_site_pairs=(count + 1) * len(sites),
+                        potential_layouts=count + 1)
         utility = scores.utility.numpy()
         eligible = np.flatnonzero(scores.available.numpy() & np.isfinite(utility))
         order = eligible[np.argsort(-utility[eligible], kind='stable')]
         work.update(finite_probe_slots=len(motions.index), finite_probe_unique_actions=len(utility),
                     finite_probe_available_slots=len(eligible), finite_preparation_seconds=perf_counter() - started)
         self.last_work = work
-        return motions.realized, order, utility
+        return CandidateTable(motions, scores, order, work)
 
-    def read(self, encoder, decoder, packets, *, owners, rows, device):
+    def rank_probes(self, encoder, decoder, packet):
+        table = self.candidate_table(encoder, decoder, packet)
+        return table.motions.realized, table.order, table.scores.utility.numpy()
+
+    def read(self, encoder, decoder, packets, *, owners, rows, device, include_actions=False):
         started = perf_counter()
         work = dict.fromkeys(READER_WORK, 0)
         items = [self._read(encoder, decoder, packet, work) for packet in packets]
@@ -280,19 +310,31 @@ class FiniteProbeReader:
         conditions = np.zeros((len(items), rows, width, FEATURE_COUNT + 3), dtype=np.float32)
         share = np.zeros((len(items), width, owners, axes), dtype=np.float32)
         lanes = np.zeros(share.shape, dtype=np.int64)
+        if include_actions:
+            actions = np.zeros_like(share)
+            valid = np.zeros((len(items), width), dtype=bool)
         states = set()
         for i, (values, probes) in enumerate(items):
             count, members = probes.share.shape[:2]
             conditions[i, :len(values), :count] = values
             share[i, :count, :members] = probes.share
             lanes[i, :count, :members] = probes.lane
+            if include_actions:
+                # Duplicate chart views must not multiply the probability of one edit.
+                keep = np.flatnonzero((probes.index >= 0) & ~probes.repeated
+                                      & values[:, :, FEATURE_COUNT - 1].all(axis=0))
+                actions[i, keep, :members] = probes.realized.actions[probes.index[keep]].numpy()
+                valid[i, keep] = True
             state = packets[i].source, id(packets[i].motion_map)
             if state not in states:
                 states.add(state)
                 work['finite_probe_slots'] += count
                 work['finite_probe_unique_actions'] += len(probes.realized.actions)
             work['finite_probe_available_slots'] += int(values[:, :, FEATURE_COUNT - 1].any(axis=0).sum())
-        result = tuple(torch.as_tensor(value, device=device) for value in (conditions, share, lanes))
+        arrays = (conditions, share, lanes)
+        if include_actions:
+            arrays += (actions, valid)
+        result = tuple(torch.as_tensor(value, device=device) for value in arrays)
         work['finite_preparation_seconds'] = perf_counter() - started
         self.last_work = work
         if self._stage is not None:

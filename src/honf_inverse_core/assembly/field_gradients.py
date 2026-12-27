@@ -35,6 +35,7 @@ def review_field_gradients(model, data, epoch, *, objective, definitions, replay
     from .field_feasibility import FEASIBILITY_LOSS
     from .field_physical_progress import PROGRESS_LOSS
     from .field_replay import REPLAY_TERMS
+    from .field_choice_replay import CHOICE_TERMS
     from .field_replay_fit import EFFECT_TERMS
     from .field_scale import SCALE_LOSS
 
@@ -48,7 +49,7 @@ def review_field_gradients(model, data, epoch, *, objective, definitions, replay
             flow, pairs = data.diagnostic_batch(indices, visit=visit, device=device)
             values = objective(model, flow, pairs, sources=len(indices), pair_diagnostics=True)
             losses = {key: getattr(values, key) for key in weights
-                      if key not in REPLAY_TERMS + EFFECT_TERMS + (FEASIBILITY_LOSS, SCALE_LOSS, PROGRESS_LOSS)}
+                      if key not in REPLAY_TERMS + CHOICE_TERMS + EFFECT_TERMS + (FEASIBILITY_LOSS, SCALE_LOSS, PROGRESS_LOSS)}
             endpoint = None
             if replay is not None:
                 if study is None:
@@ -59,6 +60,8 @@ def review_field_gradients(model, data, epoch, *, objective, definitions, replay
                     result = replay.calculate(model, group, epoch, monitor=True)
                     count, terms = result.scheduled, result.losses
                     endpoint = result.feasibility
+                    if result.choice is not None:
+                        losses[CHOICE_TERMS[0]] = result.choice[0][0]
                     if result.progress is not None and result.progress.loss_sum.requires_grad:
                         losses[PROGRESS_LOSS] = result.progress.loss_sum / result.progress.visits
                     if result.scale is not None:

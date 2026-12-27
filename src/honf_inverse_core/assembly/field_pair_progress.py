@@ -19,7 +19,7 @@ PAIR_EXPOSURE = np.dtype([
 ])
 
 
-def pair_objective(quality, available, squared_distance, radius, *, pair_reward):
+def pair_objective(quality, available, squared_distance, radius, *, pair_reward, detached_contrast=True):
     """Axes are scoring request, generating request and coupled slot noise."""
     if quality.shape != (2, 2, 2) or available.shape != quality.shape or squared_distance.shape != (2,):
         raise ValueError('Expected all cross scores for two requests with two noises each')
@@ -32,7 +32,7 @@ def pair_objective(quality, available, squared_distance, radius, *, pair_reward)
     reward = assigned.mean(-1)
     if pair_reward:
         reward = .5 * (reward + assigned.amax(-1)) + .10 * diversity
-    return -reward.mean() + .25 * contrast, diversity
+    return -reward.mean() + (.25 * contrast if detached_contrast else 0.), diversity
 
 
 def partial_preferences(packet, sites, support):
@@ -63,12 +63,13 @@ class PairProgress:
         ('diversity_sum', 'float', 'Sum of detached-quality-weighted separation across draw pairs'),
     ))
 
-    def __init__(self, weight, slots, medians, *, pair_reward):
+    def __init__(self, weight, slots, medians, *, pair_reward, detached_contrast=True):
         if not medians or not all(np.isfinite(r) and r > 0 for r in medians.values()):
             raise ValueError('Expected positive within-parent reference distances')
         self.weight = weight
         self.medians = medians
         self.pair_reward = pair_reward
+        self.detached_contrast = detached_contrast
         keys = [q.slot_key for q in slots]
         if len(set(keys)) != len(keys):
             raise ValueError('Each replay group needs a distinct slot')
@@ -90,6 +91,9 @@ class PairProgress:
                 order='Scoring request, generating request, draw for quality, support and partial preference.'),
         )
 
+        if not detached_contrast:
+            self.definition['contrast'] = 'Omitted. Raw alternatives receive separate score supervision.'
+
     def selection(self, epoch, *, monitor):
         # Rotate the offset so one slot can encounter both contrast types
         # even when that source has an odd number of visits per epoch.
@@ -103,6 +107,8 @@ class PairProgress:
         sides = torch.stack((2 * indices, 2 * indices + 1), dim=1).flatten()
         initial = noise.index_select(0, indices)[:, :2].repeat_interleave(2, dim=0)
         paired = context.select_rows(sides)
+        if paired.choice_uniforms is not None:
+            paired = paired._replace(choice_uniforms=paired.choice_uniforms[:, :2])
         final = integrate_field_flow(model, paired, initial, steps=FLOW_EVALUATIONS)
         rows = np.zeros(len(selected), dtype=PAIR_EXPOSURE)
         if final.requires_grad:
@@ -143,7 +149,7 @@ class PairProgress:
             quality = torch.where(available, score.exp(), 0.)
             distance = torch.stack([binding.separation_squared(realized, i, i + 1) for i in (0, 2)])
             value, diversity = pair_objective(quality, available, distance, self.medians[binding.resource_law],
-                                              pair_reward=self.pair_reward)
+                                              pair_reward=self.pair_reward, detached_contrast=self.detached_contrast)
             losses.append(value)
             row['partial_preference'] = np.stack([partial_preferences(p, sites, support) for p in pair]).reshape(2, 2, 2)
             row['supported'] = available.detach().cpu().numpy()

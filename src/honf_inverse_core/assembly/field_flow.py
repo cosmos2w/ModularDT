@@ -43,6 +43,14 @@ class FieldFlowContext(NamedTuple):
     scale_features: torch.Tensor | None = None
     finite_axes: torch.Tensor | None = None
 
+    probe_actions: torch.Tensor | None = None
+    probe_valid: torch.Tensor | None = None
+    probe_logits: torch.Tensor | None = None
+    probe_embedding: torch.Tensor | None = None
+    corrected_gain: torch.Tensor | None = None
+    choice_uniforms: torch.Tensor | None = None
+    chosen_axes: torch.Tensor | None = None
+
     def select_rows(self, indices):
         return FieldFlowContext(*(value.index_select(0, indices) if value is not None else None for value in self))
 
@@ -232,6 +240,8 @@ class FieldFlow(nn.Module):
         base = context.reference[:, None].expand_as(state)
         current = torch.stack((state, base, free, tau, (torch.pi * tau).sin()), -1)
         axes = context.axis_state[:, None]
+        if context.chosen_axes is not None:
+            axes = axes + context.chosen_axes
         if context.scale_features is not None:
             axes = axes + context.scale_features[:, :, None, None]
         axes = self.axis_motion(torch.cat((current, axes.expand(*state.shape, -1)), -1))
@@ -318,6 +328,8 @@ def integrate_field_flow(model, batch, noise, *, steps=FLOW_EVALUATIONS, return_
     if steps < 1:
         raise ValueError("Expected at least one integration step")
     context = batch if isinstance(batch, FieldFlowContext) else model.encode(batch)
+    if context.choice_uniforms is not None and context.chosen_axes is None:
+        context = model.condition(context, model.select(context, context.choice_uniforms))
     state = project(context.projector, noise)
     states, velocities = [state], []
     for step in range(steps):

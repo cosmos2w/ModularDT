@@ -43,6 +43,10 @@ class PhysicalFieldFlow(FieldFlow):
         self.response_row_weight.load_state_dict(encoder.row_weight.state_dict())
 
     def _response_condition(self, batch, attention):
+        axes, finite, _ = self._read_response(batch, attention)
+        return axes, finite
+
+    def _read_response(self, batch, attention, *, include_actions=False):
         intervention = batch.get('finite_intervention')
         if intervention not in (None, 'zero_compatibility', 'permuted_signed_effects'):
             raise ValueError(f'Unknown finite response intervention {intervention!r}')
@@ -53,10 +57,11 @@ class PhysicalFieldFlow(FieldFlow):
         axes = self.response.for_request(effect_request, batch, features=features,
                                          row_combiner=self.response_row, row_weight=self.response_row_weight)
         rows = self.probe_reader.read(self.response, self.frozen_decoder, packets, owners=axes.shape[1],
-                                      rows=attention.shape[1], device=axes.device)
+                                      rows=attention.shape[1], device=axes.device,
+                                      **({'include_actions': True} if include_actions else {}))
         if not self.finite_compatibility or intervention == 'zero_compatibility':
             with torch.no_grad():
-                finite = torch.zeros_like(self.finite_motion(*rows, attention))
+                finite = torch.zeros_like(self.finite_motion(*rows[:3], attention))
         else:
-            finite = self.finite_motion(*rows, attention, permutation=intervention == 'permuted_signed_effects')
-        return axes, finite
+            finite = self.finite_motion(*rows[:3], attention, permutation=intervention == 'permuted_signed_effects')
+        return axes, finite, rows

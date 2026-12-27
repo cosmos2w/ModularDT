@@ -23,6 +23,17 @@ def _order_rows(records):
         yield from records
         return
     path = Path(records)
+    if path.suffix == '.json':
+        from honf_inverse_core.assembly.field_choice_targets import without_measured_transitions
+
+        declaration = json.loads(path.read_text())
+        measured = {tuple(sorted(pair)) for pair in declaration.get('measured_transitions', ())}
+        for part in declaration['parts']:
+            for row in _order_rows(path.parent / part):
+                retained = without_measured_transitions(row, measured)
+                if retained is not None:
+                    yield retained
+        return
     open_rows = gzip.open if path.suffix == ".gz" else open
     with open_rows(path, "rt", encoding="utf-8") as stream:
         yield from map(json.loads, stream)
@@ -107,11 +118,25 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
         from honf_inverse_core.assembly.field_pair_progress import PairProgress
         from .joint_bank_teacher import owner
 
-        medians = json.loads(Path(records).with_suffix(".json").read_text())["medians"]
+        metadata = json.loads(Path(records).with_suffix(".json").read_text())
+        medians = metadata["medians"]
         pair_reward = data.configuration != INDIVIDUAL_PROGRESS_FLOW
+        from honf_inverse_core.assembly.field_recipes import CHOICE_CONFIGURATIONS, THRESHOLD_MOTION_FLOW
+        from honf_inverse_core.assembly.field_choice_replay import ChoiceReplay
+        choice = data.configuration in CHOICE_CONFIGURATIONS
+        threshold = data.configuration == THRESHOLD_MOTION_FLOW
         if not monitor:
             technical = len(sources) < len(data.sources)
             selected = frozenset(sources)
+            if choice:
+                return ChoiceReplay.training(
+                    (row for row in _order_rows(records) if row['source'] in selected),
+                    owner=lambda index: owner(data.sources[index]), pack=data.extra_packet,
+                    medians=medians, threshold=threshold,
+                    count=metadata.get("technical_comparisons", 16 * batches) if technical else 1930,
+                    progress_weight=data.progress_weight, batches=batches, seed=data.seed, device=device,
+                    response=response, receiver_value_dim=receiver_value_dim,
+                )
             return GroupedReplay(
                 (row for row in _order_rows(records) if row["source"] in selected),
                 owner=lambda index: owner(data.sources[index]), pack=data.extra_packet,
@@ -121,6 +146,10 @@ def allocation_replay(data, records, *, allocation, batches, device, response=Fa
             )
     original = tuple(_bank_question(source, visit.pairs[0], "original") for source in sources
                      for _, visit in data.bank.preference_examples(source))
+    if grouped and choice:
+        return ChoiceReplay(original, data.packet, monitor=True, medians=medians, threshold=threshold,
+                            progress_weight=data.progress_weight, batches=batches, seed=data.seed, device=device,
+                            response=response, receiver_value_dim=receiver_value_dim)
     options = packet_declarations = {}
     if not monitor:
         anchors = {(row.source, row.anchor): row for row in original}
