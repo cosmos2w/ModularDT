@@ -16,9 +16,10 @@ from .inventory_network import mlp
 
 __all__ = [
     "FiniteEffectEncoder", "FiniteEffectDecoder", "KnownEditScorer", "finite_effect_loss",
-    "known_edit_order_loss", "score_effect_predictions", "stack_effect_sites", "load_finite_response",
+    "known_edit_order_loss", "score_effect_predictions", "stack_effect_sites", "load_finite_response", "load_residual_response",
 ]
 
+RESIDUAL_RESPONSE_SCHEMA = "honf_finite_residual_fit_v1"
 FINITE_RESPONSE_SCHEMA = "honf_finite_response_fit_v1"
 
 
@@ -204,9 +205,18 @@ class FiniteEffectDecoder(nn.Module):
 
 def load_finite_response(path, device="cpu"):
     """Load the independently fitted encoder and decoder for inference or frozen training use."""
+    return _load_effect(path, device, FINITE_RESPONSE_SCHEMA)
+
+
+def load_residual_response(path, device="cpu"):
+    """Return the additive correction only. Inference must supply its frozen base."""
+    return _load_effect(path, device, RESIDUAL_RESPONSE_SCHEMA)
+
+
+def _load_effect(path, device, schema):
     state = load_trusted_checkpoint(path)
-    if state.get("schema") != FINITE_RESPONSE_SCHEMA:
-        raise ValueError(f"Expected a {FINITE_RESPONSE_SCHEMA} checkpoint at {path}")
+    if state.get("schema") != schema:
+        raise ValueError(f"Expected a {schema} checkpoint at {path}")
     dimensions = state["dimensions"]
     encoder = FiniteEffectEncoder(**dimensions)
     decoder = FiniteEffectDecoder(dimensions["width"], dimensions["axes"])
@@ -215,4 +225,6 @@ def load_finite_response(path, device="cpu"):
     model.to(device=device).eval().requires_grad_(False)
     metadata = {key: state[key] for key in ("configuration", "seed", "epoch", "dimensions", "normalization")}
     metadata.update({key: state["parents"][key] for key in ("relation_treatment", "physical_view")})
+    if schema == RESIDUAL_RESPONSE_SCHEMA:
+        metadata["potential"] = state["parents"]["potential"]
     return encoder, decoder, metadata

@@ -267,7 +267,7 @@ class ThermalResponseData:
     """Read authorized labels and prepare one matched minibatch of finite physical changes."""
 
     def __init__(self, *, bank, r9, normalization, response_values, recipe, run, technical=False,
-                 fitted_labels=None, monitor_labels=None):
+                 fitted_labels=None, monitor_labels=None, exclude_monitor_calibration=False):
         self.run = Path(run)
         self.recipe = recipe
         self.normalization = normalization
@@ -286,6 +286,10 @@ class ThermalResponseData:
         self.measured_selected = measured_keys - self.weak_held
         calibration_edges = frozenset((a, b) for a, b in self.measured_edges
                                       if _transition(self.parent_ids[a], self.parent_ids[b]) in self.measured_selected)
+        if exclude_monitor_calibration:
+            excluded = {owner(self.bank.sources[i]) for i in self.bank.monitor}
+            calibration_edges = frozenset((a, b) for a, b in calibration_edges
+                                          if all(owner(self.bank.sources[i]) not in excluded for i in (a, b)))
         self.envelope = (_MeasuredErrorEnvelope(self.bank, calibration_edges, self.field_scale)
                          if recipe.budget == MIXED and recipe.functional and not recipe.decision_contrast else None)
         self._prepared = lru_cache(maxsize=None)(self._prepared)
