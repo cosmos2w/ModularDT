@@ -1,5 +1,6 @@
 """Use the frozen Thermal correction on recorded initial motions, including crossed goals."""
 
+from dataclasses import replace
 from time import perf_counter
 
 import numpy as np
@@ -10,7 +11,7 @@ from .inventory_solver import physical_identity
 from .joint_chart import chart, project
 from .joint_response import Potential, Response
 from .joint_service import _correct, _realize, _stage
-from .spatial_conditions import XY, row_levels
+from .spatial_conditions import SpatialRow, SpatialTerm, XY, row_levels
 
 
 def projected_draws(source, hard, scales, motions, *, paths=None, velocities=None, first_slot=0, tangent=False):
@@ -51,7 +52,24 @@ def _realized(source, final, active, values, required, slot):
     return stage
 
 
-def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False, proposal_scales=None, timing=None):
+def projected_condition(hard, shape):
+    """Append fixed soft rows for the derivative calculation without changing guard order."""
+    preference = shape.preference
+    if (not hard.rows or any(row.role != "guard" for row in hard.rows)
+            or not {(site, preference.factor) for site in preference.sites} <= set(hard.required_factors)):
+        raise ValueError("Expected fixed guards covering all preferred field sites")
+    rows = []
+    for direction, target in zip(shape.basis.T, shape.target, strict=True):
+        terms = tuple(SpatialTerm(site, (preference.factor,), float(weight))
+                      for site, weight in zip(preference.sites, shape.weights * direction, strict=True)
+                      if weight != 0.)
+        level = float(target * preference.scale)
+        rows.append(SpatialRow(terms, "projected field", preference.scale, level, level))
+    return replace(hard, rows=hard.rows + tuple(rows))
+
+
+def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False, proposal_scales=None, timing=None,
+                   shape=None):
     """Correct in a shared chart and verify the proposal in its original chart."""
     if not draws:
         return []
@@ -59,6 +77,10 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False, p
     source = snapshot.source
     fields = snapshot.observation.field
     required = XY[list(hard.required_sites)]
+    guard_count = None
+    if shape is not None:
+        guard_count = len(hard.rows)
+        hard = projected_condition(hard, shape)
     levels = [row_levels(row, fields.fields, fields.valid) for row in hard.rows]
     if not np.isfinite(levels).all():
         raise ValueError("Unsupported correction row at the current parent")
@@ -97,7 +119,8 @@ def complete_draws(snapshot, hard, scales, guidance, draws, *, geometry=False, p
         results.append(result)
     chart_ready = perf_counter()
     values, statuses, history, evaluations, predicted = _correct(
-        source, response, final, active, values, projectors, initial, required, scales, True)
+        source, response, final, active, values, projectors, initial, required, scales, True,
+        guard_count=guard_count)
     iterations_done = perf_counter()
     for i, result in enumerate(results):
         if initial[i] is None:

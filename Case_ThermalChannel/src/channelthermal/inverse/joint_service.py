@@ -7,6 +7,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from honf_inverse_core.assembly.field_pattern import pattern_step
 from honf_inverse_core.assembly.response_solver import interval_step
 
 from .inventory_encoding import CENTER, RANGE, SLOTS, resource_masks
@@ -116,7 +117,7 @@ def _move_out_of_contact(values, final, active, required):
     return corrected
 
 
-def _correct(source, response, final, active, values, projectors, initial, required, scales, trace):
+def _correct(source, response, final, active, values, projectors, initial, required, scales, trace, *, guard_count=None):
     lower, upper = (value.detach().cpu().numpy().astype(float) for value in (response.low, response.high))
     basis = []
     for matrix in projectors:
@@ -140,7 +141,11 @@ def _correct(source, response, final, active, values, projectors, initial, requi
             jac = (jac * scales).reshape(len(h), -1)
             before = values[i].copy()
             predicted[i] = h.tolist()
-            fit = interval_step(h, jac, lower, upper, basis[i], damping=DAMPING, radius=TRUST_RADIUS)
+            if guard_count is None:
+                fit = interval_step(h, jac, lower, upper, basis[i], damping=DAMPING, radius=TRUST_RADIUS)
+            else:
+                fit = pattern_step(h, jac, lower, upper, basis[i], guard_count,
+                                   damping=DAMPING, radius=TRUST_RADIUS)
             if fit.motion is None:
                 status[i] = fit.audit["failure"]
                 if trace:
