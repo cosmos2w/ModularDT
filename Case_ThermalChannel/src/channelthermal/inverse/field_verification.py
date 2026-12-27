@@ -58,7 +58,7 @@ class ThermalVerification:
         self.work["forecast_queries"] += (len(layouts) + 1) * len(sites)
         return forecast_change(source, self.guidance, layouts, sites)
 
-    def screen(self, parent, request, motions, *, forecasts=None):
+    def screen(self, parent, request, motions, *, forecasts=None, evaluate=None):
         self.work["screen_batches"] += 1
         positions = [i for i, motion in enumerate(motions) if motion["initial"]["members"] is not None]
         features = [None] * len(motions)
@@ -83,7 +83,7 @@ class ThermalVerification:
         for index, layout, delta in zip(positions, layouts, changes, strict=True):
             motion = motions[index]
             candidate = _updated(observation, sites, baseline + delta)
-            score = evaluate_field_goal(request, observation, candidate)
+            score = (evaluate_field_goal(request, observation, candidate) if evaluate is None else evaluate(candidate))
             if score.available:
                 scale = np.linalg.norm((np.asarray(layout) - parent.state["members"]) / RANGE)
                 features[index] = screen_features(

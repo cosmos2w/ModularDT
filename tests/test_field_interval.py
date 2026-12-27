@@ -164,3 +164,15 @@ def test_closed_chart_unreachable_guard_failure_and_malformed_inputs():
         solve_interval([[1]], [0], [[.1, .2]], [True], basis=[[2.]])
     with pytest.raises(ValueError):
         solve_interval([[1]], [0], [[.1, .2]], [True], offset_bounds=[[1., 2.]])
+
+
+def test_local_prior_preserves_null_and_suppresses_damaging_request_motion():
+    from honf_inverse_core.assembly.field_interval import separate_prior
+
+    kwargs = dict(projector=np.diag([1., 1., 0.]), response=np.array([[1.], [0.], [5.]]),
+                  anchor=np.zeros(1), bounds=np.array([[.25, .5]]), guards=np.array([False]))
+    for sign in (1., -1.):
+        move, report = separate_prior([.25 * sign, 1., 7.], **kwargs)
+        np.testing.assert_allclose(move, [.25 if sign > 0 else 0., 1., 0.])
+        np.testing.assert_allclose(report['neutral'], [0., 1., 0.])
+        assert report['used_requested'] == (sign > 0)

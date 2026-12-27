@@ -83,7 +83,7 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
                        random_keys=None, initial_read=None, correct=None, online_rank=None, repeat_initial=False,
                        fixed_prefix=False, on_charge=None, compile_request=remaining_field_request,
                        evaluate=evaluate_field_goal, sample_batch=None, correct_batch=None,
-                       on_round_start=None, on_round=None, verify=None):
+                       on_round_start=None, on_round=None, verify=None, allow_update=None):
     """Observe an immutable start and charge each proposal before executing it.
 
     The adapter returns immutable states and identities that include their fixed
@@ -220,7 +220,11 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
             if round_edit.rank < incumbent.rank:
                 incumbent = round_edit
         next_parent = parent
-        if not repeat_initial:
+        if allow_update is not None:
+            # Restarting changes the next observation frame only. A safe
+            # improvement remains the return value even after a restart.
+            next_parent = incumbent if allow_update(initial, incumbent) else initial
+        elif not repeat_initial:
             pool = [parent, incumbent, *eligible]
             key = (lambda item: item.rank) if online_rank is None else (lambda item: online_rank(initial, item))
             next_parent = min(pool, key=key)

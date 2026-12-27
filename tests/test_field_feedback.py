@@ -182,3 +182,20 @@ def test_verification_precedes_eligibility_and_preserves_public_parent():
     assert result.incumbent.state == 1. and result.incumbent.score.guards_preserved
     assert not result.incumbent.public_score.guards_preserved
     assert not result.rounds[0].attempts[0].snapshot.score.guards_preserved
+
+
+def test_return_a_safe_improvement_while_restarting_the_next_request():
+    goal = FieldRequest(compile_rows((SpatialRow((SpatialTerm(0, (0,), 1.),), 'pressure', 1., 1.9, 2.1),)))
+    sources = []
+
+    def propose(parent, request, key):
+        sources.append(parent.state)
+        return key
+
+    result = run_field_feedback(
+        0., goal, identify=str, observe=lambda state: FieldStateRead(str(state), ObservedScene(observation(state))),
+        sample=propose, realize=lambda parent, request, action: FieldRealization(action),
+        budget=3, draws_per_round=1, random_keys=(1., 1.5, .5), fixed_prefix=True,
+        allow_update=lambda start, incumbent: incumbent.state == 1.)
+    assert sources == [0., 1., 0.]
+    assert result.incumbent.state == 1.5 and result.parent.state == 0.

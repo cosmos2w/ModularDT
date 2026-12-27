@@ -229,3 +229,36 @@ def solve_interval(response, anchor_effect, bounds, guards, *, prior=None, basis
     status = 'guard_infeasible' if relaxation > 1.e-8 else 'optimal'
     return IntervalSolution(q @ initial, status, float(cost(point)[0]), violation,
                             spent, stationarity, primal, active, message)
+
+
+def separate_prior(offset, projector, response, anchor, bounds, guards, *,
+                   shape_response=None, shape_residual=None):
+    """Retain the null component and test the request component against no offset.
+
+    The local test compares guard damage first and then the squared worst
+    demand miss, projected shape error and motion cost. The actual constrained
+    solve still enforces every guard and the finite check uses realized edits.
+    """
+    offset = np.asarray(offset, float).ravel()
+    free = np.asarray(projector, float) @ offset
+    shape = np.empty((len(free), 0)) if shape_response is None else shape_response
+    residual = np.empty(0) if shape_residual is None else shape_residual
+    limits = _bands(bounds, len(anchor))
+    low, high = limits.T
+    distance = np.maximum(low - anchor, anchor - high)
+    active = np.column_stack((response[:, distance >= -1.e-8], shape))
+    directions = projector @ active
+    requested = directions @ np.linalg.lstsq(directions, free, rcond=None)[0]
+    neutral = free - requested
+
+    def criterion(move):
+        value = anchor + move @ response
+        miss = np.maximum(low - value, value - high).clip(min=0.)
+        pattern = residual + move @ shape
+        return (float(miss[guards].max(initial=0.)),
+                float(miss[~guards].max(initial=0.) ** 2 + pattern @ pattern + .01 * (move @ move)))
+
+    before, after = criterion(np.zeros_like(requested)), criterion(requested)
+    use = after < before
+    return (free if use else neutral), dict(requested=requested, neutral=neutral, used_requested=use,
+                                            before=before, after=after)

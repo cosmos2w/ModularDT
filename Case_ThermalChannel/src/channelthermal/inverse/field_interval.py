@@ -1,5 +1,6 @@
 """Refine realized, legal Thermal probes under a bounded physical response model."""
 
+from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
@@ -9,6 +10,7 @@ from honf_inverse_core.assembly.field_finite_score import packet_sites, score_re
 from honf_inverse_core.assembly.field_interval import fit_response, solve_interval
 
 from .field_correction import projected_draws
+from .field_pattern import project_pattern, pattern_similarity
 from .field_secants import SecantCompetition
 from .field_verification import FACTORS
 from .inventory_geometry import LOWER, UPPER
@@ -54,6 +56,34 @@ def _priority(change, bounds, guards):
     return float(error[guards].sum()), float(error.max(initial=0.))
 
 
+def pattern_increments(packet, changes):
+    preference, = packet.request.preferences
+    locations = np.searchsorted(packet_sites(packet), preference.sites)
+    return changes.numpy()[:, locations, preference.factor] * float(packet.source.field_scale[preference.factor])
+
+
+def pattern_projection(packet, table):
+    return project_pattern(packet.request, pattern_increments(packet, table.changes)[table.order])
+
+
+@dataclass
+class IntervalMap:
+    response: np.ndarray
+    intercept: np.ndarray
+    bounds: np.ndarray
+    guards: np.ndarray
+    work: dict
+    projection: object = None
+    shape_response: np.ndarray | None = None
+    temperatures: np.ndarray | None = None
+
+    def preferences(self, index):
+        if self.projection is None:
+            return {}
+        return dict(shape_response=self.shape_response,
+                    shape_residual=self.projection.project(self.temperatures[index]) - self.projection.target)
+
+
 class IntervalCompetition(SecantCompetition):
     """Use one order and anchor forecast even when a different provider supplies the slope."""
 
@@ -63,30 +93,56 @@ class IntervalCompetition(SecantCompetition):
         self.provider = provider
         self.trace = trace
 
+    def prepare_map(self, parent, packet, table, *, projection=None, omit_target=False):
+        """Keep the anchor and support fixed. Replace the slope only."""
+        order = table.order
+        bounds, guards = row_limits(packet)
+        base = table.motions.realized.actions.numpy()[order].reshape(len(order), -1)
+        intercept = table.scores.rows.numpy()[:, :len(bounds), 0].astype(float)
+        slopes, fields = intercept, table.changes
+        work = dict(rows=len(bounds), probes=len(order), coordinates=base.shape[1])
+        if self.provider is not None:
+            fields = self.provider(parent, packet, table, work)
+            sites = packet_sites(packet)
+            support = packet.motion_map.site_support(table.motions.realized, sites)
+            scores = score_request(packet, sites, fields, support)
+            slopes = scores.rows.numpy()[:, :len(bounds), 0].astype(float)
+            if not scores.available[order].all() or not np.isfinite(slopes[order]).all():
+                raise ValueError("Slope provider must preserve the supported physical probe identities")
+        if omit_target:
+            projection = None
+            bounds = bounds.copy()
+            bounds[~guards] = [-np.inf, np.inf]
+        temperatures = None
+        if projection is not None:
+            temperatures = pattern_increments(packet, table.changes)
+            columns = projection.project(pattern_increments(packet, fields))
+            slopes = np.column_stack((slopes, columns))
+            work.update(shape_columns=columns.shape[1], shape_target=projection.target,
+                        projection_residuals=projection.residuals(temperatures[order]))
+        start = perf_counter()
+        fitted = fit_response(base, slopes[order])
+        response = fitted[:, :len(bounds)]
+        work.update(fit_seconds=perf_counter() - start, factorizations=1)
+        if self.trace:
+            work.update(actions=base, effects=slopes[order], response=response,
+                        singular_values=np.linalg.svd(fitted, compute_uv=False))
+        return IntervalMap(response, intercept, bounds, guards, work, projection,
+                           fitted[:, len(bounds):] if projection is not None else None, temperatures)
+
     def trials(self, parent, packet, table, indices, priors=None, first=0, *,
-               radius=.5, use_tangent=False):
+               radius=.5, use_tangent=False, mapping=None):
         """Return the pre-check challengers and a bounded record of the inverse solves."""
         request = packet.request
         binding = packet.motion_map.binding
         chart = table.motions.realized
-        order = table.order
         if not len(indices):
             return [], dict(solves=0)
-        bounds, guards = row_limits(packet)
-        base = chart.actions.numpy()[order].reshape(len(order), -1)
-        intercept = table.scores.rows.numpy()[:, :len(bounds), 0].astype(float)
-        slopes = intercept
-        work = dict(solves=len(indices), rows=len(bounds), probes=len(order), coordinates=base.shape[1])
-        if self.provider is not None:
-            slopes = self.provider(parent, packet, table, work)
-            if slopes.shape != intercept.shape or not np.isfinite(slopes[order]).all():
-                raise ValueError("Slope provider must preserve the supported physical probe identities")
-        start = perf_counter()
-        response = fit_response(base, slopes[order])
-        work.update(fit_seconds=perf_counter() - start, factorizations=1)
-        if self.trace:
-            work.update(actions=base, effects=slopes[order], response=response,
-                        singular_values=np.linalg.svd(response, compute_uv=False))
+        if mapping is None:
+            mapping = self.prepare_map(parent, packet, table)
+        response, intercept = mapping.response, mapping.intercept
+        bounds, guards = mapping.bounds, mapping.guards
+        work = dict(mapping.work, solves=len(indices))
         proposals = []
         for i, index in enumerate(indices):
             anchor = chart.physical[index]
@@ -94,7 +150,7 @@ class IntervalCompetition(SecantCompetition):
             limits = chart_constraints(binding, anchor)
             start = perf_counter()
             result = solve_interval(response, intercept[index], bounds, guards, prior=prior.ravel(),
-                                    radius=radius, **limits)
+                                    radius=radius, **mapping.preferences(index), **limits)
             seconds = perf_counter() - start
             direction = result.offset if result.success else np.zeros_like(prior).ravel()
             raw = direction.copy()
@@ -127,14 +183,17 @@ class IntervalCompetition(SecantCompetition):
         scores = score_request(packet, sites, torch.from_numpy(normalized), np.ones(normalized.shape[:2], bool))
         return scores.rows.numpy()[:, :len(packet.request.hard.rows), 0].astype(float), values
 
-    def refine(self, parent, packet, table, indices, priors=None, first=0, *, forecasts=None):
-        draws, work = self.trials(parent, packet, table, indices, priors, first)
+    def refine(self, parent, packet, table, indices, priors=None, first=0, *, forecasts=None,
+               mapping=None, original_preference=None):
+        if mapping is None and len(indices):
+            mapping = self.prepare_map(parent, packet, table)
+        draws, work = self.trials(parent, packet, table, indices, priors, first, mapping=mapping)
         if not draws:
             return draws, work
         binding = packet.motion_map.binding
-        bounds, guards = row_limits(packet)
+        bounds, guards = mapping.bounds, mapping.guards
         chart = table.motions.realized
-        full, _ = self._changes(parent, packet, draws, forecasts)
+        full, changes = self._changes(parent, packet, draws, forecasts)
         halves, slots = [], []
         for i, draw in enumerate(draws):
             info = draw['interval']
@@ -152,7 +211,14 @@ class IntervalCompetition(SecantCompetition):
                                       np.asarray(draw['offset']), first + i, factors=(scale,)))
                 slots.append(i)
         work['extra_half_trials'] = len(halves)
-        half_effects = self._changes(parent, packet, halves, forecasts)[0] if halves else []
+        half_effects, half_changes = self._changes(parent, packet, halves, forecasts) if halves else ([], [])
+        pattern = mapping.projection
+        if pattern is not None:
+            local = pattern.preference
+            origin = local if original_preference is None else original_preference
+            locations = np.searchsorted(packet_sites(packet), local.sites)
+            factor = FACTORS.index(local.factor)
+            half_temperatures = {i: row[locations, factor] for i, row in zip(slots, half_changes, strict=True)}
         options = dict(zip(slots, zip(halves, half_effects, strict=True), strict=True))
         for i, draw in enumerate(draws):
             info = draw['interval']
@@ -164,8 +230,19 @@ class IntervalCompetition(SecantCompetition):
                 half, effect = options[i]
                 candidates.append(('half', half, effect))
                 info.update(half=half['initial'], half_effect=effect)
+            priorities = {label: _priority(change, bounds, guards) for label, _, change in candidates}
+            if pattern is not None:
+                increments = dict(anchor=mapping.temperatures[index], full=changes[i, locations, factor])
+                if i in options:
+                    increments['half'] = half_temperatures[i]
+                similarity = {label: float(pattern_similarity(values + origin.desired - local.desired,
+                                                               origin.desired, pattern.weights))
+                              for label, values in increments.items()}
+                priorities = {label: (damage, -similarity[label]) for label, (damage, _) in priorities.items()}
+                info.update(pattern_similarity=similarity, projected=pattern.project(increments['full']),
+                            shape_errors=pattern.residuals(increments['full']))
             name, winner, _ = min((item for item in candidates if item[1]['initial']['legal']),
-                                  key=lambda item: _priority(item[2], bounds, guards))
+                                  key=lambda item: priorities[item[0]])
             info.update(chosen=name, full_trials=draw['offset_trials'])
             draws[i] = dict(draw, **winner)
         return draws, work

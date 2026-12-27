@@ -126,7 +126,7 @@ class ThermalCompetition:
                 raise ValueError("Expected direct, blind, perturbed or guided proposals")
         return self._screen(parent, request, slots, raw, report, scales)
 
-    def _screen(self, parent, request, slots, raw, report, scales, *, forecasts=None):
+    def _screen(self, parent, request, slots, raw, report, scales, *, forecasts=None, evaluate=None):
         source = parent.state
         pool, candidates = [], []
         for i, draw in enumerate(raw):
@@ -139,6 +139,8 @@ class ThermalCompetition:
             pool.append(dict(**{k: v for k, v in draw.items() if k != 'index'}, index=i,
                              raw_slot=draw['index'], screened=stage, shortening=attempts))
         options = {} if forecasts is None else dict(forecasts=forecasts)
+        if evaluate is not None:
+            options["evaluate"] = evaluate
         order, features = self.verifier.screen(parent, request, candidates, **options)
         selected = correction_places(order, [item['initial']['physical_id'] for item in candidates], len(slots))
         for i, row in enumerate(pool):

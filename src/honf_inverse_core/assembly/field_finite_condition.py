@@ -39,6 +39,7 @@ class CandidateTable:
     scores: Compatibility
     order: np.ndarray
     work: dict
+    changes: torch.Tensor | None = None
 
 
 class ProbeFields:
@@ -293,7 +294,7 @@ class FiniteProbeReader:
         work.update(finite_probe_slots=len(motions.index), finite_probe_unique_actions=len(utility),
                     finite_probe_available_slots=len(eligible), finite_preparation_seconds=perf_counter() - started)
         self.last_work = work
-        return CandidateTable(motions, scores, order, work)
+        return CandidateTable(motions, scores, order, work, None if forecast is None else changes)
 
     def rank_probes(self, encoder, decoder, packet):
         table = self.candidate_table(encoder, decoder, packet)
