@@ -41,3 +41,17 @@ def test_interval_realizes_the_anchor_before_the_extra_motion(law):
     assert stage['members'][0][1] == current[0, 1]
     np.testing.assert_allclose((stage['members'] - anchor) / scales[:2], result.offset.reshape(2, 3), atol=1.e-10)
     assert stage['power_total'] == pytest.approx(source['power_bounds'][1], abs=1.e-10)
+
+
+def test_incremental_features_use_pair_disagreement_and_admissible_matching():
+    from channelthermal.inverse.field_interval_search import correction_features
+
+    members = np.array([[1.6, 2., 1.1], [6., 3., 1.3]])
+    source = dict(members=members, member_ids=['left', 'right'], locked_survival=[False, False],
+                  locked_axes=[[False] * 3] * 2)
+    first = dict(members=members, features=[.3, 0., -.1], forecast=[1., 2.], linear=[.9, .8])
+    other = dict(members=members[::-1], features=[.2, .1, .1], forecast=[4., 6.], linear=[3.9, 5.])
+    features = correction_features(source, first, other)
+    np.testing.assert_allclose(features, [.2, .1, -.1, .2, 0., 5., .3, .1, -.1], atol=1.e-9)
+    source['locked_survival'][0] = True
+    assert correction_features(source, first, other)[4] > 0.
