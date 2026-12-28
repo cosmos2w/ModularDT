@@ -16,6 +16,14 @@ from .field_verification import FACTORS
 from .inventory_geometry import LOWER, UPPER
 
 
+class MissingSlopeSupport(ValueError):
+    """An executed alternate forecast lacks a mandatory physical observation."""
+
+    def __init__(self, work):
+        super().__init__("Incomplete mandatory support for the requested response")
+        self.work = work
+
+
 def chart_constraints(binding, anchor):
     """Translate absolute bounds to *extra* normalized motion from the physical anchor."""
     values, vectors = np.linalg.eigh(binding.projector)

@@ -12,7 +12,7 @@ from honf_inverse_core.assembly.field_verification import screen_order
 
 from .field_amplitudes import prescribed_draws
 from .field_correction import projected_draws
-from .field_interval import IntervalCompetition, pattern_projection
+from .field_interval import IntervalCompetition, MissingSlopeSupport, pattern_projection
 from .joint_service import matched_inputs
 from .field_progress import admissible_distance
 from .field_verification import FACTORS
@@ -152,11 +152,17 @@ class IntervalSearch(IntervalCompetition):
         forecasts, generated = {}, []
         if kind != 'direct' and probes:
             indices = [p['probe_index'] for p in probes]
-            mapping = self.prepare_map(parent, packet, table, projection=self.projection)
-            choices = ([dict(mode='zero') for _ in indices] if kind == 'zero' else
-                       self.alternatives(parent, packet, table, indices, mapping, seed, slots[0], radii))
-            generated, report['interval'] = self.challengers(
-                parent, packet, table, indices, mapping, slots[0], choices, forecasts)
+            try:
+                mapping = self.prepare_map(parent, packet, table, projection=self.projection)
+            except MissingSlopeSupport as error:
+                # The paid direct pair still competes. Never silently switch
+                # providers or fit a different subset when support is missing.
+                report['interval'] = dict(error.work, unavailable=True, solves=0)
+            else:
+                choices = ([dict(mode='zero') for _ in indices] if kind == 'zero' else
+                           self.alternatives(parent, packet, table, indices, mapping, seed, slots[0], radii))
+                generated, report['interval'] = self.challengers(
+                    parent, packet, table, indices, mapping, slots[0], choices, forecasts)
         rerank = None
         if self.second_weights is not None:
             def rerank(ordered, candidates, features):

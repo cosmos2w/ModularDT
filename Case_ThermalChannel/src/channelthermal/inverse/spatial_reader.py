@@ -15,11 +15,16 @@ PERMITTED[CELLS] = TARGET_MASK
 PERMITTED[:, 3] = False
 
 
+def visible_field_mask(field, sites=SITES):
+    """Physical support for native fields in the supplied cell order."""
+    clearance = np.min(np.linalg.norm(
+        POSITIONS[sites, None] - field.members[None, :, :2], axis=-1), axis=1)
+    return field.valid & PERMITTED[sites] & (clearance >= .45001)[:, None]
+
+
 def visible_observation(observation):
     field = observation.field
-    clearance = np.min(np.linalg.norm(
-        POSITIONS[:, None] - field.members[None, :, :2], axis=-1), axis=1)
-    valid = field.valid & PERMITTED & (clearance >= .45001)[:, None]
+    valid = visible_field_mask(field)
     available = valid.any(1) & (field.module_mass > 0)
     return replace(observation, field=replace(
         field, fields=np.where(valid, field.fields, 0.), valid=valid,
