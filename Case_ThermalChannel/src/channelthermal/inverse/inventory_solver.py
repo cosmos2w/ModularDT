@@ -87,7 +87,8 @@ class _NativeSolver:
         recipe["schema"] = SCHEMA
         self.settings = sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
 
-    def run(self, job, scratch, retry):
+    def run(self, job, scratch, retry, *, refined=False):
+        """Keep the same physical problem and output interval on a twice-finer mesh."""
         started, cpu_started = monotonic(), process_time()
         with TemporaryDirectory(dir=scratch) as directory:
             config = json.loads(json.dumps(self.template))
@@ -97,7 +98,11 @@ class _NativeSolver:
                 num_modules=len(job.members), centers=job.members[:, :2].tolist(),
                 heat_powers=job.members[:, 2].tolist(),
             )
-            if retry:
+            if refined:
+                config["domain"].update(nx=256, ny=128)
+                config["flow"].update(dt=.005, save_stride=100)
+                config["thermal"].update(convergence_tol=2.5e-5, convergence_rel_tol=2.5e-6)
+            if retry or refined:
                 config["thermal"]["max_solve_time"] = 400.
             config["save"].update(root_dir=directory, case_id=job.physical_id, tag="independent")
             cfg = self.sim.materialize_layout(self.sim.config_from_dict(config).finalize())
@@ -138,7 +143,10 @@ class _NativeSolver:
                     raise RuntimeError("Native output is not a verified converged final frame")
                 tensor, raw_frame, _ = self.prep.stack_field_window(raw, selection.selected_rows)
                 window = frames[-10:]
-                if any(float(row["delta_inf"]) > 1.00001e-4 or float(row["delta_l2_rel"]) > 1.00001e-5 for row in window):
+                absolute = config["thermal"]["convergence_tol"]
+                relative = config["thermal"]["convergence_rel_tol"]
+                if any(not (float(row["delta_inf"]) <= 1.00001 * absolute
+                            and float(row["delta_l2_rel"]) <= 1.00001 * relative) for row in window):
                     raise RuntimeError("Native convergence window did not meet the frozen tolerances")
                 with np.load(raw / "grid.npz") as grid:
                     xy = np.stack([grid["x_grid"], grid["y_grid"]], axis=-1)
@@ -147,7 +155,8 @@ class _NativeSolver:
                     "internal": raw_frame["module_internal_temperature"], "disk_mask": raw_frame["module_internal_mask"],
                     "interface": raw_frame["interface_response"], "runtime": actual, "window": window,
                 }
-                if arrays["field"].shape != (64, 128, 5) or not np.isfinite(arrays["field"]).all():
+                shape = (config["domain"]["ny"], config["domain"]["nx"], 5)
+                if arrays["field"].shape != shape or not np.isfinite(arrays["field"]).all():
                     raise RuntimeError("Native solver produced incomplete or nonfinite fields")
                 if not np.array_equal(np.unique(arrays["module_id"]), np.arange(-1, len(job.members))):
                     raise RuntimeError("Native material mask omitted a submitted disk")

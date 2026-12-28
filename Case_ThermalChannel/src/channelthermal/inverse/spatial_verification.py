@@ -198,3 +198,57 @@ def _initial(archives, record, source):
         return native_observations(case["steady_field"][:], case["module_mask"][:] == 0, source["members"])
     key = physical_identity(source["members"], source["reynolds"])
     return _physical(archives["fresh" if panel == "episodes" else panel], key, source["members"], source["reynolds"])
+
+
+def material_reference(fields, module_ids, members, receivers):
+    """Independently integrate material temperatures, source loads and outlet flow.
+
+    Reconstruct cell ownership from the prescribed centers, then use the
+    solver's own labels to verify every weighted corner. Both meshes cover
+    the same outlet slab of width 12/128. No learned reader is involved.
+    """
+    from .assembly_bank import DOMAIN
+    from .finite_request import interior_summary
+
+    fields = np.asarray(fields)
+    module_ids = np.asarray(module_ids)
+    members = np.asarray(members, dtype=float)
+    receivers = np.asarray(receivers)
+    if (module_ids.shape not in ((64, 128), (128, 256))
+            or fields.shape != module_ids.shape + (5,) or not np.isfinite(fields).all()
+            or static_failures(members) or receivers.shape != (2,) or receivers.dtype.kind not in "iu"
+            or len(np.unique(receivers)) != 2 or receivers.min() < 0 or receivers.max() >= len(members)):
+        raise ValueError("Expected native or refined Thermal fields and two distinct original receivers")
+    ny, nx = module_ids.shape
+    cell = np.array([DOMAIN["lx"] / nx, DOMAIN["ly"] / ny])
+    radius = DOMAIN["module_radius"]
+    x = (np.arange(nx) + .5) * cell[0]
+    y = (np.arange(ny) + .5) * cell[1]
+    counts = []
+    for i, (cx, cy, _) in enumerate(members):
+        solid = np.hypot(x[None] - cx, y[:, None] - cy) <= radius
+        if not np.array_equal(solid, module_ids == i):
+            raise ValueError("Solver cells do not match the submitted solid identity")
+        counts.append(int(solid.sum()))
+    width = nx // 128
+    if (module_ids[:, -width:] != -1).any() or not np.array_equal(np.unique(module_ids), np.arange(-1, len(members))):
+        raise ValueError("Invalid fluid outlet or module labels")
+    axis = np.linspace(-1., 1., 64)
+    local = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+    local = local[np.linalg.norm(local, axis=1) <= .70]
+    positions = members[receivers, None, :2] + radius * local
+    fraction = positions / cell - .5
+    lower = np.floor(fraction).astype(int)
+    fraction -= lower
+    temperature = np.zeros(positions.shape[:-1])
+    for offset in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        weight = np.where(offset, fraction, 1. - fraction).prod(axis=-1)
+        cols, rows = np.moveaxis(lower + offset, -1, 0)
+        if ((weight != 0.) & (module_ids[rows, cols] != receivers[:, None])).any():
+            raise ValueError("A weighted material corner falls outside its prescribed solid")
+        temperature += weight * fields[rows, cols, 4]
+    summary = interior_summary(local, temperature)
+    flux = fields[:, -width:, 0].astype(float).sum(axis=0) * cell[1]
+    source = np.array(counts) * cell.prod() * members[:, 2]
+    return dict(values=np.r_[summary.pop("mean"), flux.mean()], cell_counts=counts, source_by_module=source,
+                source_total=source.sum(), outlet_edge=flux[-1], points_per_disk=len(local), **summary)

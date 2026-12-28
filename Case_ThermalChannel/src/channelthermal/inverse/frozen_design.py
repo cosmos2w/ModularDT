@@ -91,6 +91,17 @@ class ThermalChart:
         layout = project(self.source, self.final, self.active, values)[self.final]
         return None if self.failures(layout) else layout
 
+    def relocate(self, delta):
+        """Apply up to two root-relative moves in diameters without projection or load changes."""
+        delta = np.asarray(delta, float)
+        if delta.shape != self.root[:, :2].shape or not np.isfinite(delta).all():
+            raise ValueError("Expected a finite planar displacement for every original member")
+        if np.count_nonzero(delta.any(axis=1)) > 2 or (np.linalg.norm(delta, axis=1) > 1. + 1.e-12).any():
+            return None
+        layout = self.root.copy()
+        layout[:, :2] += (2. * DOMAIN["module_radius"]) * delta
+        return None if self.failures(layout) else layout
+
     def motion(self, layout):
         layout = np.asarray(layout, float)
         if layout.shape != self.root.shape:
@@ -111,11 +122,11 @@ def _exterior(values, valid, cells, reynolds):
                             frame="thermal_native_cell_centers", scenario=float(reynolds))
 
 
-def _material(raw, source, material_id):
+def _material(raw, source, material_ids):
     exterior = _exterior(raw.fields, visible_field_mask(raw), SITES, source["reynolds"])
     return bind_material_temperature(
         raw.fields, raw.members, raw.member_ids, domain=DOMAIN, scenario=exterior.scenario,
-        requested_members=(material_id,), exterior=exterior,
+        requested_members=material_ids, exterior=exterior,
     )
 
 
@@ -157,14 +168,26 @@ class FrozenThermalReader:
         else:
             if material_id not in source["member_ids"] or not 1 <= count <= self.query.batch_size:
                 raise ValueError("Material reads need a present heater and a single supported batch")
-            self.query.counter._charge(keys, "dense_material")
-            native = self.native.read_batch(layouts, controls, member_ids=labels, case_keys=keys,
-                                            organization=False, native_grid=True)
-            fields = [_material(raw, source, material_id).field for raw in native]
+            observations = self.materials(source, layouts, (material_id,), key=key)
+            fields = [obs.field for obs in observations]
             self.last_work = dict(self.native.last_batch_work, distinct_requested_sites=len(rows) * count)
             self.last_timing = dict(self.native.last_batch_timing)
         self.last_timing["seconds"] = perf_counter() - started
         return fields
+
+    def materials(self, source, layouts, material_ids, *, key):
+        """Bind several moving disks and the fixed exterior to one dense read per layout."""
+        layouts = list(layouts)
+        material_ids = tuple(material_ids)
+        if (not 1 <= len(layouts) <= self.query.batch_size or not material_ids
+                or len(set(material_ids)) != len(material_ids) or not set(material_ids) <= set(source["member_ids"])):
+            raise ValueError("Expected a supported batch and distinct original heater IDs")
+        keys = [f"{key}:{i}" for i in range(len(layouts))]
+        self.query.counter._charge(keys, "dense_material")
+        native = self.native.read_batch(layouts, [source["reynolds"]] * len(layouts),
+                                        member_ids=[source["member_ids"]] * len(layouts),
+                                        case_keys=keys, organization=False, native_grid=True)
+        return [_material(raw, source, material_ids) for raw in native]
 
     def paths(self, source, sites, *, key, material_id=None):
         """Charge one parent read and retain the applied query, receiver and original donor slots.
@@ -196,7 +219,7 @@ class FrozenThermalReader:
         indices, values = indices[keep], observed.coefficients[keep]
         attached = rows[rows >= len(SITES)]
         if len(attached):
-            material = _material(observed.field, source, material_id)
+            material = _material(observed.field, source, (material_id,))
             added, coefficients = material.applied_paths(observed, attached)
             indices = np.vstack((indices, added))
             values = np.concatenate((values, coefficients))

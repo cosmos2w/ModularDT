@@ -89,3 +89,20 @@ class CentroidAssessment:
         flow = self.initial_flow + anchor.exact.values[1] * self.scales["operations"]["flow"]
         factors = np.where(anchor.guards, 1., self.initial_flow / flow)
         return [replace(m, values=m.values * factors, bounds=m.bounds * factors[:, None]) for m in measurements]
+
+
+def interior_summary(local, temperatures):
+    """Integrate both halves and diagonal pairs, then repeat on a fitted affine field."""
+    local, temperatures = np.asarray(local, float), np.asarray(temperatures, float)
+    x, y = local.T
+    masks = np.stack([x < 0, x > 0, x*y < 0, x*y > 0])
+    if (temperatures.ndim != 2 or temperatures.shape[1] != len(local)
+            or not masks.any(axis=1).all() or not np.isfinite(temperatures).all()):
+        raise ValueError("Expected finite temperatures on both material halves and diagonal pairs")
+    basis = np.column_stack([np.ones(len(x)), local])
+    fit, _, rank, _ = np.linalg.lstsq(basis, temperatures.T, rcond=None)
+    if rank < 3:
+        raise ValueError("Cannot determine both material first moments")
+    weights = masks / masks.sum(1, keepdims=True)
+    return dict(mean=temperatures.mean(axis=1), peak=temperatures.max(axis=1),
+                regions=temperatures @ weights.T, plane=fit.T @ (weights @ basis).T, coefficients=fit.T)

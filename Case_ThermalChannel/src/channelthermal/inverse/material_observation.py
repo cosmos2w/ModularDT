@@ -132,3 +132,43 @@ class ThermalMaterialReader(ProjectedValueReader):
     def read(self, keys, members, reynolds, member_ids, *, include_native=False):
         observations, native = super().read(keys, members, reynolds, member_ids)
         return (observations, native) if include_native else observations
+
+
+def interior_temperatures(material, requested_members, *, domain, radius_fraction=.70):
+    """Gather equal-area interior samples and their native quadrature for applied paths.
+
+    The enclosing disk uses unit-radius local coordinates. A nonzero corner
+    outside the named solid invalidates the observation, even if it is inside
+    a different solid. The final rows of the field are the attached samples.
+    """
+    if not 0. < radius_fraction <= 1.:
+        raise ValueError("Expected a positive fraction of the module radius")
+    names = tuple(requested_members)
+    count = len(material.corner_ids)
+    if not names or len(set(names)) != len(names) or count % len(names):
+        raise ValueError("Expected the distinct attached member IDs in observation order")
+    field = material.field
+    n = count // len(names)
+    if field.attachment_ids[-count:] != tuple(name for name in names for _ in range(n)):
+        raise ValueError("Material support and original member IDs disagree")
+    local = field.local_positions[-count:].reshape(len(names), n, 2)
+    selected = np.linalg.norm(local[0], axis=1) <= radius_fraction
+    if not selected.any() or not (local == local[0]).all():
+        raise FieldSupportUnavailable("Expected a shared interior stencil with positive measure")
+    retained = np.tile(selected, len(names))
+    if not field.valid[-count:, 4][retained].all():
+        raise FieldSupportUnavailable("A required material sample is invalid")
+    corners = material.corner_ids[retained].reshape(len(names), -1, 4)
+    weights = material.corner_weights[retained].reshape(corners.shape)
+    nx, ny = domain["nx"], domain["ny"]
+    xy = (np.stack((corners % nx, corners // nx), axis=-1) + .5) * [domain["lx"]/nx, domain["ly"]/ny]
+    centers = material.members[[material.member_ids.index(name) for name in names], :2]
+    radii = np.linalg.norm(xy - centers[:, None, None, :], axis=-1)
+    if ((weights != 0.) & (radii > domain["module_radius"])).any():
+        raise FieldSupportUnavailable("A weighted native cell falls outside its named solid")
+    quadrature = []
+    for index, coeff in zip(corners, weights, strict=True):
+        total = np.bincount(index.ravel(), weights=coeff.ravel()) / len(index)
+        active = np.flatnonzero(total)
+        quadrature.append(dict(zip(active.tolist(), total[active].tolist(), strict=True)))
+    return local[0, selected], field.values[-count:, 4][retained].reshape(len(names), -1), quadrature

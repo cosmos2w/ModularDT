@@ -79,3 +79,57 @@ def directions(chart, ordinal, mass, distances, policy):
                                pivot=int(index), residual=float(norms[index])))
             break
     return chosen
+
+
+def relocation_masses(mass, distances, available, policy):
+    """Integrate paths after replacing each receiver's accessible donors if requested.
+
+    Axes are measurement, physical receiver and movable member. A measurement
+    without a permitted path gives both policies the same uniform coverage.
+    """
+    if policy not in ("honf", "distance"):
+        raise ValueError("Unknown relocation policy")
+    paths = np.array(mass, dtype=float, copy=True)
+    if paths.ndim == 2:
+        paths = paths[:, None, :]
+    offsets = np.asarray(distances, float)
+    if offsets.ndim == 2:
+        offsets = offsets[:, None, :]
+    if (paths.ndim != 3 or paths.shape != offsets.shape or not len(available)
+            or min(available) < 0 or max(available) >= paths.shape[-1]):
+        raise ValueError("Expected aligned paths and permitted member IDs")
+    paths[:, :, ~np.isin(np.arange(paths.shape[-1]), available)] = 0.
+    result = []
+    for row, distance in zip(paths, offsets, strict=True):
+        weights = allocation_mass(row, distance, 0, "geometry" if policy == "distance" else "organized")
+        result.append(weights.sum(axis=0))
+    integrated = np.stack(result)
+    empty = integrated.sum(axis=1) == 0
+    integrated[np.ix_(empty, available)] = 1.
+    return integrated / integrated.sum(axis=1, keepdims=True), empty
+
+
+def relocation_groups(available, ordinal, importance):
+    """Choose common axes and then a singleton, two pairs and a seeded exploration."""
+    from itertools import combinations
+
+    if len(set(available)) != len(available) or len(available) < 3:
+        raise ValueError("Relocation requires at least three distinct eligible movers")
+    rng = np.random.default_rng([2026122819, ordinal])
+    order = list(map(int, rng.permutation(available)))
+    # Exhaust a permutation before repeating movers. With only three left
+    # after a lock, alternate pair signs to span the four common directions.
+    common = [tuple(order[k % len(order)] for k in (2*i, 2*i+1)) for i in range(4)]
+    scores = np.array(importance, float, copy=True)
+    groups = []
+    pairs = list(combinations(available, 2))
+    for size in (1, 2, 2):
+        pool = [g for g in combinations(available, size) if g not in groups]
+        chosen = max(pool, key=lambda g: sum(scores[k] for k in g))
+        groups.append(chosen)
+        scores[list(chosen)] *= .5
+    unseen = [g for g in pairs if g not in groups and not any(set(g) == set(h) for h in common)]
+    if not unseen:
+        unseen = [g for g in pairs if g not in groups]
+    groups.append(unseen[rng.integers(len(unseen))])
+    return common, groups
