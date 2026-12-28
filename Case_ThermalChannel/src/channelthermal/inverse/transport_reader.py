@@ -16,7 +16,7 @@ from honf_runtime.relation_anchored_inference import restore_relation_anchored_p
 
 from ..native_design import build_native_design, build_native_field_inputs, score_native_design
 from ..native_observations import native_cell_center_stencil
-from .assembly_bank import RequestCompiler
+from .assembly_bank import CONTROLS, DOMAIN, FIXED_CONDITIONS, RequestCompiler
 from .assembly_evaluation import _PUBLIC_FIELDS
 from .constrained_reader import _organization_evidence
 from .local_assembly import QUERY_IDS
@@ -25,6 +25,19 @@ from .local_assembly_assessment import _geometry_support, _numbers, _reduction_v
 TRANSPORT_TEACHER_RUN = "2026-12-14_Protected_Factual_Response_Retained_Activations_Thermal_Train600_Fresh_R17_22"
 TRANSPORT_TEACHER_EPOCH = 5000
 TRANSPORT_TEACHER_WEIGHTS = "averaged"
+
+
+@dataclass
+class _PrescribedCells:
+    """Physical inputs for batched prediction, without fitted request statistics."""
+
+    domain: dict
+    controls: tuple
+    fixed_conditions: dict
+    cell_indices: np.ndarray
+    positions: np.ndarray
+    normalized_positions: np.ndarray
+    query_ids: tuple
 
 
 @dataclass(frozen=True)
@@ -130,10 +143,35 @@ class TransportReader:
 
     def __init__(self, round1_root: Path, checkpoint: Path, *, device):
         self.compiler = RequestCompiler(Path(round1_root))
-        self.checkpoint = Path(checkpoint).resolve(strict=True)
-        self.device = torch.device(device)
         if self.compiler.query_ids != QUERY_IDS or len(np.unique(self.compiler.cell_indices)) != len(QUERY_IDS):
             raise ValueError("The Thermal transport reader needs the original 32 distinct public cells.")
+        self._configure(checkpoint, device)
+
+    @classmethod
+    def from_native_cells(cls, checkpoint, cells, *, device, domain=DOMAIN, controls=CONTROLS,
+                          conditions=FIXED_CONDITIONS):
+        """Bind exact native stencils, with IDs supplied by the caller at each read_batch."""
+        cells = np.asarray(cells)
+        controls = tuple(controls)
+        if (domain != DOMAIN or conditions != FIXED_CONDITIONS or not controls
+                or not set(controls) <= set(CONTROLS)):
+            raise ValueError("Unsupported domain or boundary conditions for the frozen Thermal predictor")
+        nx, ny = domain["nx"], domain["ny"]
+        if (cells.ndim != 1 or not len(cells) or cells.dtype.kind not in "iu"
+                or np.any(cells < 0) or np.any(cells >= nx * ny) or len(np.unique(cells)) != len(cells)):
+            raise ValueError("Expected distinct native Thermal cell indices")
+        cells = cells.astype(np.int64)
+        axes = np.array([domain["lx"], domain["ly"]])
+        xy = (np.column_stack((cells % nx, cells // nx)) + .5) * axes / (nx, ny)
+        reader = cls.__new__(cls)
+        reader.compiler = _PrescribedCells(dict(domain), controls, dict(conditions), cells,
+                                            xy, xy / axes, tuple(f"cell_{i:04d}" for i in cells))
+        reader._configure(checkpoint, device)
+        return reader
+
+    def _configure(self, checkpoint, device):
+        self.checkpoint = Path(checkpoint).resolve(strict=True)
+        self.device = torch.device(device)
         self.last_batch_timing = {}
         self.last_batch_work = {}
 
@@ -255,7 +293,7 @@ class TransportReader:
 
     @torch.inference_mode()
     def read_batch(self, members, reynolds, *, member_ids=None, case_keys=None, organization=True, native_grid=False):
-        """Measure the 32 public cells with either a compact union or all native grid receivers."""
+        """Measure the bound cells with either a compact union or all native receivers."""
         started = perf_counter()
         rows = [np.asarray(row, dtype=np.float64) for row in members]
         batch = len(rows)
@@ -331,6 +369,8 @@ class TransportReader:
             **from_core,
             **from_decode,
         }
+        if isinstance(self.compiler, _PrescribedCells):
+            self.last_batch_work["native_union_rows_with_padding"] = int(prepared.union.grid_indices.numel())
         observations = [
             self._observation(
                 fields[index], fluid[index], supported[index], rows[index], original, timing,

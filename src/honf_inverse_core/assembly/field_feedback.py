@@ -83,7 +83,8 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
                        random_keys=None, initial_read=None, correct=None, online_rank=None, repeat_initial=False,
                        fixed_prefix=False, on_charge=None, compile_request=remaining_field_request,
                        evaluate=evaluate_field_goal, sample_batch=None, correct_batch=None,
-                       on_round_start=None, on_round=None, verify=None, allow_update=None):
+                       on_round_start=None, on_round=None, verify=None, allow_update=None,
+                       choose_return=None):
     """Observe an immutable start and charge each proposal before executing it.
 
     The adapter returns immutable states and identities that include their fixed
@@ -99,6 +100,10 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
     An optional verifier receives both reads before eligibility. Its point
     decision governs guard survival and its expected progress orders all
     eligible choices including hold. Compilation always uses public fields.
+
+    An optional choose_return(incumbent, eligible) can apply a common tie
+    band to the whole batch. Only a nominated, eligible snapshot or the
+    incumbent may be returned. Search contexts can evolve independently.
 
     A batched sampler can receive all keys for a round at once, after every slot
     has been charged. Its optional batch corrector receives those motions with
@@ -217,8 +222,14 @@ def run_field_feedback(start, goal, *, identify, observe, realize, budget, sampl
         if round_edit is not None:
             if best_edit is None or round_edit.rank < best_edit.rank:
                 best_edit = round_edit
-            if round_edit.rank < incumbent.rank:
-                incumbent = round_edit
+            if choose_return is None:
+                if round_edit.rank < incumbent.rank:
+                    incumbent = round_edit
+            else:
+                winner = choose_return(incumbent, eligible)
+                if winner is not incumbent and not any(winner is item for item in eligible):
+                    raise ValueError("A return must be an eligible nomination or the incumbent")
+                incumbent = winner
         next_parent = parent
         if allow_update is not None:
             # Restarting changes the next observation frame only. A safe

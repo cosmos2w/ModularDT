@@ -7,6 +7,8 @@ import numpy as np
 from .inventory_capture import InventoryCapture
 from .inventory_reader import InventoryReader
 from .multiregion_operations import CELLS, INLET, OUTLET, TARGET_MASK
+from .redesign_service_reading import ServiceReader
+from .transport_reader import TransportReader
 
 SITES = np.arange(8192)
 POSITIONS = (np.column_stack((SITES % 128, SITES // 128)) + .5) * (6 / 64)
@@ -35,6 +37,14 @@ class SpatialReader(InventoryReader):
     """Install the complete physical cell map before building any read stencil."""
 
     inlet, outlet = CELLS[INLET], CELLS[OUTLET]
+
+    @classmethod
+    def from_prescribed(cls, checkpoint, *, device, ledger, quota):
+        """Use the same full public dispatch without loading a request bank."""
+        reader = cls.__new__(cls)
+        reader.native = TransportReader.from_native_cells(checkpoint, SITES, device=device)
+        reader.counter = ServiceReader(reader.native, mode="batched_dense", ledger=ledger, quota=quota)
+        return reader
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

@@ -80,3 +80,47 @@ def soft_temperature_request(support, scales, orientation, ordinal):
     target = pref.scale * (CONTRASTS.T @ rotated_directions(ordinal)[orientation])
     by_site = {i: level for group, level in zip(support["sites"], target, strict=True) for i in group}
     return replace(request, preferences=(replace(pref, desired=[by_site[i] for i in pref.sites]),))
+
+
+def moment_modes(support, ordinal):
+    """Equal-area unit modes for a regional and a within-region transport change."""
+    groups = np.asarray(support["sites"], dtype=int)
+    if groups.shape != (3, 64) or np.unique(groups).size != groups.size:
+        raise ValueError("Expected three disjoint 8 by 8 regions")
+    xy = XY[groups]
+    local = (xy - xy.mean(1, keepdims=True)) / np.ptp(xy, axis=1, keepdims=True)
+    angle = np.random.default_rng([2026122811, ordinal]).uniform(0., 2 * np.pi)
+    slope = local @ np.array([np.cos(angle), np.sin(angle)])
+    slope -= slope.mean(1, keepdims=True)
+    modes = np.column_stack((np.repeat(CONTRASTS[0], 64) * np.sqrt(3),
+                             slope.ravel() / np.sqrt(np.mean(slope**2))))
+    return groups.ravel(), modes
+
+
+def moment_request(support, scales, orientation, ordinal):
+    """Preserve both engineering guards and replace only the second transport axis."""
+    request = transport_request(support, scales, orientation, ordinal)
+    if request is None:
+        return None
+    sites, modes = moment_modes(support, ordinal)
+    reference = legacy_functional("transport").terms[0].reference
+    scale = .5 * family_scale(scales, "temperature", 8, 8) * np.hypot(
+        scales["field_mean"][0], scales["field_std"][0])
+    rows = [row for row in request.hard.rows if row.role == "guard"]
+    for weights, target in zip(modes.T, rotated_directions(ordinal)[orientation], strict=True):
+        terms = tuple(SpatialTerm(int(site), (0, 4), float(weight), reference, "velocity temperature")
+                      for site, weight in zip(sites, np.sqrt(3) * weights / sites.size, strict=True) if weight)
+        rows.append(SpatialRow(terms, "velocity temperature", scale, scale * (target - .25),
+                               scale * (target + .25)))
+    return FieldRequest(compile_condition(rows))
+
+
+def relock(source):
+    """Protect the first freely movable heater, or the first available axis."""
+    locked = np.array(source["locked_axes"], bool)
+    movable = np.flatnonzero(~locked[:, :2].any(axis=1))
+    if movable.size:
+        locked[movable[0], :2] = True
+    elif (~locked).any():
+        locked.flat[np.flatnonzero(~locked)[0]] = True
+    return dict(source, locked_axes=locked.tolist())

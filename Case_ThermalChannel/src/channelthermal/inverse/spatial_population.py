@@ -11,15 +11,17 @@ from .inventory_solver import physical_identity
 from .local_assembly import sample_legal_base
 
 
-def population(excluded, seed=1909):
+def population(excluded, seed=1909, *, per_count=100):
     """Choose by inventory and prescribed flow before generating any fields."""
+    if per_count < 12:
+        raise ValueError("At least twelve layouts per inventory are needed for the reference sample")
     rng = np.random.default_rng(seed)
     order = rng.permutation(REYNOLDS)
     sources, selected = [], []
     seen = set(excluded)
     for offset, count in enumerate((5, 6, 7)):
-        for index in range(100):
-            number = offset * 100 + index
+        for index in range(per_count):
+            number = offset * per_count + index
             control = float(order[(index + offset) % 3])
             total = TOTALS[(index // 3) % 3]
             while True:
@@ -43,7 +45,7 @@ def population(excluded, seed=1909):
                                 required_public=[], allowed_counts=[count - 1, count, count + 1],
                                 power_mode="bounded", power_bounds=[count, 1.5 * count]))
         for j, re in enumerate(order):
-            cells = [s for s in sources[-100:] if s["reynolds"] == re]
+            cells = [s for s in sources[-per_count:] if s["reynolds"] == re]
             selected.extend(cells[k] for k in rng.choice(len(cells), 3 + int(j == offset), replace=False))
     rng.shuffle(selected)
     return sources, selected
