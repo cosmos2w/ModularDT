@@ -99,3 +99,20 @@ def test_deadline_is_inclusive_and_never_uses_late_feedback():
     assert timed_delivery(snapshots, 0.)["primary"] == 0
     assert timed_delivery(snapshots, snapshots[1]["seconds"]) == snapshots[1]
     assert timed_delivery(snapshots, np.inf) == snapshots[-1]
+
+
+def test_graded_residuals_keep_guard_limits_and_exact_compliance():
+    request = RelocationRequest(np.diag([-1., 2., 4.]), (False, True), 1.)
+    harder = request.with_target(2.)
+    changes = np.array([[0., 0., 0.], [-2., 1., .25], [-1.9, -.55, -.3], [-3., 0., .3]])
+    gaps = harder.residuals(changes)
+    np.testing.assert_allclose(gaps, [[1, 0, 0], [0, 0, 0], [.05, .1, .2], [0, 0, .2]])
+    for row, deficits in zip(changes, gaps):
+        exact = harder.assess(np.zeros(3), row).metrics()
+        assert exact["passed"] == (not deficits.any())
+    np.testing.assert_array_equal(request.residuals(changes[2])[1:], gaps[2, 1:])
+    assert request.operator[0, 0] == -1.
+    with pytest.raises(ValueError):
+        request.with_target(0.)
+    with pytest.raises(ValueError):
+        request.residuals([0., np.nan, 1.])

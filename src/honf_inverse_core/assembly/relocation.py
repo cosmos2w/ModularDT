@@ -39,6 +39,29 @@ class RelocationRequest:
         bounds = [[1., np.inf]] + [[-1., 1. if both else np.inf] for both in self.two_sided]
         return Assessment(values, bounds, np.arange(len(values)) != 0)
 
+    def with_target(self, target):
+        """Change the requested gain in physical units, keeping all guard limits."""
+        if not 0 < target < np.inf:
+            raise ValueError("Expected a finite positive target")
+        matrix = self.operator.copy()
+        matrix[0] *= self.target / target
+        return RelocationRequest(matrix, self.two_sided, target)
+
+    def residuals(self, changes):
+        """Return nonnegative deficits in target and guard units, in row order.
+
+        Input has measurements on its last axis and is relative to the hold.
+        A norm of these deficits grades a near miss. Only zero passes all rows.
+        """
+        changes = np.asarray(changes, dtype=float)
+        if (not changes.ndim or changes.shape[-1] != self.operator.shape[1]
+                or not np.isfinite(changes).all()):
+            raise ValueError("Expected a finite change per measurement")
+        projected = changes @ self.operator.T
+        guards = projected[..., 1:]
+        excess = np.where(self.two_sided, abs(guards), -guards) - 1.
+        return np.maximum(0., np.concatenate((1. - projected[..., :1], excess), axis=-1))
+
     def urgency(self, assessment):
         values = assessment.values
         urgency = np.maximum(0., -values)
