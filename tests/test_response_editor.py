@@ -116,3 +116,27 @@ def test_protected_choice_must_improve_each_request():
     preference_loss(mismatch, utility, valid).sum().backward()
     assert mismatch.grad[0, 1, 1] < 0 < mismatch.grad[0, 1, 0]
     assert not mismatch.grad[:, :, 2].any()
+
+
+def test_regression_separates_quantities_and_sums_installations():
+    from honf_inverse_core.assembly.response_editor import ResponseRegression
+
+    context, delta = scene()
+    features = torch.tensor(movement_features(context, delta, np.ones(3))[0])
+    change = torch.tensor([[0., 0., 0.], [.7, -.4, .3], [-.5, .1, -.2], [.2, -.3, .1]])
+    reg = ResponseRegression(3, device="cpu")
+    reg.observe(features[:2], change[:2], [0, 1, 0])
+    reg.observe(features[2:], change[2:], [0, 1, 0])
+    solution = reg.solve()
+    assert not solution[2].any()
+    rows = reg.basis(features)
+    # Independent dual solve using only the few observed responses.
+    for key, positions in enumerate([[0, 2], [1]]):
+        x = rows[:, positions].reshape(-1, rows.size(-1)).double()
+        y = change[:, positions].flatten().double()
+        dual = x.T @ torch.linalg.solve(x @ x.T + .1 * torch.eye(len(x)), y)
+        torch.testing.assert_close(solution[key], dual.float())
+    with pytest.raises(ValueError):
+        reg.observe(features, change, [-1, 0, 1])
+    with pytest.raises(ValueError):
+        reg.observe(features, change * float("nan"), [0, 0, 0])

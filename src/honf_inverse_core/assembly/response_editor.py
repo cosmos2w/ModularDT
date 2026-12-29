@@ -67,6 +67,14 @@ def movement_features(context, layouts, response_scale):
     return features.astype(np.float32), linear.astype(np.float32)
 
 
+def guarded_scores(projections, two_sided):
+    """Apply one priority and any protective rows, all in request units."""
+    gain = projections[..., 0, :]
+    guards = projections[..., 1:, :]
+    severity = torch.where(two_sided[..., 1:, None], guards.abs(), -guards).amax(-2)
+    return 3 * torch.tanh(gain) - F.softplus(3 * (severity - 1))
+
+
 class ResponseEditor(nn.Module):
     """Score joint actions using one shared per-location potential and a probe residual."""
 
@@ -82,11 +90,64 @@ class ResponseEditor(nn.Module):
         score = self.potential(features).squeeze(-1)
         signed = (score[..., 1] - score[..., 0]).sum(-1) + self.probe_weight * linear
         projections = (operator @ (scale[:, None] * signed).transpose(1, 2)[:, None])
-        gain = projections[:, :, 0]
-        guards = projections[:, :, 1:]
-        severity = torch.where(two_sided[:, :, 1:, None], guards.abs(), -guards).amax(2)
-        logits = 3 * torch.tanh(gain) - F.softplus(3 * (severity - 1))
-        return logits.masked_fill(~valid[:, None], -1.e4), signed, gain
+        logits = guarded_scores(projections, two_sided)
+        return logits.masked_fill(~valid[:, None], -1.e4), signed, projections[:, :, 0]
+
+
+class ResponseRegression:
+    """Fit a fixed spatial basis from observed changes, with no gradient training.
+
+    Each row of the normal equations is an action at a measurement. Pool by
+    physical quantity, so that only compatible measurements share coefficients.
+    Use unpadded tensors and remove unobserved actions before accumulation.
+    """
+
+    def __init__(self, quantities, *, device, penalty=0.1):
+        if quantities < 1 or not np.isfinite(penalty) or penalty <= 0:
+            raise ValueError("Positive regularization and quantity count required")
+        self.penalty = penalty
+        centers = torch.tensor([-14., -8., -4., -2., -1., 0., 1., 2., 4., 8., 14.], device=device)
+        self.knots = torch.cartesian_prod(centers, centers)
+        width = 4 * len(self.knots)
+        self.normal = torch.zeros(quantities, width, width, device=device, dtype=torch.float64)
+        self.rhs = torch.zeros(quantities, width, device=device, dtype=torch.float64)
+
+    def basis(self, features):
+        """Take differences of Gaussian potentials at the same physical knots."""
+        offsets = features[..., :2] * 10
+        scale = .7 + .28 * self.knots.abs()
+        distance = (offsets[..., None, :] - self.knots) / scale
+        values = torch.exp(-.5 * distance.square().sum(-1))
+        diff = values[..., 1, :] - values[..., 0, :]
+        # Spacing, prescribed power and membership in the monitored pair.
+        attrs = features[..., 0, [9, 10, 12]]
+        terms = torch.cat((diff, *(diff * value[..., None] for value in attrs.unbind(-1))), -1)
+        return terms.sum(-2)
+
+    @torch.no_grad()
+    def observe(self, features, changes, quantities):
+        """Accumulate one installation. Changes have axes (action, measurement)."""
+        if (features.ndim != 5 or features.shape[:2] != changes.shape
+                or len(quantities) != changes.shape[1] or not torch.isfinite(changes).all()):
+            raise ValueError("Supply one finite change per observed action and measurement")
+        quantities = np.asarray(quantities)
+        if (quantities.ndim != 1 or quantities.dtype.kind not in "iu"
+                or (quantities < 0).any() or (quantities >= len(self.rhs)).any()):
+            raise ValueError("Unknown measurement quantity")
+        rows = self.basis(features)
+        for key in np.unique(quantities):
+            mask = torch.as_tensor(quantities == key, device=features.device)
+            x = rows[:, mask].reshape(-1, rows.size(-1)).double()
+            y = changes[:, mask].flatten().double()
+            self.normal[key] += x.T @ x
+            self.rhs[key] += x.T @ y
+
+    def solve(self):
+        """Return one coefficient vector per quantity. Unobserved types give zero."""
+        identity = torch.eye(self.rhs.size(1), device=self.rhs.device)
+        return torch.linalg.solve(
+            self.normal + self.penalty * identity, self.rhs[..., None]
+        ).float().squeeze(-1)
 
 
 def preference_loss(logits, utility, valid):
