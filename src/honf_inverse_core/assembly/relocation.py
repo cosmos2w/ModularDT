@@ -123,8 +123,17 @@ def _adjustment(bank, origin, group, radius):
     return step, model, info["status"]
 
 
+def common_movements(xy, available, ordinal):
+    """Yield both poles of the public, request-independent probe directions."""
+    common, _ = relocation_groups(available, ordinal, np.zeros(len(xy)))
+    for i, group in enumerate(common):
+        direction = _axis(np.shape(xy), group, i % 2, i >= 2)
+        for sign in (-1, 1):
+            yield sign * .25 * direction, group, sign
+
+
 def search_relocations(observer, request, xy, available, *, policy, ordinal,
-                       interchangeable=(), clock=perf_counter):
+                       interchangeable=(), clock=perf_counter, propose=None):
     """Issue 8 common, 8 allocated and 12 feedback slots. Record timed prefixes.
 
     Every delta is relative to the original site. A batch becomes deliverable
@@ -137,7 +146,8 @@ def search_relocations(observer, request, xy, available, *, policy, ordinal,
     zero = np.zeros(shape)
     root, = observer.read([zero], paths=True)
     mass, fallback = relocation_masses(root.get("receiver_mass", root["mass"]),
-                                       root.get("receiver_distance", root["distance"]), available, policy)
+                                       root.get("receiver_distance", root["distance"]), available,
+                                       policy if propose is None else "distance")
     if mass.shape != (request.operator.shape[1], shape[0]):
         raise ValueError("Path and physical measurement identities differ")
     bank, snapshots, seen = [], [], set()
@@ -154,7 +164,7 @@ def search_relocations(observer, request, xy, available, *, policy, ordinal,
             if (len(movers) <= 2 and set(movers).issubset(available)
                     and np.linalg.norm(delta, axis=1).max() <= 1. + 1.e-12
                     and observer.legal(delta)):
-                key = tuple(delta.ravel())
+                key = getattr(observer, "physical_id", lambda d: tuple(d.ravel()))(delta)
                 status = "duplicate" if key in seen else "pending"
                 seen.add(key)
         row = dict(layout=delta, source=source, parent=parent, status=status, assessment=None,
@@ -181,12 +191,9 @@ def search_relocations(observer, request, xy, available, *, policy, ordinal,
 
     reserve(zero, "root")
     read(0)
-    common, _ = relocation_groups(available, ordinal, np.zeros(len(xy)))
-    for i, group in enumerate(common):
-        direction = _axis(shape, group, i % 2, i >= 2)
-        for sign in (-1, 1):
-            reserve(sign * .25 * direction, "common", group=group, sign=sign)
-        if i % 2:
+    for delta, group, sign in common_movements(xy, available, ordinal):
+        reserve(delta, "common", group=group, sign=sign)
+        if (len(bank) - 1) % 4 == 0:
             read(len(bank)-4)
             nominate()
     model = _fit(bank, 0, chart)
@@ -194,10 +201,21 @@ def search_relocations(observer, request, xy, available, *, policy, ordinal,
     best = bank[snapshots[-1]["primary"]]
     urgency = request.urgency(best["assessment"])
     _, groups = relocation_groups(available, ordinal, urgency @ mass)
-    for group in groups:
-        direction = _direction(shape, group, model, bank[0]["assessment"])
-        for sign in (-1, 1):
-            reserve(sign * .5 * direction, "allocated", group=group, sign=sign)
+    if propose is None:
+        for group in groups:
+            direction = _direction(shape, group, model, bank[0]["assessment"])
+            for sign in (-1, 1):
+                reserve(sign * .5 * direction, "allocated", group=group, sign=sign)
+    else:
+        # Both editors retain the distance fallback groups for a hold anchor.
+        draws = list(propose(request, tuple(bank), tuple(available)))
+        if len(draws) != 8:
+            raise ValueError("A proposal batch must supply exactly eight attempts")
+        for delta, group, metadata in draws:
+            movers = tuple(np.flatnonzero(np.linalg.norm(delta, axis=1)))
+            if sorted(group) != list(movers) or not movers:
+                raise ValueError("Group must identify the realized displacement")
+            reserve(delta, "sample", group=tuple(group), proposal=metadata)
     read(9)
     nominate()
     radii = {}

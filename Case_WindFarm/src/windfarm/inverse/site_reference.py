@@ -87,13 +87,20 @@ def _mean(velocity, valid, axes, faces, box, method, ramp):
     return float(np.sum(tensor * speeds) / volume)
 
 
-def measure_site(data, job, *, archive=False):
+def measure_site(data, job, *, archive=False, strips=False):
     """Validate one job and measure its streamwise field on the prescribed support.
 
     Only historical archive replays may omit faces, run ID and cell validity.
-    Return all four quadrants per receiver, retaining individual integration checks.
+    Return four quadrants by default, or eight lateral strips per receiver.
+    Retain independent integration checks for either readout.
     """
-    nominal, quarters = _validate_job(job)
+    nominal, regions = _validate_job(job)
+    if strips:
+        from .strip_design import STRIP_ORDERS, lateral_strips
+
+        regions = lateral_strips(nominal[job["receiver_ids_target_then_guard"]])
+    label = "strips" if strips else "quarters"
+    count = len(regions)
     for key, expected in (("schema", SCHEMA), ("frame", FRAME), ("units", UNITS),
                           *((key, job[key]) for key in ("job", "source_case", "member_ids", "direction_deg",
                                                        "D_m", "hub_height_m", "reference_wind_mps"))):
@@ -114,7 +121,7 @@ def measure_site(data, job, *, archive=False):
         legacy = np.empty((0, 3, 2))
     elif np.asarray(legacy).shape != (5, 3, 2):
         raise ValueError("Expected five original parity regions")
-    bounds = np.concatenate((quarters, legacy)) * job["D_m"]
+    bounds = np.concatenate((regions, legacy)) * job["D_m"]
     if not np.isfinite(bounds).all() or np.any(bounds[:, :, 0] >= bounds[:, :, 1]):
         raise ValueError("Invalid volume boundaries")
     for i, (name, axis) in enumerate(zip("xyz", axes, strict=True)):
@@ -147,23 +154,23 @@ def measure_site(data, job, *, archive=False):
                       displacements=sorted([[item["id"], item["dx"], item["dy"]]
                                             for item in job["displacements_in_270_axes_D"]]))
     for method in methods:
-        values = np.array([_mean(velocity[..., 0], valid, axes, faces, box, method, 8 <= i < 12)
+        values = np.array([_mean(velocity[..., 0], valid, axes, faces, box, method, count <= i < count + 4)
                            for i, box in enumerate(bounds)])
-        means = values[:8].reshape(2, 4)
-        result["measurements"][method] = dict(quarters=means.tolist(), inflow=means.mean(1).tolist(),
-                                              legacy=values[8:].tolist())
+        means = values[:count].reshape(2, -1)
+        result["measurements"][method] = {label: means.tolist(), "inflow": means.mean(1).tolist(),
+                                          "legacy": values[count:].tolist()}
     # Positive trilinear support and finite streamwise values have already been verified above.
-    q, weights, labels = inflow_quadrature(quarters, job["D_m"])
+    q, weights, labels = inflow_quadrature(regions, job["D_m"], STRIP_ORDERS if strips else (4, 3, 3))
     interp = RegularGridInterpolator(tuple(reversed(axes)), velocity[..., 0], bounds_error=True)
     samples = interp(q[:, ::-1].astype(float) * job["D_m"])
     if not np.isfinite(samples).all():
         raise ValueError("Missing velocity at a quadrature point")
-    values = (np.bincount(labels, weights=samples * weights) / np.bincount(labels, weights=weights)).reshape(2, 4)
-    result["measurements"]["quadrature"] = dict(quarters=values.tolist(), inflow=values.mean(1).tolist())
+    values = (np.bincount(labels, weights=samples * weights) / np.bincount(labels, weights=weights)).reshape(2, -1)
+    result["measurements"]["quadrature"] = {label: values.tolist(), "inflow": values.mean(1).tolist()}
     return result
 
 
-def site_changes(roots, edits, method="faces"):
+def site_changes(roots, edits, method="faces", *, field="inflow"):
     """Combine one site's paired results without pooling unmatched runs or angles."""
     if ([row["direction_deg"] for row in roots] != list(WINDS)
             or [row["direction_deg"] for row in edits] != list(WINDS)):
@@ -185,9 +192,9 @@ def site_changes(roots, edits, method="faces"):
     for root, edit in zip(roots, edits, strict=True):
         if root["source_case"] != edit["source_case"]:
             raise ValueError("Root and edit are from different source cases")
-        differences.append(np.subtract(edit["measurements"][method]["inflow"],
-                                       root["measurements"][method]["inflow"]))
-    return np.stack(differences, axis=1)
+        differences.append(np.subtract(edit["measurements"][method][field],
+                                       root["measurements"][method][field]))
+    return np.stack(differences, axis=0 if field == "strips" else 1)
 
 
 def screened_decisions(changes, epsilon):
@@ -218,3 +225,40 @@ def screened_decisions(changes, epsilon):
         result[name] = dict(adequate=adequate, difference_allowance_mps=(2 * state_error).tolist(),
                             joint_excess_allowance_mps=(4 * state_error).tolist(), decisions=status)
     return result
+
+
+def screen_strip_changes(changes, epsilon_mps):
+    """Screen spatial choices against all four readouts and a common state allowance.
+
+    The bound applies to a scalar region mean in each wind. Propagating it
+    through a center-minus-sides change costs four allowances, then differencing
+    the two single actions, the joint action and the root costs eight.
+    """
+    gains = np.stack([changes[method] for method in ("faces", "midpoint", "trilinear", "quadrature")])
+    if (gains.shape != (4, 3, 2, 8) or not np.isfinite(gains).all()
+            or not np.isfinite(epsilon_mps) or epsilon_mps < 0):
+        raise ValueError("Expected three winds, two receivers, eight strips and a finite state allowance")
+    first = gains[:, :, 0]
+    center = first[:, :, 2:6].mean(2)
+    sides = first[:, :, [0, 1, 6, 7]].mean(2)
+    protected = np.stack((center, sides, gains[:, :, 1].mean(2)), axis=-1)
+    worst = protected.min((1, 2))
+    results = {}
+    for name, limit in (("nominal", epsilon_mps), ("double", 2 * epsilon_mps)):
+        adequate = bool(2 * limit < .025)
+        decisions = {}
+        for target in (.05, .10):
+            choices = {}
+            for role, values in (("center", center), ("sides", sides)):
+                slack = np.minimum(values.mean(1) - target, worst + .05)
+                if adequate and np.all(slack >= 2 * limit):
+                    choices[role] = "hit"
+                elif adequate and np.all(slack < -2 * limit):
+                    choices[role] = "miss"
+                else:
+                    choices[role] = "unresolved"
+            decisions[f"{target:.2f}"] = choices
+        results[name] = dict(adequate=adequate, difference_allowance_mps=2 * limit,
+                             contrast_change_allowance_mps=4 * limit,
+                             contrast_joint_excess_allowance_mps=8 * limit, decisions=decisions)
+    return results

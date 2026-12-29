@@ -62,9 +62,9 @@ def inflow_boxes(centers):
                               for x, y, z in centers for i, j in product((-1, 0), repeat=2)])
 
 
-def inflow_quadrature(quarters, diameter_m):
+def inflow_quadrature(quarters, diameter_m, orders=(4, 3, 3)):
     """Tensor Gauss points in D and integration measures in cubic metres."""
-    rules = [leggauss(order) for order in (4, 3, 3)]
+    rules = [leggauss(order) for order in orders]
     points = np.stack(np.meshgrid(*(x for x, _ in rules), indexing="ij"), axis=-1).reshape(-1, 3)
     weights = np.einsum("i,j,k->ijk", *(w for _, w in rules)).ravel()
     half_width = np.diff(quarters, axis=2)[:, :, 0] / 2

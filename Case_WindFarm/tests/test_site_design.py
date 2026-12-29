@@ -143,3 +143,95 @@ def test_inflow_request_protects_each_wind_even_at_high_average_gain():
         gain = np.full(6, .2)
         gain[axis] = -.051
         assert inflow_request(0).assess(zero, gain).metrics()["margin"] < 0.
+
+
+def test_eight_lateral_strips_protect_each_subregion_in_each_wind():
+    from windfarm.inverse.site_request import strip_request
+
+    zero = np.zeros(48)
+    center = strip_request("center")
+    sides = strip_request("sides")
+    delta = np.zeros((3, 2, 8))
+    delta[:, 0, 2:6] = .06
+    assert center.assess(zero, delta.ravel()).metrics()["passed"]
+    assert not sides.assess(zero, delta.ravel()).metrics()["passed"]
+    delta[:, 0] = delta[:, 0, ::-1]
+    assert center.assess(zero, delta.ravel()).metrics()["passed"]
+    for wind in range(3):
+        for receiver, mask in ((0, [2, 3, 4, 5]), (0, [0, 1, 6, 7]), (1, list(range(8)))):
+            change = np.full((3, 2, 8), .2)
+            change[wind, receiver, mask] = -.051
+            for objective in (center, sides):
+                check = objective.assess(zero, change.ravel()).metrics()
+                assert check["margin"] < 0. and not check["passed"]
+    np.testing.assert_allclose(strip_request("legacy").operator[0].reshape(3, 2, 8)[:, 0], 1 / (24 * .05))
+    for kind in ("monitor_first", "monitor_second"):
+        assert not np.array_equal(center.operator[0], strip_request(kind).operator[0])
+        assert not np.array_equal(sides.operator[0], strip_request(kind).operator[0])
+
+
+def test_strip_quadrature_recomposes_native_box_and_matches_affine_field():
+    from windfarm.inverse.strip_design import STRIP_ORDERS, lateral_strips
+    from windfarm.inverse.site_design import inflow_quadrature
+
+    job, data = fixture()
+    regions = lateral_strips(data["centers_D"][:2])
+    q, w, labels = inflow_quadrature(regions, 80, STRIP_ORDERS)
+    np.testing.assert_allclose(np.bincount(labels, weights=w), np.full(16, 80**3 / 8))
+    means = np.stack([np.average(q[labels == k], axis=0, weights=w[labels == k]) for k in range(16)])
+    np.testing.assert_allclose(means, regions.mean(2), atol=1.e-7)
+    whole = measure_site(data, job)["measurements"]
+    segmented = measure_site(data, job, strips=True)["measurements"]
+    for method, row in segmented.items():
+        np.testing.assert_allclose(row["inflow"], whole[method]["inflow"], atol=1.e-7)
+        strips = np.array(row["strips"])
+        assert strips.shape == (2, 8)
+        np.testing.assert_allclose(strips[:, 2:6].mean(1), strips[:, [0, 1, 6, 7]].mean(1), atol=1.e-7)
+    np.testing.assert_allclose(segmented["trilinear"]["strips"], segmented["quadrature"]["strips"])
+
+
+def test_strip_site_lock_keeps_physical_identity_and_original_frames():
+    from windfarm.inverse.strip_design import InflowStripSite
+
+    site = WindSite(None, list(cases()), [0, 1])
+    unlocked = InflowStripSite(site)
+    locked = InflowStripSite(site, locked=2)
+    zero = np.zeros((5, 2))
+    assert locked.physical_id(zero) == unlocked.physical_id(zero)
+    delta = zero.copy()
+    delta[2, 0] = .12
+    assert unlocked.legal(delta) and not locked.legal(delta)
+    np.testing.assert_allclose(locked.measurement_xy, unlocked.measurement_xy)
+    with pytest.raises(ValueError, match="locked"):
+        locked.read([delta])
+    delta = zero.copy()
+    delta[4, 0] = 1.e-10
+    assert locked.physical_id(delta) == locked.physical_id(zero)
+
+
+def test_strip_resolution_includes_contrast_and_joint_effect():
+    from windfarm.inverse.site_reference import screen_strip_changes
+
+    gains = np.full((3, 2, 8), .1)
+    changes = {method: gains.copy() for method in ("faces", "midpoint", "trilinear", "quadrature")}
+    review = screen_strip_changes(changes, .008)
+    assert review["nominal"]["decisions"]["0.05"]["center"] == "hit"
+    assert review["nominal"]["contrast_change_allowance_mps"] == .032
+    assert review["nominal"]["contrast_joint_excess_allowance_mps"] == .064
+    assert review["double"]["decisions"]["0.05"]["sides"] == "unresolved"
+    changes["quadrature"][1, 1] = -.1
+    assert screen_strip_changes(changes, .008)["nominal"]["decisions"]["0.05"]["center"] == "unresolved"
+
+
+def test_strip_reader_uses_supplied_faces_even_when_midpoints_differ():
+    job, data = fixture()
+    # Move the face at y=32 m within its bracketing centers. The final
+    # crosswind strip at receiver 0 spans y=30..40 m.
+    edge = int(np.argmin(np.abs(data["y_faces_m"] - 32)))
+    assert data["y_faces_m"][edge] == pytest.approx(32.)
+    data["y_faces_m"][edge] = 36.
+    data["velocity_mps"][..., 0] = 0.
+    data["velocity_mps"][:, edge:, :, 0] = 10.
+    result = measure_site(data, job, strips=True)["measurements"]
+    assert result["faces"]["strips"][0][-1] == pytest.approx(4.)
+    assert result["midpoint"]["strips"][0][-1] == pytest.approx(8.)

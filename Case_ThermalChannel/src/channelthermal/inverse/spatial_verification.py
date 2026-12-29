@@ -252,3 +252,27 @@ def material_reference(fields, module_ids, members, receivers):
     source = np.array(counts) * cell.prod() * members[:, 2]
     return dict(values=np.r_[summary.pop("mean"), flux.mean()], cell_counts=counts, source_by_module=source,
                 source_total=source.sum(), outlet_edge=flux[-1], points_per_disk=len(local), **summary)
+
+
+def intake_reference(fields, module_ids, members, receivers):
+    """Integrate the same physical fluid strips by cell centers on either simulator mesh."""
+    row = material_reference(fields, module_ids, members, receivers)
+    fields = np.asarray(fields)
+    ny, nx = fields.shape[:2]
+    x = (np.arange(nx) + .5) * 12 / nx
+    y = (np.arange(ny) + .5) * 6 / ny
+    columns = np.flatnonzero(x >= 11.25)
+    edges = np.linspace(.75, 5.25, 9)
+    strips = []
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        support = np.ix_(np.flatnonzero((y >= lo) & (y < hi)), columns)
+        if (np.asarray(module_ids)[support] != -1).any():
+            raise ValueError("The intake region intersects a solid component")
+        strip = fields[support].astype(float)
+        if strip.shape != (6 * ny // 64, 8 * nx // 128, 5):
+            raise ValueError("The intake support did not preserve physical area")
+        temp, speed = strip[..., 4], strip[..., 0]
+        strips.append([temp.mean(), speed.mean(), temp.max(), (speed * temp).mean()])
+    temp, speed, peak, heat = np.asarray(strips).T
+    row.update(values=np.r_[temp, speed, row["values"]], strip_max=peak, strip_heat=heat)
+    return row

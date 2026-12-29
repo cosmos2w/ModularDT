@@ -49,3 +49,45 @@ Use the same physical ordinal, permissions, ordered movers, and paired signs for
 Use a whole completed prefix for a deadline decision. Include any case preparation preceding the search in the budget. The full search continues for diagnostic scoring. A hold occupies slot zero. A returned alternative has to pass the actual guards and physical distinctness test before counting as a second solution. Only declare interchangeable groups with identical physical attributes and permissions, excluding named and locked members. Remove the locked ID from both the permitted list and any interchangeable group.
 
 Record the exact source controls, checkpoint, input identities, observations and decisions before exposing an independent assessment. Compare policies within each root first. Changes in learned path allocation demonstrate use of the paths. The evidence for improved delivery comes from the paired independent outcomes and their uncertainty.
+
+## Proposing joint movements from a spatial request
+
+For a stationary intake use `CoolingObserver(..., intake=True)` and `intake_request`. Thermal values are eight downstream temperatures, eight streamwise speeds, the two moving material temperatures and outlet flux. For a fixed wind installation use `InflowStripSite(site, locked=...)` and `strip_request("center")` or `strip_request("sides")`. The 48 measurements run through wind, receiver and lateral strip in that order. Both adapters integrate positive observation weights before any signed request. A lock changes the legal probe set and does not change the underlying field.
+
+The editor accepts a root and exactly eight public attempts, including invalid attempts with explicit validity. It proposes a group of one or two original member indices and displacements in the unit disk. The conditional density covers movements before geometry checks. The first four group draws exclude earlier groups while possible. Each of the remaining four draws can reuse a group. A rejected candidate still consumes one slot.
+
+The following callback uses a trusted local checkpoint from the pooled editor. The model weights and the normalization come from the same run. Supply a fixed ordinal from the input list and the same sampling seed for both spatial requests. Member positions use physical diameters. The two receiver indices refer to positions in the original ordered assembly.
+
+```python
+from channelthermal.inverse.relocation import intake_context, intake_request
+from honf_inverse_core.assembly.relocation_editor import RelocationEditor, propose_relocations
+
+editor = RelocationEditor(**checkpoint["dimensions"]).to(device)
+editor.load_state_dict(checkpoint["model"])
+editor.eval()
+route = {"Organized_Field_Editor": "organized", "Geometry_Field_Editor": "geometry"}[
+    checkpoint["configuration"]
+]
+
+
+def propose(request, prefix, available):
+    context = intake_context(
+        prefix, xy=observer.xy, power=source["members"][:, 2], reynolds=source["reynolds"],
+        receivers=observer.indices, available=available, ordinal=ordinal, route=route,
+        normalization=checkpoint["normalization"], members=30, fields=48,
+    )
+    return propose_relocations(editor, context, request, seed=[0, ordinal])
+
+
+request = intake_request([0, 0, 1, 1, 1, 1, 0, 0], [1, 1, 0, 0, 0, 0, 1, 1])
+result = search_relocations(observer, request, observer.xy, observer.available,
+                            policy=route, ordinal=ordinal, propose=propose)
+```
+
+For Wind substitute `windfarm.inverse.strip_design.strip_context`. Provide `frames=site.origins` and `supports` of shape (3, 2, 3) containing each frame's lower and upper bounds in diameters. Pass the site's two receiver indices and permitted movers. Omit the Thermal coordinate, load and Reynolds arguments. The Wind adapter transforms offsets once for each of the three frames. Use `measure_site(..., strips=True)`, `site_changes(..., field="strips")` and `screen_strip_changes` only with independently qualified returns when making physical claims.
+
+## Preparing supervision
+
+Use `relocation_menu.intervention_menu` before any prediction to prescribe the common and additional interventions. Evaluate each distinct physical identity, check support and keep all attempts. `relocation_targets.observed_menu` excludes holds, open-disk violations and near copies of public probes. Retain physical guards in each score and keep measured outcomes separate from forecast labels. `preference_targets` samples a useful group first and then a movement in that group. It also finds pairs that reverse relative preference under two requests with positive guard margins. A missing pair has zero weight.
+
+Use `editor_losses` with `editor_epoch`, `editor_definitions` and `fit_multiregion`. The provider supplies identically padded contexts for both models. For each family, `requests` carries two signed requests from `request_rows`. For each source in forecast then measured order, `tested` marks observed groups, `indices` and `delta` identify two preferred movements followed by the two reversal movements, and `active` marks the two goals and one reversal. Group indices use `group_index` with padded member count. A repeated index denotes one member. The observed-group mask only affects training likelihoods. Deployment uses all permitted groups. Preserve the saved epoch order, scheduled family denominator, normalization, generator state and ordered loss definitions across restarts.

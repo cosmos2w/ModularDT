@@ -1,0 +1,62 @@
+"""Physical intake quadrature, signed request, and independent mesh checks."""
+
+import numpy as np
+import pytest
+from channelthermal.inverse.relocation import INTAKE, intake_request, intake_summary
+from channelthermal.inverse.spatial_conditions import XY
+from channelthermal.inverse.spatial_verification import intake_reference
+
+CENTER = np.isin(np.arange(8), [2, 3, 4, 5])
+
+
+def test_equal_centroids_preserve_affine_means_but_not_quadratic_contrast():
+    x, y = XY[INTAKE].transpose(2, 0, 1)
+    assert x.shape == (8, 48)
+    np.testing.assert_allclose(y.mean(1), .75 + (np.arange(8) + .5) * 4.5 / 8)
+    temp, speed = 2 + x + 3 * y, y / 6
+    summary = intake_summary(temp, speed)
+    for channel in summary['strips'].reshape(2, 8):
+        assert channel[CENTER].mean() == pytest.approx(channel[~CENTER].mean())
+    np.testing.assert_allclose(summary['strip_heat'].mean(), (temp * speed).mean())
+    assert np.all(summary['strip_heat'] > temp.mean(1) * speed.mean(1))
+    assert (y[CENTER]**2).mean() < (y[~CENTER]**2).mean()
+
+
+def test_changed_priority_preserves_measurements_and_both_speed_protections():
+    center, sides = intake_request(CENTER, ~CENTER), intake_request(~CENTER, CENTER)
+    initial = np.zeros(19)
+    edit = np.r_[np.where(CENTER, -.5, .25), np.zeros(8), .25, 1., .09629155]
+    assert center.assess(initial, edit).metrics()['passed']
+    assert not sides.assess(initial, edit).metrics()['passed']
+    assert not intake_request(CENTER, ~CENTER, device=1).assess(initial, edit).metrics()['passed']
+    for index, value in [(0, .251), (16, .251), (8, -.121), (11, -.121), (18, .0963), (18, -.0963)]:
+        breach = edit.copy()
+        breach[index] = value
+        assert center.assess(initial, breach).metrics()['margin'] < 0
+    with pytest.raises(ValueError):
+        intake_request(CENTER, np.zeros(8))
+    with pytest.raises(ValueError):
+        intake_request(CENTER, -1. * CENTER)
+
+
+@pytest.mark.parametrize('scale', (1, 2))
+def test_intake_area_material_identity_and_outlet_width(scale):
+    members = np.array([[2., 2., 1.4], [5., 2., 1.2], [8., 3., 1.8], [6., 4., 1.1]])
+    x, y = np.meshgrid((np.arange(128 * scale) + .5) * .09375 / scale,
+                       (np.arange(64 * scale) + .5) * .09375 / scale)
+    labels = np.full(x.shape, -1)
+    for index, (cx, cy, _) in enumerate(members):
+        labels[np.hypot(x - cx, y - cy) <= .45] = index
+    field = np.zeros((*x.shape, 5))
+    field[..., 0], field[..., 4] = x, 3 * y - x
+    observed = intake_reference(field, labels, members, [2, 3])
+    expected = 3 * (.75 + (np.arange(8) + .5) * 4.5 / 8) - 11.625
+    np.testing.assert_allclose(observed['values'], np.r_[expected, np.full(8, 11.625), 1., 6., 6*(12-.09375/2)])
+    support = (x >= 11.25) & (y >= .75) & (y < 5.25)
+    assert observed['strip_heat'].mean() == pytest.approx((x * field[..., 4])[support].mean())
+    assert max(observed['strip_max']) == field[..., 4][support].max()
+    if scale == 1:
+        np.testing.assert_array_equal(np.sort(INTAKE.ravel()), np.flatnonzero(support))
+    labels[9*scale, 120*scale] = 1
+    with pytest.raises(ValueError, match="identity"):
+        intake_reference(field, labels, members, [2, 3])

@@ -9,6 +9,7 @@ from .assembly_bank import DOMAIN
 from .finite_request import interior_summary
 from .frozen_design import ThermalChart, _material
 from .material_observation import interior_temperatures
+from .inventory_solver import physical_identity
 from .spatial_conditions import DY, XY
 
 
@@ -20,12 +21,46 @@ def cooling_request(priority):
     return RelocationRequest(operator, (False, True), 1.)
 
 
+INTAKE = np.arange(len(XY)).reshape(DOMAIN["ny"], DOMAIN["nx"])[8:56, 120:128].reshape(8, 48)
+
+
+def intake_request(target, protected, *, cooling=.5, device=0):
+    """Reduce weighted intake temperature while guarding cooling, speed and throughput.
+
+    Fields are eight strip temperatures, eight mean streamwise velocities,
+    two moving interior temperatures and the outlet flux, in that order.
+    """
+    weights = np.asarray([target, protected], dtype=float)
+    if (weights.shape != (2, 8) or not np.isfinite(weights).all() or (weights < 0).any()
+            or not (weights.sum(1) > 0).all() or device not in (0, 1)):
+        raise ValueError("Expected two positive intake measures and a named protection")
+    weights /= weights.sum(1, keepdims=True)
+    rows = np.zeros((6, 19))
+    rows[0, :8] = -weights[0] / cooling
+    rows[1, :8] = -weights[1] / .25
+    rows[2, 16 + device] = -1 / .25
+    rows[3:5, 8:16] = weights / .03
+    rows[5, 18] = -1 / .09629155
+    return RelocationRequest(rows, (False, False, False, False, True), cooling)
+
+
+def intake_summary(temperature, velocity):
+    """Report strip means, integrated advective heat and within-strip peaks."""
+    temperature, velocity = np.asarray(temperature, float), np.asarray(velocity, float)
+    if (temperature.ndim != 2 or temperature.shape[0] != 8 or temperature.shape != velocity.shape
+            or not np.isfinite(temperature).all() or not np.isfinite(velocity).all()):
+        raise ValueError("Expected eight finite, equally sampled intake strips")
+    return dict(strip_max=temperature.max(1), strip_heat=(temperature * velocity).mean(1),
+                strips=np.r_[temperature.mean(1), velocity.mean(1)])
+
+
 class CoolingObserver:
     """Bind a dense frozen reader and both original IDs before switching priorities."""
 
-    def __init__(self, reader, source, receivers, *, key):
+    def __init__(self, reader, source, receivers, *, key, intake=False):
         if reader.mode != "dense" or reader.query.batch_size < 8:
             raise ValueError("Use a dense reader with capacity for eight simultaneous layouts")
+        self.intake = intake
         self.names = tuple(receivers)
         if len(set(self.names)) != 2 or len(self.names) != 2:
             raise ValueError("Choose two distinct original member IDs")
@@ -36,12 +71,19 @@ class CoolingObserver:
         nx = DOMAIN["nx"]
         self.outlet = np.arange(nx-1, len(XY), nx)
         self.chart = ThermalChart(source, self.outlet)
+        self.indices = indices
         self.centers = self.chart.root[indices, :2]
         self.xy = self.chart.root[:, :2] / (2 * DOMAIN["module_radius"])
         self.available = np.flatnonzero(self.chart.active[:len(self.xy), :2].all(1)).tolist()
 
     def legal(self, delta):
         return self.chart.relocate(delta) is not None
+
+    def physical_id(self, delta):
+        layout = self.chart.relocate(delta)
+        if layout is None:
+            raise ValueError("Cannot identify an inadmissible displacement")
+        return physical_identity(layout, self.chart.source["reynolds"])
 
     def read(self, deltas, paths=False):
         layouts = [self.chart.relocate(delta) for delta in deltas]
@@ -51,10 +93,14 @@ class CoolingObserver:
         source = self.chart.source
         diameter = 2 * DOMAIN["module_radius"]
         if paths:
-            if len(layouts) != 1 or not np.array_equal(layouts[0], self.chart.root):
+            if len(layouts) != 1 or (not self.intake and not np.array_equal(layouts[0], self.chart.root)):
                 raise ValueError("Capture applied paths only at the unedited root")
-            distances = np.linalg.norm(XY[:, None] - self.centers[None], axis=2)
+            centers = layouts[0][self.indices, :2]
+            distances = np.linalg.norm(XY[:, None] - centers[None], axis=2)
             cells = np.flatnonzero(distances.min(1) <= diameter/2)
+            if self.intake:
+                cells = np.union1d(cells, INTAKE)
+                source = dict(source, members=layouts[0])
             capture = self.reader.paths(source, np.union1d(cells, self.outlet), key=key)
             observations = [_material(capture.field, source, self.names)]
         else:
@@ -67,11 +113,43 @@ class CoolingObserver:
             row = interior_summary(local, temperature)
             flux = DY * obs.field.values[self.outlet, 0].astype(float).sum()
             row["values"] = np.r_[row.pop("mean"), flux]
+            if self.intake:
+                if not obs.field.valid[INTAKE][:, :, [4, 0]].all():
+                    raise ValueError("Missing outlet intake support")
+                row.update(intake_summary(obs.field.values[INTAKE, 4], obs.field.values[INTAKE, 0]))
+                row["values"] = np.r_[row.pop("strips"), row["values"]]
+                row["physical_id"] = physical_identity(layout, source["reynolds"])
             if paths:
                 weights.append(dict.fromkeys(self.outlet, 1 / len(self.outlet)))
                 mass, distance = map(np.stack, zip(*(self.reader.mass(capture, w) for w in weights)))
-                locations = np.vstack((self.centers, XY[self.outlet].mean(0)))
+                locations = np.vstack((centers, XY[self.outlet].mean(0)))
+                if self.intake:
+                    strips = np.stack([self.reader.mass(capture, dict.fromkeys(cells, 1 / len(cells)))[0]
+                                       for cells in INTAKE])
+                    mass = np.concatenate((strips, strips, mass))
+                    distance = np.broadcast_to(distance[0], mass.shape)
+                    positions = XY[INTAKE].mean(1)
+                    locations = np.vstack((positions, positions, locations))
+                    row.update(receiver_xy=capture.environment_positions / diameter,
+                               receiver_role=np.ones(len(capture.environment_ids), dtype=int),
+                               measurement_xy=locations / diameter)
+                    self.last_capture = capture
                 row.update(receiver_mass=mass, receiver_distance=distance / diameter, mass=mass.sum(1),
                            distance=np.linalg.norm(locations[:, None] - layout[None, :, :2], axis=2) / diameter)
             results.append(row)
         return results
+
+
+def intake_context(prefix, *, xy, power, reynolds, **options):
+    """Encode the channel intake, two named interiors and the fixed outlet in diameters."""
+    from honf_inverse_core.assembly.relocation_context import physical_context
+
+    xy = np.asarray(xy)
+    diameter = 2 * DOMAIN["module_radius"]
+    bounds = np.column_stack((xy[:, 0] - 1.45 / diameter, 10.55 / diameter - xy[:, 0],
+                              xy[:, 1] - 1 / diameter, 5 / diameter - xy[:, 1]))
+    strips = np.r_[np.tile(np.arange(8) + .5, 2) / 8 - .5, 0, 0, 0]
+    measures = np.r_[np.full(16, .75 * 4.5 / 8 / diameter**2), np.full(2, np.pi * .35**2), 6 / diameter]
+    return physical_context(prefix, xy=xy, bounds=bounds, power=power, flow=reynolds / 100,
+                            quantities=np.array([0]*8 + [1]*8 + [0, 0, 2]), angles=np.zeros(19),
+                            measures=measures, strips=strips, **options)
