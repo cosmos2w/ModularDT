@@ -235,3 +235,19 @@ def test_strip_reader_uses_supplied_faces_even_when_midpoints_differ():
     result = measure_site(data, job, strips=True)["measurements"]
     assert result["faces"]["strips"][0][-1] == pytest.approx(4.)
     assert result["midpoint"]["strips"][0][-1] == pytest.approx(8.)
+
+
+def test_whole_receiver_switch_on_wind_major_strips():
+    from windfarm.inverse.site_request import strip_request
+
+    # All 48 impulses must affect only their own receiver and angle guard.
+    for index, kind in enumerate(("receiver_first", "receiver_second")):
+        request = strip_request(kind)
+        for slot, impulse in enumerate(np.eye(48)):
+            wind, receiver, _ = np.unravel_index(slot, (3, 2, 8))
+            expected = np.zeros((3, 2))
+            expected[wind, receiver] = 1. / 8
+            result = request.assess(np.zeros(48), impulse).values * request.target
+            np.testing.assert_allclose(result[0], expected[:, index].mean())
+            np.testing.assert_allclose(result[1:], expected.ravel())
+    np.testing.assert_array_equal(strip_request("legacy").operator, strip_request("receiver_first").operator)

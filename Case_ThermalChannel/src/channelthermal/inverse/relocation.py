@@ -24,11 +24,12 @@ def cooling_request(priority):
 INTAKE = np.arange(len(XY)).reshape(DOMAIN["ny"], DOMAIN["nx"])[8:56, 120:128].reshape(8, 48)
 
 
-def intake_request(target, protected, *, cooling=.5, device=0):
+def intake_request(target, protected, *, cooling=.5, device=0, protect_both=False):
     """Reduce weighted intake temperature while guarding cooling, speed and throughput.
 
     Fields are eight strip temperatures, eight mean streamwise velocities,
     two moving interior temperatures and the outlet flux, in that order.
+    Set protect_both to limit warming on both named interiors independently.
     """
     weights = np.asarray([target, protected], dtype=float)
     if (weights.shape != (2, 8) or not np.isfinite(weights).all() or (weights < 0).any()
@@ -41,7 +42,13 @@ def intake_request(target, protected, *, cooling=.5, device=0):
     rows[2, 16 + device] = -1 / .25
     rows[3:5, 8:16] = weights / .03
     rows[5, 18] = -1 / .09629155
-    return RelocationRequest(rows, (False, False, False, False, True), cooling)
+    two_sided = (False, False, False, False, True)
+    if protect_both:
+        other = np.zeros(19)
+        other[16 + (1 - device)] = -1 / .25
+        rows = np.vstack((rows, other))
+        two_sided += (False,)
+    return RelocationRequest(rows, two_sided, cooling)
 
 
 def intake_summary(temperature, velocity):

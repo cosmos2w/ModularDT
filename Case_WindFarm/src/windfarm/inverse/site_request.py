@@ -16,10 +16,11 @@ def inflow_request(priority):
 def strip_request(kind):
     """Signed rows over [wind, receiver, lateral strip], in positive inflow m/s."""
     unit = np.eye(48).reshape(3, 2, 8, 48)
-    if kind == "legacy":
+    if kind in ("legacy", "receiver_first", "receiver_second"):
         whole = unit.mean(axis=2)
-        # Original receiver-priority goal and both whole boxes guarded in each wind.
-        return RelocationRequest(np.vstack((whole[:, 0].mean(0), whole.reshape(6, 48))) / .05,
+        # These 48 strip readings are wind-major. The six-value inflow request is receiver-major.
+        priority = int(kind == "receiver_second")
+        return RelocationRequest(np.vstack((whole[:, priority].mean(0), whole.reshape(6, 48))) / .05,
                                  (False,) * 6, .05)
     masks = {"center": [2, 3, 4, 5], "sides": [0, 1, 6, 7],
              "monitor_first": [0, 1, 4, 5], "monitor_second": [2, 3, 6, 7]}

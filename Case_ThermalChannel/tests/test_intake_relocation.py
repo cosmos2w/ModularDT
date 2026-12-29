@@ -60,3 +60,15 @@ def test_intake_area_material_identity_and_outlet_width(scale):
     labels[9*scale, 120*scale] = 1
     with pytest.raises(ValueError, match="identity"):
         intake_reference(field, labels, members, [2, 3])
+
+
+@pytest.mark.parametrize("device", [0, 1])
+def test_protecting_two_heaters_keeps_separate_limits(device):
+    single = intake_request(CENTER, ~CENTER, device=device)
+    double = intake_request(CENTER, ~CENTER, device=device, protect_both=True)
+    hold = np.zeros(19)
+    candidate = np.r_[np.where(CENTER, -.5, .25), np.zeros(8), .25, .25, .09629155]
+    assert double.assess(hold, candidate).metrics()["passed"]
+    candidate[16 + (1 - device)] += .001
+    assert single.assess(hold, candidate).metrics()["passed"]
+    assert double.assess(hold, candidate).metrics()["margin"] < 0.
