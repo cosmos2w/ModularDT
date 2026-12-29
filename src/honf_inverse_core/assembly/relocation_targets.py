@@ -33,6 +33,60 @@ def observed_menu(prefix, alternatives, members):
     return rows
 
 
+def preferred_moves(utility, margin):
+    """Keep strict successes when available, otherwise useful near-best moves."""
+    best = utility.max(-1, keepdims=True)
+    threshold = np.where(best >= 1, 1.0, np.maximum(0.1, best - 0.15))
+    return (utility >= threshold) & (margin >= 0)
+
+
+def selective_reversals(group, utility, margin, rng, *, selection, floor=0.1):
+    """Sample a safe reversing pair on eligible visits, leaving all other targets intact.
+
+    Require either the same movers or two winners from the preferred sets.
+    The returned visit IDs address the original, unchanged training schedule.
+    """
+    group = np.asarray(group)
+    if utility.shape != margin.shape or utility.shape[1:] != (2, len(group)):
+        raise ValueError("Expected two matched requests and a group per movement")
+    candidates = ~np.eye(len(group), dtype=bool)
+    if selection == "within":
+        candidates &= group[:, None] == group[None, :]
+    elif selection != "preferred":
+        raise ValueError("Unknown reversal selection")
+    left, right = np.where(candidates)
+    safe = margin.min(1) >= floor
+    valid = (
+        (utility[:, 0, left] - utility[:, 0, right] >= 0.1)
+        & (utility[:, 1, right] - utility[:, 1, left] >= 0.1)
+        & safe[:, left]
+        & safe[:, right]
+    )
+    if selection == "preferred" and len(left):
+        preferred = preferred_moves(utility, margin)
+        valid &= preferred[:, 0, left] & preferred[:, 1, right]
+    rows = np.flatnonzero(valid.any(1))
+    if not len(rows):
+        return rows, np.empty((0, 2), dtype=int)
+    scores = rng.uniform(0.01, 1, size=(len(rows), len(left)))
+    chosen = np.argmax(valid[rows] * scores, axis=1)
+    return rows, np.stack([left[chosen], right[chosen]], axis=1)
+
+
+def signed_responses(gain, margin, floor=0.1):
+    """Choose a protected response with a clear advantage under one of two requests."""
+    if gain.shape != margin.shape or gain.shape[1] != 2:
+        raise ValueError("Expected two matched requests per movement")
+    sign = gain[:, 0] - gain[:, 1]
+    contrast = gain[:, 0].clip(0, 1) - gain[:, 1].clip(0, 1)
+    valid = (margin.min(1) >= floor) & (abs(sign) >= 0.2) & (abs(contrast) >= 0.1)
+    rows = np.flatnonzero(valid.any(1))
+    if not len(rows):
+        return rows, rows.copy(), np.empty(0)
+    chosen = np.argmax((valid * abs(contrast))[rows], axis=1)
+    return rows, chosen, np.sign(sign[rows, chosen])
+
+
 def preference_targets(group, utility, margin, rng, floor=0.1):
     """Sample groups uniformly, then moves within group, and two safe reversing edits.
 
@@ -48,8 +102,7 @@ def preference_targets(group, utility, margin, rng, floor=0.1):
     multiple = np.zeros(count, bool)
     if not actions:
         return samples, active, multiple
-    best = utility.max(-1, keepdims=True)
-    preferred = (utility >= np.where(best >= 1, 1.0, np.maximum(0.1, best - 0.15))) & (margin >= 0)
+    preferred = preferred_moves(utility, margin)
     _, inverse = np.unique(group, return_inverse=True)
     sizes = preferred @ np.eye(inverse.max() + 1)[inverse]
     weights = preferred / sizes[..., inverse].clip(min=1)

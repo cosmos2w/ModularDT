@@ -59,6 +59,10 @@ class ExchangeLayer(nn.Module):
         edges = state["edges"]
         bias = self.geometry(edges[..., :3]) + self.path(self.receiver(edges[..., 3:]).tanh())
         logits = query @ key.transpose(-1, -2) / query.shape[-1] ** 0.5 + bias.permute(0, 3, 2, 1)
+        # A bounded prior on where to receive information. Never remove guards
+        # or change the forward predictor's physical edges.
+        if "goal_bias" in state:
+            logits = logits + state["goal_bias"][:, None, None, :]
         to_member = logits.masked_fill(~state["observed"][:, None, None], -torch.inf).softmax(-1)
         to_field = (
             logits.transpose(-1, -2).masked_fill(~state["present"][:, None, None], -torch.inf).softmax(-1)
@@ -71,9 +75,10 @@ class ExchangeLayer(nn.Module):
 class RelocationEditor(nn.Module):
     """The same decoder is applied to both members, with a shared mixture draw."""
 
-    def __init__(self, member_features, field_features, members, width=96, heads=4, components=4):
+    def __init__(self, member_features, field_features, members, width=96, heads=4, components=4, early_request=False):
         super().__init__()
         self.components = components
+        self.early_request = early_request
         self.register_buffer("groups", torch.as_tensor(group_index(members)), persistent=False)
         self.member = nn.Linear(member_features, width)
         self.field = nn.Linear(field_features, width)
@@ -114,6 +119,18 @@ class RelocationEditor(nn.Module):
 
     def forward(self, state, requests):
         """Score all groups. Requests have axes family, brief, signed row, coefficient."""
+        if self.early_request:
+            # Keep each request separate, including when the two requests
+            # share their root, permitted groups and public observations.
+            batch, briefs = requests.shape[:2]
+            flat = {key: value.repeat_interleave(briefs, dim=0) for key, value in state.items()}
+            goals = requests.flatten(0, 1)[:, 0, :-4].abs()
+            flat["goal_bias"] = torch.log1p(goals * flat["observed"].sum(1, keepdim=True))
+            output = self._score(flat, requests.reshape(batch * briefs, 1, *requests.shape[2:]))
+            return tuple(t.reshape(batch, briefs, *t.shape[2:]) for t in output)
+        return self._score(state, requests)
+
+    def _score(self, state, requests):
         member, field, motion = self.encode(state)
         weights, bounds = requests[..., :-4], requests[..., -4:]
         positive, negative = weights.relu(), (-weights).relu()

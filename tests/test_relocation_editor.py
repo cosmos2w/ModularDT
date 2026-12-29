@@ -228,3 +228,77 @@ def test_deployment_api_uses_permitted_groups_with_padding_and_missing_probes():
         np.testing.assert_array_equal(motion, other)
         assert motion.shape == (4, 2) and not motion[3].any()
         assert 1 <= len(group) <= 2 and np.isfinite(info["log_density"])
+
+
+def test_separate_preferences_expose_compensating_errors():
+    from honf_inverse_core.assembly.relocation_objective import exchange_penalty
+
+    scores = torch.tensor([[10., 2.], [0., 0.]], requires_grad=True)
+    relative = exchange_penalty(scores, scores, "relative")
+    separate = exchange_penalty(scores, scores, "bidirectional")
+    assert relative < .001 and separate > 2
+    assert torch.autograd.grad(separate, scores)[0][0, 1] > .98
+    balanced = torch.tensor([[2., 0.], [0., 2.]])
+    torch.testing.assert_close(exchange_penalty(balanced, scores, "relative"),
+                               exchange_penalty(balanced, scores, "bidirectional"))
+    assert exchange_penalty(balanced, scores, "conditional") > 1
+    with pytest.raises(ValueError):
+        exchange_penalty(scores, scores, "invalid")
+
+
+def test_early_request_paths_do_not_share_goal_information_between_requests():
+    torch.manual_seed(1)
+    state, requests = example()
+    model = RelocationEditor(5, 2, 4, early_request=True)
+    requests[:, 1, 0, :3] = torch.tensor([0., 0., -1.])
+    joint = model(state, requests)
+    for j in range(2):
+        single = model(state, requests[:, j:j+1])
+        for joined, separate in zip(joint, single, strict=True):
+            torch.testing.assert_close(joined[:, j:j+1], separate, atol=1.e-5, rtol=1.e-5)
+    baseline = RelocationEditor(5, 2, 4)
+    baseline.load_state_dict(model.state_dict())
+    assert not torch.equal(joint[0], baseline(state, requests)[0])
+
+
+def test_archived_signed_motion_applies_only_to_measured_source():
+    torch.manual_seed(71)
+    model = RelocationEditor(5, 2, 4)
+    state, requests = example()
+    targets = {
+        "requests": requests,
+        "indices": torch.zeros((1, 2, 4), dtype=torch.long),
+        "delta": torch.zeros((1, 2, 4, 2, 2)),
+        "tested": torch.zeros((1, 2, 10), dtype=torch.bool),
+        "active": torch.zeros((1, 2, 3), dtype=torch.bool),
+        "signed_indices": torch.zeros(1, dtype=torch.long),
+        "signed_delta": torch.full((1, 2, 2), .12),
+        "signed_direction": torch.ones(1),
+        "signed_active": torch.ones(1, dtype=torch.bool),
+    }
+    targets["tested"][..., 0] = True
+    loss, info = editor_losses(model, state, targets)
+    assert info["components"][0, 0].sum() == 0
+    assert loss[0, 2] > 0
+    loss.sum().backward()
+    assert model.decode[-1].weight.grad.norm() > 0
+    targets["signed_active"].zero_()
+    assert editor_losses(model, state, targets)[0].sum() == 0
+
+
+def test_selective_reversals_preserve_same_movers_or_two_preferred_winners():
+    from honf_inverse_core.assembly.relocation_targets import selective_reversals, signed_responses
+
+    utility = np.array([[[1., .4, .1, 0.], [0., .1, .4, 1.]]] * 2)
+    margin = np.ones_like(utility)
+    margin[1, 1] = .05
+    rng = np.random.default_rng(0)
+    for rule, expected in (("within", [1, 2]), ("preferred", [0, 3])):
+        rows, pair = selective_reversals([1, 2, 2, 3], utility, margin, rng, selection=rule)
+        np.testing.assert_array_equal(rows, [0])
+        np.testing.assert_array_equal(pair, [expected])
+        rows, pair = selective_reversals([], utility[..., :0], margin[..., :0], rng, selection=rule)
+        assert len(rows) == 0 and pair.shape == (0, 2)
+    rows, index, direction = signed_responses(utility[:, ::-1], margin)
+    np.testing.assert_array_equal([rows, index, direction], [[0], [0], [-1]])
+    assert not len(signed_responses(utility + 1, margin)[0])
