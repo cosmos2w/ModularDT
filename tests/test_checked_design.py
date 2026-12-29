@@ -38,3 +38,31 @@ def test_pair_diversity_ties_and_fallback():
     assert nominate_pair(REQUEST, x[:2], changes[:2]) == (1, 0)
     with pytest.raises(ValueError):
         nominate_pair(REQUEST, x, changes[:1])
+
+
+def test_equal_means_do_not_hide_local_shortfalls():
+    from honf_inverse_core.assembly.checked_design import FieldRequest
+
+    safety = RelocationRequest(np.eye(3)[[0, 2]], (False,), 1.)
+    profile = FieldRequest(np.eye(3)[:2], [1., 2.], safety)
+    values = [[0., 0., 0.], [2., 1., 0.], [1., 2., -1.1]]
+    result = review(profile, values)
+    np.testing.assert_allclose(result.distances, [1., 1. / np.sqrt(5.), .1])
+    assert result.closest == 2 and result.protected == 1 and not result.passed
+    partial = FieldRequest(np.eye(3)[:2], [1., 0.], safety)
+    assert not partial.residuals([1., -3., 0.]).any()
+    with pytest.raises(ValueError):
+        FieldRequest(np.eye(3)[:2], [0., 0.], safety)
+
+
+def test_field_swap_changes_nomination_without_changing_forecasts():
+    from honf_inverse_core.assembly.checked_design import FieldRequest, proposal_order
+
+    safety = RelocationRequest(np.eye(3)[[0, 2]], (False,), 1.)
+    left = FieldRequest(np.eye(3)[:2], [1., 0.], safety)
+    right = FieldRequest(np.eye(3)[:2], [0., 1.], safety)
+    changes = np.array([[1., 0., 0.], [.5, .5, 0.], [0., 1., 0.]])
+    moves = np.array([[[-.5, 0.]], [[.1, .2]], [[.5, 0.]]])
+    assert nominate_pair(left, moves, changes) == (0, 1)
+    assert nominate_pair(right, moves, changes) == (2, 1)
+    np.testing.assert_array_equal(proposal_order(right, changes), [2, 1, 0])
