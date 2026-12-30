@@ -1374,7 +1374,11 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         prior = packed["prior"]
         denominator = torch.where(mass > 0, mass, torch.ones_like(mass))
         mean = self._segment_sum(prior * score, group, len(mass)) / denominator
-        logits = .5 * self.receiver_gate.tanh()[group % 2] * (score - mean[group])
+        # Broadcast the two roles. Indexing one gate per edge would accumulate
+        # every edge gradient into just two addresses in the CUDA backward pass.
+        module_gate, environment_gate = self.receiver_gate.tanh().unbind()
+        gate = torch.where(packed["is_module"], module_gate, environment_gate)
+        logits = .5 * gate * (score - mean[group])
         # expm1 gives exact identity at zero gate, including with non-deterministic sums.
         change = torch.expm1(logits)
         average_change = self._segment_sum(prior * change, group, len(mass)) / denominator
