@@ -94,14 +94,20 @@ def fit(args):
                 route=args.route, zero_prior=args.zero_prior)
     model = CalibratedMotion(**dims).to(args.device)
     terms = TERMS + ((("teaching", .5),) if args.teaching else ())
+    ridge_response = "Frozen FIT ridge plus 0.35 times the learned residual"
     recipe = dict(loss=dict(terms), collection=str(args.collection.resolve()) if args.collection else None,
-                  response="Frozen FIT ridge plus 0.35 times the learned residual", fit="shared over requests")
+                  response="Zero tangent plus 0.35 times the learned response" if args.zero_prior else ridge_response,
+                  fit="shared over requests")
     config = resolved_configuration(configuration=args.name, seed=0, bank=args.coverage.resolve(), dimensions=dims,
                                     parents=[data.provider["checkpoint"]], technical=args.technical, recipe=recipe)
     config["schedule"]["peak_lr"] = .001
     config.update(review_epochs=[1, 100, 500, 1000], technical_limit=2)
     if args.resume:
         saved = json.loads((args.run / "configs/resolved_config.json").read_text())
+        # Older zero-prior runs recorded the ridge description unconditionally.
+        # Keep their recipe byte-compatible while still checking the actual dimensions.
+        if args.zero_prior and saved["recipe"]["response"] == ridge_response:
+            config["recipe"]["response"] = ridge_response
         if saved != config:
             raise ValueError(f"Changed editor configuration: {[k for k in config if config[k] != saved.get(k)]}")
         config = saved

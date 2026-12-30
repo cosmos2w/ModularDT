@@ -69,6 +69,31 @@ def test_mixed_operator_batched_agrees_with_single_requests_and_padding(pooling)
     assert all(torch.isfinite(tensor).all() for tensor in output)
 
 
+@pytest.mark.parametrize("route", ["applied", "distance"])
+def test_zero_prior_attention_uses_learned_response_without_linear_coefficients(route):
+    scene, _, limits = scene_example()
+    normalization = dict(basis=BASIS, center=[0.], scale=[1.], response=[1.])
+    edges, _ = scene.edges(normalization, route)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = CalibratedMotion(edges.shape[-1], pooling="attention", route=route, zero_prior=True)
+    editor = FieldEditor(model, normalization)
+    moves, info = editor.propose(scene, limits[0])
+    assert not info["tangent"].any()
+    with torch.no_grad():
+        expected = .35 * model.edge(torch.as_tensor(edges[None], dtype=torch.float32))[0, ..., :2]
+    assert expected.abs().sum() > 0
+    np.testing.assert_allclose(info["response"], expected.numpy(), atol=1.e-7)
+    modified = replace(scene, receiver_mass=np.roll(scene.receiver_mass, 1, -1))
+    changed, alternative = editor.propose(modified, limits[0])
+    if route == "distance":
+        np.testing.assert_array_equal(moves, changed)
+        for key in ("groups", "probabilities", "response"):
+            np.testing.assert_array_equal(info[key], alternative[key])
+    else:
+        assert not np.allclose(info["response"], alternative["response"])
+
+
 def test_joint_slope_fit_routing_and_fixed_correction():
     scene, read, limits = scene_example()
     moves = np.stack(legal_pool(scene.allowed, permitted, ident, np.random.default_rng(5), count=60))
