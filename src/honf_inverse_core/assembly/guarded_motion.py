@@ -64,7 +64,7 @@ class GuardedMotion(nn.Module):
     across the geometry and applied-route controls.
     """
 
-    def __init__(self, channels, width=40):
+    def __init__(self, channels, width=40, *, pooling="original"):
         super().__init__()
         self.edge = _layers(channels, width, width + 2)
         self.condition = _layers(width + 8, width, width)
@@ -72,37 +72,73 @@ class GuardedMotion(nn.Module):
         self.pair = _layers(2 * width + 7, width, width)
         self.score = nn.Linear(width, 1)
         self.motion = _layers(2 * width, width, 3)
+        self.pooling = pooling
+        if pooling == "attention":
+            self.rows = nn.MultiheadAttention(width, num_heads=2, batch_first=True)
+        elif pooling == "feedforward":
+            self.rows = _layers(2 * width, round(4 * width / 3), width)
+        elif pooling != "original":
+            raise ValueError("Expected original, attention or feedforward row pooling")
 
-    def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed):
+    def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
+                *, row_mask=None, present=None, response_edges=None):
         encoded = self.edge(edges)
-        response = tangent + .35 * encoded[..., :2]
+        # An intervention may change the path features used to score groups
+        # while holding both parts of the learned motion response fixed.
+        residual = encoded if response_edges is None else self.edge(response_edges)
+        response = tangent + .35 * residual[..., :2]
+        if present is not None:
+            response = response * present[..., None, None]
+        if row_mask is not None:
+            deficit = deficit.masked_fill(~row_mask, 0.)
+            guard = guard.masked_fill(~row_mask, 0.)
         # Pool only within each spatial row. Keep the row identity until its
         # deficit, local response and guard state interact with each member.
         basis = F.normalize(benefit.abs(), p=1, dim=-1)
-        per_row = torch.einsum("kp,bnph->bnkh", basis, encoded[..., 2:])
-        slope = torch.einsum("kp,bnpd->bnkd", benefit, response)
+        if benefit.ndim == 2:
+            per_row = torch.einsum("kp,bnph->bnkh", basis, encoded[..., 2:])[:, None]
+            slope = torch.einsum("kp,bnpd->bnkd", benefit, response)[:, None]
+        else:
+            per_row = torch.einsum("bqkp,bnph->bqnkh", basis, encoded[..., 2:])
+            slope = torch.einsum("bqkp,bnpd->bqnkd", benefit, response)
         pressure = deficit.relu()
         influence = F.normalize(pressure, p=1, dim=-1)
         risk = guard * torch.exp(2.5 * deficit.clamp(max=0))
         proximity = risk / risk.sum(-1, keepdim=True).clamp_min(1.)
         condition = torch.stack([pressure.asinh(), deficit.clamp(-3., 3.), guard, risk,
                                  influence, proximity], -1)
-        b, q, k, _ = condition.shape
+        q = condition.size(1)
         n = edges.size(1)
-        static = torch.cat([per_row, slope.asinh()], -1)[:, None].expand(-1, q, -1, -1, -1)
+        static = torch.cat([per_row, slope.asinh()], -1).expand(-1, q, -1, -1, -1)
         query = condition[:, :, None].expand(-1, -1, n, -1, -1)
         features = self.condition(torch.cat([static, query], -1))
 
         def pool(w, x):
             return (w[:, :, None, :, None] * x).sum(3)
 
-        force = pool(influence, slope[:, None])
+        force = pool(influence, slope)
         norm = force.norm(dim=-1, keepdim=True)
         relative = norm / norm.amax(2, keepdim=True).clamp_min(1.e-6)
         direction = F.normalize(force, dim=-1, eps=1.e-6)
-        protect = pool(proximity, slope[:, None])
+        protect = pool(proximity, slope)
         state = self.fuse(torch.cat([pool(influence, features), pool(proximity, features),
                                      direction, relative, norm.asinh(), protect.asinh()], -1))
+        if self.pooling != "original":
+            valid = torch.ones_like(guard, dtype=torch.bool) if row_mask is None else row_mask
+            valid = valid[:, :, None].expand(-1, -1, n, -1)
+            masked = features.masked_fill(~valid[..., None], 0.)
+            if self.pooling == "attention":
+                tokens = masked.flatten(0, 2)
+                # A fully padded request contributes no update. Avoid an
+                # all-masked softmax by exposing its zero tokens temporarily.
+                padding = (~valid & valid.any(-1, keepdim=True)).flatten(0, 2)
+                extra, _ = self.rows(state.reshape(-1, 1, state.size(-1)), tokens, tokens,
+                                     key_padding_mask=padding, need_weights=False)
+                extra = extra.reshape_as(state)
+            else:
+                mean = masked.sum(3) / valid.sum(-1, keepdim=True).clamp_min(1)
+                extra = self.rows(torch.cat([state, mean], -1))
+            state = state + extra * valid.any(-1, keepdim=True)
         left, right = groups.unbind(1)
         a, other = state[:, :, left], state[:, :, right]
         delta = xy[:, left] - xy[:, right]
@@ -110,8 +146,13 @@ class GuardedMotion(nn.Module):
         distinct = (left != right).to(sep).expand_as(sep)
         # Shared routing is measured separately for desired and protected areas.
         affinity = overlap[:, :, left, right]
-        active_overlap = (influence @ basis) @ affinity
-        guard_overlap = (proximity @ basis) @ affinity
+        def observed_overlap(weights):
+            if basis.ndim == 2:
+                return (weights @ basis) @ affinity
+            return torch.einsum("bqk,bqkp->bqp", weights, basis) @ affinity
+
+        active_overlap = observed_overlap(influence)
+        guard_overlap = observed_overlap(proximity)
         closing = ((direction[:, :, right] - direction[:, :, left])
                    * F.normalize(delta, dim=-1)[:, None]).sum(-1)
         strength = relative.squeeze(-1)

@@ -73,15 +73,42 @@ class SupportedResponseSampler:
                 self.cursor = 0
             group = self.order[self.cursor]
             self.cursor += 1
-            examples = self.groups[group]
-            result.append(examples[int(self.rng.integers(len(examples)))])
+            result.append(self._draw_alternative(group))
             self.draws += 1
         return tuple(result)
+
+    def _draw_alternative(self, group):
+        examples = self.groups[group]
+        return examples[int(self.rng.integers(len(examples)))]
 
     def state_dict(self):
         return {'schema': 'supported_response_group_sampler_v2', 'groups_digest': self.groups_digest,
                 'rng': copy.deepcopy(self.rng.bit_generator.state), 'order': list(self.order),
                 'cursor': self.cursor, 'draws': self.draws}
+
+
+class CyclingAlternativeSampler(SupportedResponseSampler):
+    """Exhaust a shuffled set of children per parent before repeating any child."""
+
+    def __init__(self, examples, *, seed, state=None):
+        super().__init__(examples, seed=seed, state=state)
+        self.remaining = {group: [] for group in self.groups}
+        if state is not None:
+            remaining = state.get('remaining_children', {})
+            if set(remaining) != set(self.groups):
+                raise ValueError('Missing saved child permutations.')
+            for group, children in remaining.items():
+                if len(children) != len(set(children)) or not set(children) <= set(self.groups[group]):
+                    raise ValueError('Invalid saved child permutation.')
+            self.remaining = copy.deepcopy(remaining)
+
+    def _draw_alternative(self, group):
+        if not self.remaining[group]:
+            self.remaining[group] = self.rng.permutation(self.groups[group]).tolist()
+        return self.remaining[group].pop()
+
+    def state_dict(self):
+        return {**super().state_dict(), 'remaining_children': copy.deepcopy(self.remaining)}
 
 
 def _validate_calibration(record, *, digest, epoch):

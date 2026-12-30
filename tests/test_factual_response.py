@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from honf_runtime.factual_response import (
-    FactualResponsePolicy, apply_bounded_response, attach_factual_response, signed_change,
+    FactualResponsePolicy, apply_bounded_response, attach_factual_response, paired_error_sums, signed_change,
 )
 
 
@@ -15,6 +15,31 @@ def field(name, factor=1.):
                 common_mask=[True, False], masses=[.25, 0.],
                 references=torch.tensor([[1., float("nan")], [3., 0.]]) * factor,
                 predictions=torch.tensor([[[1., 7.], [5., 0.]], [[0., 8.], [2., 1.]]]) * factor)
+
+
+def test_matched_scene_errors_select_common_mass_before_subtraction():
+    pressure = field("pressure")
+    pressure.update(weight=3., resolution_floor=5.)
+    pred = pressure["predictions"].requires_grad_()
+    example = dict(observations=[pressure])
+    absolute, change, weight, supported, resolved = paired_error_sums(example, (0, 1))
+    # Both views have two equally weighted measurements on a single mass of .25.
+    assert (weight, supported, resolved) == (3., 1, 0)
+    assert float(absolute.detach()) == pytest.approx(3 * .25 * (0 + 1 + .25 + .25) / 4)
+    assert float(change.detach()) == pytest.approx(3 * .25 * (1 + 0) / 2)
+    gradient = torch.autograd.grad(absolute + change, pred)[0]
+    assert torch.isfinite(gradient).all() and not gradient[..., 1].any()
+    # The pre-square gradient carries the sign of the measured response.
+    swapped = dict(pressure, predictions=pred.detach().flip(1).requires_grad_(),
+                   references=pressure["references"].flip(0))
+    other = paired_error_sums(dict(observations=[swapped]), (0, 1))
+    torch.testing.assert_close(other[:2], (absolute, change))
+    torch.testing.assert_close(torch.autograd.grad(other[0] + other[1], swapped["predictions"])[0], gradient.flip(1))
+    identical = dict(pressure, predictions=pred[:, :1].expand(-1, 2, -1),
+                     references=pressure["references"][:1].expand(2, -1))
+    assert paired_error_sums(dict(observations=[identical]), (0, 1))[1] == 0
+    pressure.update(common_mask=[False, False], masses=[0., 0.])
+    assert paired_error_sums(example, (0, 1)) == (0, 0, 0, 0, 0)
 
 
 def test_ragged_change_uses_physical_masses_native_views_and_unit_scaling():

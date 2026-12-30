@@ -2,7 +2,80 @@ import numpy as np
 import pytest
 import torch
 
-from channelthermal.training.thermal_field_response import sample_thermal_field_observations
+from channelthermal.training.thermal_field_response import (
+    fixed_load_relocations, sample_thermal_field_observations, translated_member_rows,
+)
+
+
+def _relocation():
+    settings = dict(domain={"radius": .45}, thermal={"conductivity": 1.}, flow={"inlet": 1.},
+                    local_module={"angles": 64})
+    shared = dict(parent_id="parent", seed=20, split="train", settings_id="same", reynolds=70)
+    parent = dict(shared, case_id="parent", assembly_id="before", member_ids=[12, 17],
+                  members=[[2., 1., .8], [6., 3., 1.4]])
+    child = dict(shared, case_id="child", assembly_id="after", member_ids=[17, 12],
+                 members=[[6., 3., 1.4], [2.25, 1., .8]], displacement=[[0., 0.], [.25, 0.]])
+    inputs = {}
+    for row in (parent, child):
+        source = dict(settings, layout={"seed": row["seed"]}, flow=dict(settings["flow"], re=70))
+        inputs[row["case_id"]] = dict(source_partition="train", assembly_id=row["assembly_id"],
+            records=row["members"], input_provenance=source, material_parameters={"k": 1.},
+            numeric_controls=[70., 1.])
+    return inputs, dict(settings=settings, cases=[parent, child])
+
+
+def test_relocation_rejects_mismatched_heat_controls_and_membership():
+    for reason in ("heat", "displacement", "controls", "partition", "orphan", "duplicate_member", "solver"):
+        inputs, design = _relocation()
+        child = design["cases"][1]
+        if reason == "heat":
+            child["members"][0][2] += .01
+        elif reason == "displacement":
+            child["displacement"][1][0] = -.25
+        elif reason == "controls":
+            inputs["child"]["numeric_controls"][0] = 90.
+        elif reason == "partition":
+            inputs["child"]["source_partition"] = "test"
+        elif reason == "orphan":
+            del inputs["parent"]
+        elif reason == "duplicate_member":
+            child["member_ids"] = [12, 12]
+        else:
+            inputs["child"]["input_provenance"]["flow"]["inlet"] = 1.1
+        with pytest.raises(ValueError):
+            fixed_load_relocations(inputs, design)
+    inputs, design = _relocation()
+    del inputs["child"]
+    assert fixed_load_relocations(inputs, design) == []
+
+
+def test_relocation_transports_child_rows_with_masks_and_quadrature():
+    from types import SimpleNamespace
+
+    pair, = fixed_load_relocations(*_relocation())
+    assert pair["displacement"] == [[.25, 0.], [0., 0.]]
+    measures = np.zeros((2, 8, 1))
+    measures[0, :4, 0] = [1., 2., 3., 4.]
+    measures[1, 4:, 0] = [4., 3., 2., 1.]
+    block = SimpleNamespace(
+        receiver_ids=["heater_0", "heater_1", "heater_0", "heater_1",
+                      "heater_1", "heater_0", "heater_1", "heater_0"],
+        member_ids=[(i // 4, i % 4 // 2) for i in range(8)],
+        coordinates=np.array([[2., 1.], [2., 1.1], [6., 3.], [6., 3.1],
+                              [6., 3.1], [6., 3.], [2.25, 1.1], [2.25, 1.]]),
+        absolute_measures=measures,
+    )
+    child_rows = translated_member_rows(block, pair)
+    np.testing.assert_array_equal(child_rows, [7, 6, 5, 4])
+    mask = np.array([1, 1, 0, 1, 1, 1, 0, 1], bool)
+    np.testing.assert_array_equal(mask[:4] & mask[child_rows], [1, 0, 0, 1])
+    block.coordinates[7, 0] -= .25
+    with pytest.raises(ValueError, match="positions"):
+        translated_member_rows(block, pair)
+    block.coordinates[7, 0] += .25
+    measures[1, 6, 0] += .1
+    with pytest.raises(ValueError, match="quadrature"):
+        translated_member_rows(block, pair)
 
 
 def test_common_measure_keeps_duplicate_masses_and_fixed_denominators():

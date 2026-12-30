@@ -50,12 +50,21 @@ def signed_change(example, views):
 
 def signed_change_sum(example, views):
     """Accumulate valid field weights across pairs without rescaling physical masses."""
+    return paired_error_sums(example, views, include_fields=False)[1:]
+
+
+def paired_error_sums(example, views, *, include_fields=True):
+    """Evaluate both scene errors and their signed change on the same physical mass.
+
+    The first two returned numerators share a supported field-weight denominator.
+    Keeping the original measured-change arithmetic also preserves historical fits.
+    """
     if example.get("source_kind", "observed") != "observed":
         raise ValueError("Only measured training pairs have signed-change targets.")
     fields = _fields(example)
     if len({field["name"] for field in fields}) != len(fields):
         raise ValueError("Repeated physical field in a single comparison.")
-    pieces, weights, supported, resolved = [], [], 0, 0
+    absolute, pieces, weights, supported, resolved = [], [], [], 0, 0
     for field in fields:
         pred = field["predictions"]
         if pred.ndim != 3 or pred.shape[1] != 2 or not views or not 0 <= min(views) <= max(views) < len(pred):
@@ -78,13 +87,16 @@ def signed_change_sum(example, views):
         dtype = torch.promote_types(pred.dtype, torch.promote_types(ref.dtype, mass.dtype))
         ref = ref[:, valid].to(dtype)
         values = pred[list(views)][:, :, valid].to(dtype)
+        if include_fields:
+            errors = (values - ref) / scale
+            absolute.append((errors.square() * mass[valid]).sum(-1).mean() * weight)
         target = ref[1] - ref[0]
         residual = ((values[:, 1] - values[:, 0]) - target) / scale
         pieces.append((residual.square() * mass[valid]).sum(-1).mean() * weight)
         weights.append(weight)
         supported += 1
         resolved += int((target.square() * mass[valid]).sum() > floor ** 2)
-    return sum(pieces), sum(weights), supported, resolved
+    return sum(absolute), sum(pieces), sum(weights), supported, resolved
 
 
 def review_reconstruction(state, policy, epoch, score):

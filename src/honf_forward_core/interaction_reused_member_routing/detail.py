@@ -65,6 +65,8 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
             raise ValueError("All-native reads have no selected access rows for a within-role prior.")
         if capability == "all_native" and config.get("message_reuse", "coefficient_only") != "coefficient_only":
             raise ValueError("Receiver-specific message reuse requires receiver-addressed member reads.")
+        if capability == "all_native" and config.get("adaptive_receiver_read", False):
+            raise ValueError("Adaptive receiver reads require receiver-addressed rows.")
         super().validate_config(config)
         if config["locator_mode"] != "local_e_cover":
             raise ValueError("R14 detail requires local_e_cover.")
@@ -83,6 +85,7 @@ class DetailAnchoredMemberRoutingCore(AnchoredMemberRoutingCore):
                    retained_mass=config["retained_mass"], score_calibration=config["score_calibration"],
                    access_measure=config.get("access_measure", "inventory_unit_total"),
                    within_role_access_prior=config.get("within_role_access_prior", "learned"),
+                   adaptive_receiver_read=config.get("adaptive_receiver_read", False),
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
                    ee_initial_tau=config.get("ee_initial_tau"),

@@ -344,13 +344,19 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
             union_observation_dependencies, extract_observations)
         from .observation_response_task import execute_observation_dependencies
         pair = (str(record['left']), str(record['right']))
-        if self.inputs[pair[0]]['assembly_id'] != self.inputs[pair[1]]['assembly_id']:
+        relocation = record.get('action_family') == 'fixed_load_relocation'
+        if relocation:
+            from channelthermal.training.thermal_field_response import translated_member_rows
+            if record != self.factual.get(record.get('id')):
+                raise ValueError('Use only registered fixed-load relocation pairs.')
+        elif self.inputs[pair[0]]['assembly_id'] != self.inputs[pair[1]]['assembly_id']:
             return [], {}
         selected_blocks = []
         with h5py.File(self.provider.data_path, 'r') as h5:
             groups = [h5['cases'][key] for key in pair]
             configs = [json.loads(group['case_config_json'][()]) for group in groups]
-            for name in ('module_centers', 'module_present', 'module_internal_mask'):
+            shared = ('module_present', 'module_internal_mask')
+            for name in (shared if relocation else ('module_centers', *shared)):
                 if not np.array_equal(np.asarray(groups[0][name]), np.asarray(groups[1][name])):
                     raise ValueError('Factual member observations require exact original geometry and local-row correspondence.')
             blocks = _individual_blocks(groups, configs, pair, _coordinates(groups[0]), model,
@@ -360,13 +366,17 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
             if size * 2 != len(block.receiver_ids):
                 raise ValueError('Native same-layout member populations have unequal lengths.')
             coordinates = np.asarray(block.coordinates)
-            if (not np.array_equal(coordinates[:size], coordinates[size:]) or
+            if relocation:
+                right = translated_member_rows(block, record)
+            elif (not np.array_equal(coordinates[:size], coordinates[size:]) or
                     [item[1] for item in block.member_ids[:size]] != [item[1] for item in block.member_ids[size:]]):
                 raise ValueError('Original member IDs and physical observation positions do not align.')
-            refs = np.stack((np.asarray(block.references)[0, :size], np.asarray(block.references)[1, size:]))
-            valid = np.stack((np.asarray(block.absolute_mask)[0, :size], np.asarray(block.absolute_mask)[1, size:]))
+            else:
+                right = np.arange(size, 2 * size)
+            refs = np.stack((np.asarray(block.references)[0, :size], np.asarray(block.references)[1, right]))
+            valid = np.stack((np.asarray(block.absolute_mask)[0, :size], np.asarray(block.absolute_mask)[1, right]))
             measures = np.stack((np.asarray(block.absolute_measures)[0, :size],
-                                 np.asarray(block.absolute_measures)[1, size:])).astype(np.float64)
+                                 np.asarray(block.absolute_measures)[1, right])).astype(np.float64)
             common = valid[0] & valid[1]
             full_common = measures.mean(0) * common
             own_total = (measures * valid).sum(1)
@@ -384,7 +394,7 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
             for side, extraction in enumerate(block.extractions):
                 indices = np.asarray(extraction.observation_indices)
                 lookup = np.full(size * 2, -1, dtype=np.int64)
-                lookup[chosen + side * size] = np.arange(count)
+                lookup[right[chosen] if side else chosen] = np.arange(count)
                 keep = (lookup[indices] >= 0) & (np.asarray(extraction.coefficients) != 0)
                 dependencies, inverse = np.unique(np.asarray(extraction.dependency_indices)[keep], return_inverse=True)
                 extractions.append(LinearExtraction(tuple(extraction.dependencies[int(index)] for index in dependencies),
@@ -396,8 +406,10 @@ class ThermalSupportedResponseBinding(_SupportedBinding):
                 coordinates=coordinates[chosen], references=refs[:, chosen], absolute_mask=valid[:, chosen],
                 pair_mask=common[chosen], edge_mask=common[chosen].copy(), absolute_measures=own_mass,
                 pair_measures=pair_mass, extractions=tuple(extractions), correspondence='member_attached',
-                coordinate_transport='identity: same original module centres, radius and local points/angles',
-                member_ids=tuple(block.member_ids[int(index)][1] for index in chosen)))
+                coordinate_transport=('parent frame via persistent heater displacement' if relocation else
+                                      'identity: same original module centres, radius and local points/angles'),
+                member_ids=tuple(record['left_member_ids'][block.member_ids[i][1]] if relocation
+                                 else block.member_ids[i][1] for i in chosen)))
         if not reference_only:
             union = union_observation_dependencies(selected_blocks)
             physical, work = execute_observation_dependencies(ThermalObservationBinding(self.provider, self.provider.recipe),
@@ -695,7 +707,8 @@ def build_supported_response_binding(provider, deck):
     return binding
 
 
-def build_train_deck(provider, *, sample_count=128, seed=19, factual_pair_support='operating'):
+def build_train_deck(provider, *, sample_count=128, seed=19, factual_pair_support='operating',
+                     eligible_case_ids=None):
     """Discover real alternatives using inputs only, before reading labels."""
     if hasattr(provider, 'training_case_ids'):
         inputs = thermal_input_records(provider.data_path, provider.training_case_ids)
@@ -712,14 +725,20 @@ def build_train_deck(provider, *, sample_count=128, seed=19, factual_pair_suppor
         raise ValueError('Unknown factual pair support for the native TRAIN deck.')
     if kind != 'wind_native_saved_relative_velocity' and factual_pair_support != 'operating':
         raise ValueError('Whole-layout support requires its declared native Wind input binding.')
-    pairs, repeats = discover_operating_pairs(inputs)
+    eligible = inputs
+    if eligible_case_ids is not None:
+        ids = tuple(map(str, eligible_case_ids))
+        if not ids or len(set(ids)) != len(ids) or not set(ids).issubset(inputs):
+            raise ValueError('Pair eligibility must identify unique native TRAIN inputs.')
+        eligible = {key: inputs[key] for key in ids}
+    pairs, repeats = discover_operating_pairs(eligible)
     deck = dict(schema='supported_response_deck_v1', binding=kind, seed=int(seed), sample_count=int(sample_count),
                 population_size=1024, inputs=inputs, factual_examples=pairs, repeated_input_examples=repeats,
                 estimated_examples=[], source_partitions=['train'],
                 limitations=['No member-attached comparison across independent layouts.',
                              'Finite operating changes do not supply a local Jacobian or a structural intervention.'])
     if factual_pair_support in ('measured_whole_layout', 'auto'):
-        deck['factual_examples'].extend(wind_whole_layout_pairs(inputs))
+        deck['factual_examples'].extend(wind_whole_layout_pairs(eligible))
         deck['factual_pair_support'] = _WIND_WHOLE_LAYOUT_FAMILY
         deck['requested_factual_pair_support'] = factual_pair_support
         deck['limitations'].append('Whole-layout differences can also change turbine count and saved support; they do not isolate individual turbine edits.')

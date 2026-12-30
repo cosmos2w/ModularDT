@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from time import perf_counter
 
 import numpy as np
@@ -18,6 +19,16 @@ MAX_REPAIR = 0.03
 MAX_REPAIR_ITERATIONS = 60
 SUPPORTED_COUNTS = frozenset(COUNTS) - {1}
 CUTOFF = 0.25
+
+
+def physical_identity(members, reynolds, *, unordered=False):
+    """Exact FP64 identity. Ordered equality is required for cache reuse."""
+    members = np.asarray(members, dtype="<f8")
+    if unordered:
+        members = members[np.lexsort(members.T[::-1])]
+    digest = sha256(np.asarray([reynolds], dtype="<f8").tobytes())
+    digest.update(members.tobytes())
+    return digest.hexdigest()
 
 
 def project_power(p, total, *, lower=MEMBER_LOW[-1], upper=MEMBER_HIGH[-1]):

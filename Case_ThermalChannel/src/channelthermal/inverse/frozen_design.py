@@ -91,12 +91,17 @@ class ThermalChart:
         layout = project(self.source, self.final, self.active, values)[self.final]
         return None if self.failures(layout) else layout
 
-    def relocate(self, delta):
-        """Apply up to two root-relative moves in diameters without projection or load changes."""
+    def relocate(self, delta, *, cumulative=False):
+        """Realize a displacement in diameters, preserving locks, geometry and loads.
+
+        Cumulative layouts may contain several legal increments. The caller
+        separately constrains each increment to two one-diameter moves.
+        """
         delta = np.asarray(delta, float)
         if delta.shape != self.root[:, :2].shape or not np.isfinite(delta).all():
             raise ValueError("Expected a finite planar displacement for every original member")
-        if np.count_nonzero(delta.any(axis=1)) > 2 or (np.linalg.norm(delta, axis=1) > 1. + 1.e-12).any():
+        if not cumulative and (np.count_nonzero(delta.any(axis=1)) > 2
+                               or (np.linalg.norm(delta, axis=1) > 1. + 1.e-12).any()):
             return None
         layout = self.root.copy()
         layout[:, :2] += (2. * DOMAIN["module_radius"]) * delta
@@ -149,6 +154,13 @@ class FrozenThermalReader:
     @property
     def identity(self):
         return self.native.identity
+
+    @classmethod
+    def from_provider(cls, checkpoint, *, epoch, weights, **options):
+        """Bind an explicit development predictor while keeping historical defaults strict."""
+        reader = cls(checkpoint, **options)
+        reader.native.select_provider(epoch=epoch, weights=weights)
+        return reader
 
     def read(self, source, layouts, sites, *, key, material_id=None):
         """Evaluate a batch in physical units. No call reuses a previous scene."""

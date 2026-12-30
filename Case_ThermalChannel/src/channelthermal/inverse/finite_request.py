@@ -9,7 +9,6 @@ from honf_inverse_core.assembly.finite_search import Assessment
 from honf_inverse_core.assembly.spatial_conditions import compile_rows
 
 from ..native_design import native_material_coordinates
-from .field_goals import centroid_condition, centroid_verdict, outlet_moments
 from .spatial_conditions import XY, SpatialRow, SpatialTerm, legacy_functional
 
 
@@ -66,6 +65,8 @@ class CentroidAssessment:
         self.request = None
 
     def __call__(self, original, observation):
+        from .field_goals import centroid_condition, centroid_verdict, outlet_moments
+
         validate_field_alignment(original, observation)
         first = original.values, original.valid
         last = observation.values, observation.valid

@@ -7,12 +7,16 @@ from types import MethodType
 import copy
 import json
 import math
+import time
 
 import torch
 
-from .factual_response import _flat, signed_change_sum
+from .factual_response import _flat, paired_error_sums
 from .supported_response_objective import _fields
-from .supported_response_task import SupportedResponseSampler
+from .supported_response_task import CyclingAlternativeSampler, SupportedResponseSampler
+
+
+PAIRED_OBJECTIVES = ("paired_fields", "paired_fields_and_change")
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,8 @@ class ProtectedResponsePolicy:
     ramp_epochs: int = 40
     maximum_gradient_ratio: float = .2
     norm_decay: float = .95
+    structural_objective: str | None = None
+    local_objective: str | None = None
 
     def __post_init__(self):
         for name in ("reconstruction_epochs", "seed", "extra_operating", "structural",
@@ -36,6 +42,10 @@ class ProtectedResponsePolicy:
                 raise ValueError(f"Invalid {name} for factual supervision.")
         if self.structural + self.extra_operating > self.cycle_length:
             raise ValueError("At most one extra pair is allowed per native update.")
+        if self.structural_objective not in (None, "unused", *PAIRED_OBJECTIVES):
+            raise ValueError("Invalid structural objective.")
+        if self.local_objective not in (None, *PAIRED_OBJECTIVES):
+            raise ValueError("Invalid local objective.")
         if (type(self.enabled) is not bool or not 0 < self.maximum_gradient_ratio < 1
                 or not 0 <= self.norm_decay < 1):
             raise ValueError("Invalid factual supervision settings.")
@@ -58,7 +68,14 @@ class ProtectedResponsePolicy:
         periods, tail = divmod(active_updates, len(cycle))
         draws = {k: periods * cycle.count(k) + cycle[:tail].count(k) for k in BRANCHES}
         draws["operating"] += active_updates
+        if self.structural_objective == "unused":
+            draws["structural"] = 0
+        if self.local_objective:
+            draws["local"] = active_updates // 5
         return draws
+
+    def settings(self):
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
 
 def field_response_schedule(*, response_epochs: int = 1500, **settings) -> dict:
@@ -71,7 +88,7 @@ def field_response_schedule(*, response_epochs: int = 1500, **settings) -> dict:
         raise ValueError("response_epochs must be a positive number of epochs.")
     policy = ProtectedResponsePolicy(**settings)
     return dict(training_profile="field_response", factual_pair_support="auto",
-                factual_response=asdict(policy), total_epochs=policy.reconstruction_epochs + response_epochs)
+                factual_response=policy.settings(), total_epochs=policy.reconstruction_epochs + response_epochs)
 
 
 BRANCHES = ("operating", "structural")
@@ -208,6 +225,8 @@ def _prepare_pools(binding, policy, config):
         raise ValueError("Factual supervision requires the native TRAIN inputs only.")
     records = {}
     pools = {name: [] for name in BRANCHES}
+    if policy.local_objective:
+        pools["local"] = []
     pairs = binding.deck.get("factual_examples")
     if pairs is None:
         pairs = declared_train_pairs(inputs, binding.deck["changes"])
@@ -220,6 +239,8 @@ def _prepare_pools(binding, policy, config):
         family = pair["action_family"]
         if family in BRANCHES:
             branch = family
+        elif policy.local_objective and family in getattr(binding, "local_families", ()):
+            branch = "local"
         elif family in getattr(binding, "structural_families", ()):
             branch = "structural"
         elif family and family == inputs[left].get("action_name") == inputs[right].get("action_name"):
@@ -228,6 +249,8 @@ def _prepare_pools(binding, policy, config):
             raise ValueError(f"Undeclared physical change family {family!r}.")
         records[key] = pair
         pools[branch].append(pair)
+    if policy.local_objective and not pools["local"]:
+        raise ValueError("Local supervision requires measured TRAIN relocation pairs.")
     cycle = policy.cycle()
     updates = math.ceil(len(inputs) / config.effective_cases)
     active_updates = (config.total_epochs - policy.reconstruction_epochs) * updates
@@ -245,15 +268,18 @@ def _prepare_pools(binding, policy, config):
         second_pair_cycle=list(cycle), branches=budget)
 
 
-def _branch_gradient(model, binding, records, parameters, fields, epoch, stats):
+def _branch_gradient(model, binding, records, parameters, fields, epoch, stats, *, objective=None):
     # Release each graph before evaluating another scene pair. The common denominator
     # is known only after observing the masks for all pairs of this branch.
     gradient = None
     numerator = denominator = 0.
+    absolute_sum = change_sum = 0.
+    started = time.perf_counter()
     for record in records:
         example = binding.example(model, record, epoch=epoch)
-        value, weight, supported, resolved = signed_change_sum(
-            _normalized_observations(example, fields), binding.native_views)
+        absolute, change, weight, supported, resolved = paired_error_sums(
+            _normalized_observations(example, fields), binding.native_views,
+            include_fields=objective in PAIRED_OBJECTIVES)
         stats["pairs"] += 1
         stats["supported"] += supported
         stats["resolved"] += resolved
@@ -262,6 +288,13 @@ def _branch_gradient(model, binding, records, parameters, fields, epoch, stats):
         del example
         if not weight:
             continue
+        if objective in PAIRED_OBJECTIVES:
+            absolute_sum += float(absolute.detach())
+            change_sum += float(change.detach())
+            value = absolute if objective == "paired_fields" else absolute + change
+        else:
+            value = change
+        del absolute, change
         if not torch.isfinite(value.detach()):
             raise FloatingPointError("Nonfinite factual loss on common support.")
         part = torch.autograd.grad(value, parameters, allow_unused=True)
@@ -274,6 +307,11 @@ def _branch_gradient(model, binding, records, parameters, fields, epoch, stats):
         denominator += weight
         del value, part, flat
     stats["valid_weight"] += denominator
+    if "presentation_seconds" in stats:
+        stats["presentation_seconds"] += time.perf_counter() - started
+    if objective in PAIRED_OBJECTIVES and denominator:
+        stats["raw_paired_fields"] += absolute_sum / denominator
+        stats["raw_signed_change"] += change_sum / denominator
     if gradient is None:
         return None, 0.
     return gradient.div_(denominator), numerator / denominator
@@ -350,6 +388,11 @@ _JOINT_STATS = {
     "joint_structural_dominates": "Joint updates with larger structural than operating absolute weighted displacement projection",
 }
 
+_PAIRED_STATS = {
+    "raw_paired_fields": "Sum of unweighted paired field means on common support",
+    "raw_signed_change": "Sum of unweighted signed-change means, including detached diagnostics",
+}
+
 
 def attach_protected_response(model, provider, settings, *, engine_config):
     policy = ProtectedResponsePolicy(**settings)
@@ -373,11 +416,16 @@ def attach_protected_response(model, provider, settings, *, engine_config):
     fields = _field_plan(binding) if records else {}
     cycle = plan["second_pair_cycle"]
     native_identity = provider.identity_payload
-    identity = dict(policy=asdict(policy), binding=binding.identity_payload(), fields=fields,
+    identity = dict(policy=policy.settings(), binding=binding.identity_payload(), fields=fields,
                     pairs=len(records), **plan)
 
     def identity_payload(self):
-        return {**native_identity(), "factual_response": copy.deepcopy(identity)}
+        payload = {**native_identity(), "factual_response": copy.deepcopy(identity)}
+        if policy.structural_objective or policy.local_objective:
+            payload.update(native_only_training=False, response_supervision="measured TRAIN pairs")
+            if "objective" in payload:
+                payload["objective"] = dict(payload["objective"], response_fit=True)
+        return payload
 
     provider.identity_payload = MethodType(identity_payload, provider)
     if not records:
@@ -392,17 +440,37 @@ def attach_protected_response(model, provider, settings, *, engine_config):
     native_complete = getattr(provider, "completed_training_epoch", None)
 
     def make_samplers(saved=None):
-        return {name: SupportedResponseSampler(pools[name], seed=policy.seed + index,
-                    state=saved[name] if saved is not None else None)
-                for index, name in enumerate(BRANCHES) if pools[name]}
+        result = {}
+        for index, (name, pool) in enumerate(pools.items()):
+            if not pool or (name == "structural" and policy.structural_objective == "unused"):
+                continue
+            sampler = CyclingAlternativeSampler if name == "local" else SupportedResponseSampler
+            result[name] = sampler(pool, seed=policy.seed + index,
+                                   state=saved[name] if saved is not None else None)
+        return result
 
     samplers = make_samplers()
     active_updates = 0
-    recent = dict.fromkeys(samplers)
-    stats = {name: dict.fromkeys(_BRANCH_STATS, 0.) for name in samplers}
-    joint = dict.fromkeys(_JOINT_STATS, 0.)
+    recent = dict.fromkeys("structural" if name == "local" else name for name in samplers)
+    objectives = {"operating": None, "structural": policy.structural_objective, "local": policy.local_objective}
+    loss_names = {name: (f"factual_response/{name}_{objectives[name]}" if objectives[name]
+                         else LOSSES[name]) for name in samplers}
+    definitions = {name: dict(_BRANCH_STATS) for name in samplers}
+    joint_definitions = dict(_JOINT_STATS)
+    for name, columns in definitions.items():
+        if policy.structural_objective or policy.local_objective:
+            columns["presentation_seconds"] = "Elapsed seconds for pair preparation, prediction and gradient"
+        if objectives[name] in PAIRED_OBJECTIVES:
+            columns.update(_PAIRED_STATS)
+    if "local" in samplers:
+        joint_definitions.update(
+            structural_mixtures="Active updates combining historical and local structural gradients equally",
+            mixed_structural_norm="Sum of structural norms after mixing and before the shared bound",
+            mixed_structural_coefficient="Sum of structural coefficients before dividing between contributing streams")
+    stats = {name: dict.fromkeys(columns, 0.) for name, columns in definitions.items()}
+    joint = dict.fromkeys(joint_definitions, 0.)
     probe = None
-    provider.auxiliary_loss_names = tuple(LOSSES[k] for k in samplers)
+    provider.auxiliary_loss_names = tuple(loss_names.values())
     provider.factual_observations = binding
 
     def training_state_dict(self):
@@ -414,7 +482,7 @@ def attach_protected_response(model, provider, settings, *, engine_config):
         restored = saved["factual_response"]
         count = restored["active_updates"]
         if (type(count) is not int or count < 0 or set(restored["samplers"]) != set(samplers)
-                or set(restored["recent_norm"]) != set(samplers)):
+                or set(restored["recent_norm"]) != set(recent)):
             raise ValueError("Invalid response stream state.")
         samplers = make_samplers(restored["samplers"])
         expected = policy.draw_counts(count)
@@ -438,16 +506,35 @@ def attach_protected_response(model, provider, settings, *, engine_config):
         extra = cycle[active_updates % len(cycle)]
         gradients, means = {}, {}
         for name, sampler in samplers.items():
-            count = int(name == "operating") + int(name == extra)
+            count = (int((active_updates + 1) % 5 == 0) if name == "local" else
+                     int(name == "operating") + int(name == extra))
             if not count:
                 continue
             selected = [records[key] for key in sampler.draw(count)]
-            gradient, mean = _branch_gradient(current_model, binding, selected, parameters, fields, epoch, stats[name])
+            gradient, mean = _branch_gradient(current_model, binding, selected, parameters, fields, epoch,
+                                              stats[name], objective=objectives[name])
             if gradient is not None:
                 gradients[name], means[name] = gradient, mean
+        structural = [name for name in ("structural", "local") if name in gradients]
+        branches = gradients.copy()
+        if "local" in branches:
+            local = branches.pop("local")
+            if "structural" in branches:
+                branches["structural"] = (branches["structural"] + local) * .5
+                joint["structural_mixtures"] += 1
+            else:
+                branches["structural"] = local
         addition, coefficients, norms, cosines, alignment = bounded_gradients(
-            native, gradients, recent, policy, epoch)
+            native, branches, recent, policy, epoch)
         nf = float(native.norm())
+        if "local" in samplers and structural:
+            joint["mixed_structural_norm"] += norms["structural"]
+            joint["mixed_structural_coefficient"] += coefficients["structural"]
+            per_stream = coefficients.pop("structural") / len(structural)
+            for name in structural:
+                coefficients[name] = per_stream
+                norms[name] = float(gradients[name].norm())
+                cosines[name] = _cosine(native, gradients[name], nf * norms[name])
         joint["native_norm"] += nf
         joint["applied_ratio"] += float(addition.norm()) / nf if nf else 0.
         if alignment is not None:
@@ -455,7 +542,7 @@ def attach_protected_response(model, provider, settings, *, engine_config):
             joint["joint_cosine"] += alignment
             joint["joint_conflicts"] += int(alignment < 0)
         for name, coefficient in coefficients.items():
-            losses[LOSSES[name]] = means[name] * coefficient
+            losses[loss_names[name]] = means[name] * coefficient
             row = stats[name]
             row["observed"] += 1
             row["raw_loss"] += means[name]
@@ -488,20 +575,21 @@ def attach_protected_response(model, provider, settings, *, engine_config):
                 stats[name]["clipped_norm"] += norms[name] * coefficients[name] * factor
                 stats[name]["displacement_dot"] += dot
                 stats[name]["ascent"] += int(dot > 0)
-                impacts[name] = abs(coefficients[name] * dot)
-                if name == "operating" and len(gradients) == 2:
+                impacts[name] = coefficients[name] * dot
+                if name == "operating" and len(gradients) > 1:
                     joint["joint_operating_ascent"] += int(dot > 0)
-            if len(gradients) == 2:
-                joint["joint_structural_dominates"] += int(impacts["structural"] > impacts["operating"])
+            if "operating" in impacts and len(gradients) > 1:
+                structural = impacts.get("structural", 0.) + impacts.get("local", 0.)
+                joint["joint_structural_dominates"] += int(abs(structural) > abs(impacts["operating"]))
             probe = None
         if native_after:
             native_after(current_model, optimizer, norm, epoch=epoch, update_index=update_index)
 
     def measurements():
         for name, row in stats.items():
-            for key, description in _BRANCH_STATS.items():
+            for key, description in definitions[name].items():
                 yield f"factual_{name}_{key}", f"{name.capitalize()} — {description}", row[key]
-        for key, description in _JOINT_STATS.items():
+        for key, description in joint_definitions.items():
             yield f"factual_{key}", description, joint[key]
 
     def completed_training_epoch(self, current_model, engine, epoch, output, row):
@@ -520,14 +608,25 @@ def attach_protected_response(model, provider, settings, *, engine_config):
         definitions["work_counts.gradient_norm"] = dict(dtype="float", unit="1",
             meaning="Sum of actual optimizer gradient norms before joint clipping")
         for key, meaning, _ in measurements():
-            definitions["work_counts." + key] = dict(dtype="float", unit="1", meaning=meaning)
+            definitions["work_counts." + key] = dict(dtype="float", unit="s" if key.endswith("_seconds") else "1",
+                                                      meaning=meaning)
         return definitions
 
     def loss_metadata(self):
-        return {**native_metadata(), **{LOSSES[k]: dict(panel="physics", label=f"{k} signed change",
-            unit="scaled squared error", formula="Squared signed-change residual on common physical support",
-            weight="Detached bounded coefficient times the valid field-weighted branch mean",
-            reduction="Mean over native updates including inactive zeros") for k in samplers}}
+        result = dict(native_metadata())
+        for name in samplers:
+            objective = objectives[name]
+            formula = "Squared signed-change residual on common physical support"
+            if objective in PAIRED_OBJECTIVES:
+                formula = "Mean squared error on both scenes at shared valid positions"
+                if objective == "paired_fields_and_change":
+                    formula += " plus squared signed-change residual"
+            result[loss_names[name]] = dict(
+                panel="physics", label=name + " " + (objective or "signed_change").replace("_", " "),
+                unit="scaled squared error", formula=formula,
+                weight="Detached bounded coefficient times the valid field-weighted branch mean",
+                reduction="Mean over native updates including inactive zeros")
+        return result
 
     for method in (training_state_dict, load_training_state_dict, before_optimizer_step,
                    after_optimizer_step, completed_training_epoch, training_history_columns,

@@ -20,7 +20,7 @@ from time import monotonic, process_time, time
 import h5py
 import numpy as np
 
-from .inventory_geometry import static_failures
+from .inventory_geometry import physical_identity, static_failures
 
 CHANNELS = ("u", "v", "p", "omega", "temperature")
 PUBLIC_CELLS = (np.arange(7, 64, 16)[:, None] * 128 + np.arange(7, 128, 16)).ravel()
@@ -39,16 +39,6 @@ class SolveInput:
     @property
     def physical_id(self):
         return physical_identity(self.members, self.reynolds)
-
-
-def physical_identity(members, reynolds, *, unordered=False):
-    """Exact FP64 identity. Ordered equality is required for cache reuse."""
-    members = np.asarray(members, dtype="<f8")
-    if unordered:
-        members = members[np.lexsort(members.T[::-1])]
-    digest = sha256(np.asarray([reynolds], dtype="<f8").tobytes())
-    digest.update(members.tobytes())
-    return digest.hexdigest()
 
 
 def _write_json(path, value):

@@ -172,35 +172,48 @@ class TransportReader:
     def _configure(self, checkpoint, device):
         self.checkpoint = Path(checkpoint).resolve(strict=True)
         self.device = torch.device(device)
+        self._provider = None
         self.last_batch_timing = {}
         self.last_batch_work = {}
+
+    def select_provider(self, *, epoch, weights):
+        """Choose explicit inference weights before loading a prescribed scene."""
+        if self._provider is not None or "model" in vars(self):
+            raise ValueError("The provider of an existing reader cannot change.")
+        if type(epoch) is not int or epoch < 1 or weights not in ("raw", "averaged"):
+            raise ValueError("Expected a positive epoch and raw or averaged inference weights.")
+        self._provider = epoch, weights
 
     @cached_property
     @torch.inference_mode(False)
     def model(self):
         saved = load_trusted_checkpoint(self.checkpoint, map_location="cpu")
         recipe = saved["experiment_identity"]["recipe"]
-        average = saved["parameter_averaging_state"]
-        expected_epoch = TRANSPORT_TEACHER_EPOCH
-        if (recipe["name"], saved["epoch"], average["start_epoch"], average["initialization_epoch"],
+        average = saved.get("parameter_averaging_state") or {}
+        expected_epoch, weights = self._provider or (TRANSPORT_TEACHER_EPOCH, TRANSPORT_TEACHER_WEIGHTS)
+        if saved["epoch"] != expected_epoch:
+            raise ValueError(f"Expected Thermal epoch {expected_epoch}, received {saved['epoch']}.")
+        if self._provider is None and (recipe["name"], saved["epoch"], average["start_epoch"], average["initialization_epoch"],
                 average["last_completed_epoch"], average["half_life_epochs"], average["count"]) != (
                     TRANSPORT_TEACHER_RUN, expected_epoch, 1000, 1000, expected_epoch, 50.0, 4001):
             raise ValueError("The transport reader requires the terminal averaged Thermal R17-22 epoch-5000 checkpoint.")
-        model = restore_relation_anchored_predictor(saved, device="cpu", weights=TRANSPORT_TEACHER_WEIGHTS)
+        model = restore_relation_anchored_predictor(saved, device="cpu", weights=weights)
+        if model.SCHEMA != "thermal_interaction_reused_detail_anchored_member_routing_adapter_v1":
+            raise ValueError("A Thermal native predictor is required.")
         actual = dict(model.named_parameters(remove_duplicate=False))
-        if actual.keys() != average["parameters"].keys() or any(
-            not torch.equal(weight, average["parameters"][name]) for name, weight in actual.items()
-        ):
-            raise ValueError("The restored Thermal parameters differ from the declared saved average.")
+        selected = average["parameters"] if weights == "averaged" else saved["model_state_dict"]
+        if ((weights == "averaged" and actual.keys() != selected.keys())
+                or any(not torch.equal(weight, selected[name]) for name, weight in actual.items())):
+            raise ValueError("The restored Thermal parameters differ from the selected weights.")
         model = model.to(self.device).eval().requires_grad_(False)
         self._identity = {
             "run": recipe["name"],
             "checkpoint": str(self.checkpoint),
             "epoch": saved["epoch"],
-            "weights": TRANSPORT_TEACHER_WEIGHTS,
-            "averaging_contributions": average["count"],
-            "averaging_start_epoch": average["start_epoch"],
-            "averaging_half_life_epochs": average["half_life_epochs"],
+            "weights": weights,
+            "averaging_contributions": average.get("count", 0),
+            "averaging_start_epoch": average.get("start_epoch"),
+            "averaging_half_life_epochs": average.get("half_life_epochs"),
             "verified_parameter_tensors": len(actual),
             "adapter": model.SCHEMA,
             "read_mode": "full",

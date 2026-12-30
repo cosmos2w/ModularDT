@@ -1,7 +1,23 @@
 """Three equally weighted inflows and six separate per-angle protections."""
 import numpy as np
 
+from honf_inverse_core.assembly.field_control import FieldLimits
 from honf_inverse_core.assembly.relocation import RelocationRequest
+
+
+def inflow_limits(priority):
+    """Apply absolute speed floors to a wind-major 3 × 2 × 8 strip observation."""
+    if priority not in ("lower", "upper"):
+        raise ValueError("Choose the lower or upper receiver priority")
+    flip = priority == "upper"
+    rows = np.eye(48).reshape(3, 2, 8, 48)
+    sectors = rows.mean(0).reshape(8, 2, 48).mean(1)
+    per_wind = rows.mean(2).reshape(6, 48)
+    floors = np.array([8.13, 8.12, 8., 7.95] + [7.78] * 4)
+    bound = -np.r_[floors[::-1] if flip else floors, np.full(6, 7.25)]
+    return FieldLimits(-np.vstack((sectors, per_wind)), bound,
+                       np.r_[np.full(8, .20), np.full(6, .25)],
+                       np.r_[np.repeat([flip, not flip], 4), np.ones(6, bool)])
 
 
 def inflow_request(priority):

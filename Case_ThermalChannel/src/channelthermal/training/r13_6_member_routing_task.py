@@ -123,7 +123,7 @@ def _response_validation_population(recipe, catalog, default):
     if population is None:
         return default
     if (population != 'canonical_VAL89' or recipe.get('training', {}).get('membership') not in
-            ('fixed25_train150_dev22', 'full_train600', 'scratch_train600_exposed_val89')):
+            ('fixed25_train150_dev22', 'full_train600', 'scratch_train600_exposed_val89', 'catalog_train')):
         raise ValueError('Unsupported state-response validation population.')
     candidates = tuple(str(row['case_id']) for row in catalog
                        if row['split'] == 'test' and str(row['case_id']) != '0273')
@@ -203,6 +203,19 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
         catalog_source, catalog = read_case_catalog(data_path)
         train_ids, validation_ids = _training_membership(recipe, catalog, manifest)
         validation_split = "test"
+    normalization_ids = train_ids
+    calibration_path = recipe["dataset"].get("normalization_manifest_path")
+    if calibration_path:
+        from ..data.development_split import development_case_ids
+        if not catalog_train:
+            raise ValueError("A separate TRAIN calibration reference is only used by catalog_train.")
+        calibration, _, manifest_path = _load_data_binding(calibration_path, None)
+        normalization_ids = tuple(development_case_ids(calibration, "train"))
+        if not set(normalization_ids).issubset(train_ids):
+            raise ValueError("The original TRAIN normalization subset must be fully present.")
+        # Use the original subset manifest for the case-level random stream.
+        # The catalogue metadata and explicit train IDs identify the actual view.
+        manifest = {"manifest_sha256": calibration["manifest_sha256"]}
     validation_sampling_indices = None
     if recipe.get("training_profile") == "state_response":
         validation_ids = _response_validation_population(recipe, catalog, validation_ids)
@@ -211,7 +224,7 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
             validation_sampling_indices = {case_id: index for index, case_id in enumerate(validation_ids)}
         validation_ids = _response_validation_ids(recipe, validation_ids)
     if saved_adapter_state is None:
-        normalizer = fit_global_normalizer(data_path, train_ids)
+        normalizer = fit_global_normalizer(data_path, normalization_ids)
     else:
         from ..data.datasets import H5Normalizer
 
@@ -230,10 +243,11 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
         include_prescribed_patch=recipe.get("r16_7_prescribed") is not None,
     )
     if saved_adapter_state is None:
+        calibration_cases = {str(case["case_id"]): case for case in training_cases}
         heat_values = np.concatenate([
-            np.asarray(case["structure"]["heat_powers"])[
-                np.asarray(case["structure"]["module_present"]) > 0.5
-            ] for case in training_cases
+            np.asarray(calibration_cases[key]["structure"]["heat_powers"])[
+                np.asarray(calibration_cases[key]["structure"]["module_present"]) > 0.5
+            ] for key in normalization_ids
         ])
         heat_scale = max(float(np.sqrt(np.mean(heat_values.astype(np.float64) ** 2))), 1e-6)
     else:
@@ -263,4 +277,10 @@ def _build_thermal_member_routing_task(config, *, arm=None, device="cpu", task_t
         provider.validation_sampling_indices = validation_sampling_indices
     if catalog_train:
         provider.protocol = "catalog_train"
+    if calibration_path:
+        provider.source_binding.update(
+            normalization_source="Original TRAIN subset field statistics and RMS heat",
+            normalization_manifest_path=str(calibration_path),
+            normalization_case_ids=list(normalization_ids),
+            sampling_dataset_id=provider.sampling_dataset_id)
     return model, provider

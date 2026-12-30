@@ -767,7 +767,12 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                  ee_incidence_aggregation: str = "pre_gate",
                  ee_gate_mode: str = "legacy", ee_initial_tau: float | None = None,
                  environment_read_statistic: str = "count_normalized_entropy",
-                 message_reuse: str = "coefficient_only"):
+                 message_reuse: str = "coefficient_only", adaptive_receiver_read: bool = False):
+        if type(adaptive_receiver_read) is not bool:
+            raise ValueError("adaptive_receiver_read must be boolean.")
+        if adaptive_receiver_read and getattr(self, "reader_capability", None) == "all_native":
+            raise ValueError("Adaptive receiver reads require receiver-addressed rows.")
+        self.adaptive_receiver_read = adaptive_receiver_read
         if locator_mode not in ("e_anchor", "local_e_cover"):
             raise ValueError("locator_mode must be 'e_anchor' or 'local_e_cover'.")
         if (isinstance(retained_mass, bool) or not isinstance(retained_mass, (float, int))
@@ -828,6 +833,14 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         if hasattr(self.member_router, "proposal_M"):
             del self.member_router.proposal_M
         self.architecture = self.architecture_name
+        if adaptive_receiver_read:
+            # Keep shared weights and subsequent sampling identical to the parent.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(self._stable_seed("adaptive_receiver_read"))
+                self.receiver_score = nn.Sequential(
+                    nn.Linear(3 * self.context_dim + self.coordinate_dim, 16),
+                    nn.SiLU(), nn.Linear(16, 1), nn.Tanh())
+            self.receiver_gate = nn.Parameter(torch.zeros(2))
 
     def read_execution(self, mode: str):
         """Select full or restricted member access for this execution scope."""
@@ -870,6 +883,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
             config["environment_read_statistic"] = self.environment_read_statistic
         if self.message_reuse != "coefficient_only":
             config["message_reuse"] = self.message_reuse
+        if self.adaptive_receiver_read:
+            config["adaptive_receiver_read"] = True
         if self.ee_incidence_aggregation != "pre_gate":
             config["ee_incidence_aggregation"] = self.ee_incidence_aggregation
         if self.ee_gate_mode != "legacy":
@@ -882,7 +897,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         config = dict(config)
         required = {"schema", "architecture", "locator_mode", "base_model_config", "input_dataset",
                     "input_capability", "query_tile_size", "retained_mass", "score_calibration"}
-        if (set(config) - {"access_measure", "within_role_access_prior", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau", "environment_read_statistic", "message_reuse"} != required or config.get("schema") != cls.schema
+        if (set(config) - {"access_measure", "within_role_access_prior", "ee_incidence_aggregation", "ee_gate_mode", "ee_initial_tau", "environment_read_statistic", "message_reuse", "adaptive_receiver_read"} != required or config.get("schema") != cls.schema
+                or type(config.get("adaptive_receiver_read", False)) is not bool
                 or config.get("access_measure", "inventory_unit_total") not in ("inventory_unit_total", "mean_one", "active_domain")
                 or config.get("within_role_access_prior", "learned") not in ("learned", "measure_only")
                 or config.get("message_reuse", "coefficient_only") not in _MESSAGE_REUSE_MODES
@@ -932,6 +948,7 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                    retained_mass=config["retained_mass"], score_calibration=config["score_calibration"],
                    access_measure=config.get("access_measure", "inventory_unit_total"),
                    within_role_access_prior=config.get("within_role_access_prior", "learned"),
+                   adaptive_receiver_read=config.get("adaptive_receiver_read", False),
                    ee_incidence_aggregation=config.get("ee_incidence_aggregation", "pre_gate"),
                    ee_gate_mode=config.get("ee_gate_mode", "legacy"),
                    ee_initial_tau=config.get("ee_initial_tau"),
@@ -1338,6 +1355,31 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         fused = torch.cat((encoded_query, module_context, environment_context), -1)
         return self.member_router.joint_head(self.member_router.joint_trunk(fused))
 
+    def _receiver_prior(self, prepared, qnorm, packed, group, mass):
+        """Tilt positive entries only within one query, receiver and donor role."""
+        scene = prepared.scene
+        batch, point, _ = packed["reads"].unbind(-1)
+        rid, anchor, member = packed["read_id"], packed["anchors"], packed["members"]
+        receiver = prepared._anchored_normalized_member_keys_E
+        donor = torch.cat((prepared._anchored_normalized_member_keys_M, receiver), dim=1)
+        coordinates = torch.cat((scene.module_coordinates, scene.environment_coordinates), dim=1)
+        # Project first. Replicating the three full embeddings at every edge is expensive.
+        first = self.receiver_score[0]
+        rec, src, obs, sep = first.weight.split([self.context_dim] * 3 + [self.coordinate_dim], dim=1)
+        rows = F.linear(receiver, rec, first.bias)[batch, anchor] + F.linear(qnorm, obs)[batch, point]
+        delta = (coordinates[batch[rid], member] - scene.environment_coordinates[batch, anchor][rid])
+        delta = delta / scene.coordinate_scale[batch[rid]]
+        hidden = rows[rid] + F.linear(donor, src)[batch[rid], member] + F.linear(delta, sep)
+        score = self.receiver_score[3](self.receiver_score[2](self.receiver_score[1](hidden))).squeeze(-1)
+        prior = packed["prior"]
+        denominator = torch.where(mass > 0, mass, torch.ones_like(mass))
+        mean = self._segment_sum(prior * score, group, len(mass)) / denominator
+        logits = .5 * self.receiver_gate.tanh()[group % 2] * (score - mean[group])
+        # expm1 gives exact identity at zero gate, including with non-deterministic sums.
+        change = torch.expm1(logits)
+        average_change = self._segment_sum(prior * change, group, len(mass)) / denominator
+        return prior * ((1 + change) / (1 + average_change[group])), logits
+
     def _read_packed(self, prepared, query, qstates, qnorm, packed, union_keys, raw, *, return_trace,
                      value_cache=None, physical_value_counts=None, intervention=None, projection_cache=None,
                      directory=None, message_output=None):
@@ -1350,6 +1392,8 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
         scores, prior = _gather_scalar(raw, union_index), packed["prior"]
         tiny = torch.finfo(scores.dtype).tiny
         mass = self._segment_sum(prior, group, groups)
+        if self.adaptive_receiver_read:
+            prior, receiver_logits = self._receiver_prior(prepared, qnorm, packed, group, mass)
         if self.score_calibration == "bounded_tanh":
             ell = 4. * torch.tanh(scores / 4.)
         else:
@@ -1558,6 +1602,10 @@ class AnchoredMemberRoutingCore(InteractionReusedMemberRoutingCore):
                      "anchored_applied_EE": prepared.anchored_applied_EE,
                      "context_M": contexts["M"], "context_E": contexts["E"], "joint_fields": fields}
             trace.update(self._directory_trace(prepared, directory))
+            if self.adaptive_receiver_read:
+                trace["anchor_read_original_prior"] = packed["prior"]
+                trace["anchor_read_receiver_logits"] = receiver_logits
+                trace["anchor_read_member_coefficients_before_coalescing"] = beta
             if message is not None:
                 trace["receiver_specific_message"] = message
                 trace["encoded_query"] = qstates

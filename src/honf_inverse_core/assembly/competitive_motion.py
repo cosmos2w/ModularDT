@@ -19,15 +19,22 @@ def field_gain(deficit, guard, changes, *, penalty=0.5):
     return before.norm(dim=-1) - after.norm(dim=-1) - penalty * damage
 
 
-def projected_gain(response, moves, groups, benefit, deficit, guard):
+def projected_gain(response, moves, groups, benefit, deficit, guard, *, row_mask=None):
     """Apply the signed local response to each group's own proposed movement.
 
     Response has axes batch, member, observation and coordinate. The two
     displacement slots of each proposal use the same coordinate convention.
     A singleton's second slot is zero. Sum both effects before clipping.
     """
-    rows = torch.einsum("kp,bnpd->bnkd", benefit, response)
-    change = torch.einsum("bgskd,bqgsd->bqgk", rows[:, groups], moves)
+    if benefit.ndim == 2:
+        rows = torch.einsum("kp,bnpd->bnkd", benefit, response)
+        change = torch.einsum("bgskd,bqgsd->bqgk", rows[:, groups], moves)
+    else:
+        prediction = torch.einsum("bgspd,bqgsd->bqgp", response[:, groups], moves)
+        change = torch.einsum("bqkp,bqgp->bqgk", benefit, prediction)
+    if row_mask is not None:
+        deficit = deficit.masked_fill(~row_mask, 0.)
+        change = change.masked_fill(~row_mask.unsqueeze(-2), 0.)
     return field_gain(deficit, guard, change)
 
 
@@ -40,12 +47,14 @@ class CompetitiveMotion(GuardedMotion):
     jointly through the inherited contextual features.
     """
 
-    def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed):
+    def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
+                *, row_mask=None, present=None, response_edges=None):
         logits, moves, response = super().forward(
-            edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed
+            edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
+            row_mask=row_mask, present=present, response_edges=response_edges,
         )
         with torch.no_grad():
-            gain = projected_gain(response, moves, groups, benefit, deficit, guard)
+            gain = projected_gain(response, moves, groups, benefit, deficit, guard, row_mask=row_mask)
             offset = .65 * (3 * gain).asinh().clamp(-3., 3.)
         return logits + offset, moves, response
 
@@ -67,19 +76,23 @@ def competitive_targets(utility, valid, group_ids, group_count, *, sharpness=4.)
     return probs * useful, count > 0, useful.any(-1)
 
 
+def motion_error(moves, ids, targets):
+    """Per-action heading and radius error over actual nonzero movers."""
+    proposal = moves.gather(2, ids[..., None, None].expand(-1, -1, -1, 2, 2))
+    actual = targets[:, None]
+    active = actual.norm(dim=-1) > 0.
+    heading = 1. - F.cosine_similarity(proposal, actual, dim=-1)
+    radius = (proposal.norm(dim=-1) - actual.norm(dim=-1)).square()
+    return ((heading + radius) * active).sum(-1) / active.sum(-1).clamp_min(1)
+
+
 def competitive_imitation(logits, moves, utility, valid, group_ids, targets):
     """Distill finite responses only on supported groups and active movers."""
     weights, support, teach = competitive_targets(utility, valid, group_ids, logits.size(-1))
     ids = group_ids[:, None].expand_as(utility)
     logp = logits.masked_fill(~support[:, None], -1.e6).log_softmax(-1)
     group = -(logp.gather(2, ids) * weights).sum(-1)
-    proposal = moves.gather(2, ids[..., None, None].expand(-1, -1, -1, 2, 2))
-    actual = targets[:, None]
-    active = actual.norm(dim=-1) > 0.
-    heading = 1. - F.cosine_similarity(proposal, actual, dim=-1)
-    radius = (proposal.norm(dim=-1) - actual.norm(dim=-1)).square()
-    error = ((heading + radius) * active).sum(-1) / active.sum(-1).clamp_min(1)
-    motion = (weights * error).sum(-1)
+    motion = (weights * motion_error(moves, ids, targets)).sum(-1)
     return group, motion, teach
 
 

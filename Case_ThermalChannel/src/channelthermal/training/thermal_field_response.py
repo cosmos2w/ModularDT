@@ -427,17 +427,102 @@ def build_thermal_field_response_task(recipe, *, device='cpu', resume_payload=No
     return model, provider
 
 
+def fixed_load_relocations(inputs, design):
+    """Join explicitly measured parent-child relocations by persistent heater ID.
+
+    A design contains every candidate family. Only pairs whose two scenes
+    belong to this native TRAIN view can supply observations.
+    """
+    settings = design['settings']
+    rows = {str(row['case_id']): row for row in design['cases']}
+    if len(rows) != len(design['cases']):
+        raise ValueError('Relocation case identities must be unique.')
+    pairs = []
+    for child_id, child in rows.items():
+        parent_id = str(child['parent_id'])
+        if parent_id == child_id or child_id not in inputs:
+            continue
+        if parent_id not in rows or parent_id not in inputs or str(rows[parent_id]['parent_id']) != parent_id:
+            raise ValueError('Each local child needs its declared TRAIN parent in the same view.')
+        parent = rows[parent_id]
+        left, right = inputs[parent_id], inputs[child_id]
+        for scene, declared in ((left, parent), (right, child)):
+            source = scene['input_provenance']
+            if (declared['split'] != 'train' or scene['source_partition'] != 'train'
+                    or scene['assembly_id'] != declared['assembly_id']
+                    or source['layout']['seed'] != declared['seed']
+                    or not np.array_equal(scene['records'], declared['members'])):
+                raise ValueError('A relocation scene differs from its declared TRAIN prescription.')
+            for section in ('domain', 'thermal', 'flow', 'local_module'):
+                expected = dict(settings[section])
+                if section == 'flow':
+                    expected['re'] = declared['reynolds']
+                if (any(source[section].get(k) != value for k, value in expected.items())
+                        or source[section] != left['input_provenance'][section]):
+                    raise ValueError('Relocations must preserve the prescribed solver and physical settings.')
+        if (parent['settings_id'] != child['settings_id'] or parent['seed'] != child['seed']
+                or left['material_parameters'] != right['material_parameters']
+                or left['numeric_controls'] != right['numeric_controls']
+                or left['assembly_id'] == right['assembly_id']):
+            raise ValueError('Relocations need distinct geometries with fixed settings and material.')
+        original, moved = tuple(parent['member_ids']), tuple(child['member_ids'])
+        if (len(set(original)) != len(original) or len(set(moved)) != len(moved)
+                or len(original) != len(left['records']) or len(moved) != len(right['records'])
+                or set(original) != set(moved)):
+            raise ValueError('Relocations require one-to-one persistent member IDs.')
+        order = [moved.index(key) for key in original]
+        before, after = np.asarray(left['records']), np.asarray(right['records'])[order]
+        delta = np.asarray(child['displacement'], dtype=np.float64)
+        if (delta.shape != before[:, :2].shape or not np.isfinite(delta).all()
+                or not np.any(delta) or not np.array_equal(before[:, 2], after[:, 2])
+                or not np.allclose(after[:, :2] - before[:, :2], delta[order], rtol=0, atol=1.e-9)):
+            raise ValueError('Fixed-load relocation displacement or heat power mismatch.')
+        pairs.append(dict(id=f'relocation_{parent_id}_to_{child_id}', left=parent_id, right=child_id,
+            source_kind='observed', group_id=f'relocation_parent_{parent_id}',
+            action_family='fixed_load_relocation', left_member_ids=list(original), right_member_ids=list(moved),
+            displacement=delta[order].tolist(), changed_inputs=['member_x', 'member_y'],
+            held_inputs=['persistent member IDs', 'heat powers', 'flow', 'material', 'solver settings']))
+    return pairs
+
+
+def translated_member_rows(block, record):
+    """Map child observations to the same persistent heater and local point or angle."""
+    half = len(block.receiver_ids) // 2
+    def identities(indices, members):
+        return [(members[block.member_ids[i][1]], block.receiver_ids[i].rsplit('_', 1)[1])
+                for i in indices]
+    parent_keys = identities(range(half), record['left_member_ids'])
+    child_keys = identities(range(half, 2 * half), record['right_member_ids'])
+    lookup = {key: index for index, key in enumerate(child_keys, half)}
+    if len(lookup) != half or set(parent_keys) != set(lookup):
+        raise ValueError('Different persistent heater or local observation identities.')
+    rows = np.array([lookup[key] for key in parent_keys], dtype=np.int64)
+    shift = np.asarray(record['displacement'])[[item[1] for item in block.member_ids[:half]]]
+    xy = np.asarray(block.coordinates, dtype=np.float64)
+    # Local positions are built from FP32 centre and radius inputs in each scene.
+    tolerance = 2 * np.finfo(np.float32).eps * max(1., np.abs(xy).max())
+    if (not np.allclose(xy[rows] - shift, xy[:half], rtol=0., atol=tolerance)
+            or not np.array_equal(block.absolute_measures[0, :half], block.absolute_measures[1, rows])):
+        raise ValueError('Translated member positions or physical quadrature differ.')
+    return rows
+
+
 def factual_binding(self, *, sample_count, seed):
     from honf_runtime.supported_response_bindings import build_train_deck, ThermalSupportedResponseBinding
+    from honf_runtime.supported_response_task import semantic_json_digest
+    from pathlib import Path
 
-    deck = build_train_deck(self, sample_count=sample_count, seed=seed)
+    pinned_path = self.recipe.get('factual_pair_catalog')
+    pinned = json.loads(Path(pinned_path).read_text()) if pinned_path else None
+    eligible = pinned['train_case_ids'] if pinned else None
+    deck = build_train_deck(self, sample_count=sample_count, seed=seed, eligible_case_ids=eligible)
     support = self.recipe.get('factual_pair_support', 'operating')
     extension = {}
     if support in ('measured_joint_layout_and_heat', 'auto'):
         from honf_runtime.supported_response_estimator import discover_joint_pairs
-        from honf_runtime.supported_response_task import semantic_json_digest
 
-        joint = discover_joint_pairs(deck['inputs'], position_columns=('member_x', 'member_y'),
+        inputs = {key: deck['inputs'][key] for key in eligible} if eligible else deck['inputs']
+        joint = discover_joint_pairs(inputs, position_columns=('member_x', 'member_y'),
                                      load_columns=('member_heat_power',))
         if not joint and support != 'auto':
             raise ValueError('No compatible measured TRAIN layout-and-heat changes.')
@@ -447,8 +532,26 @@ def factual_binding(self, *, sample_count, seed):
                          pair_digest=semantic_json_digest(deck['factual_examples']))
     elif support != 'operating':
         raise ValueError(f'Unknown Thermal factual pair support: {support}')
+    if pinned:
+        if (pinned['pairs'] != deck['factual_examples']
+                or pinned['excluded_repeats'] != deck['repeated_input_examples']):
+            raise ValueError('The eligible TRAIN pair list changed from the declared factual observations.')
+        deck['artifact_path'] = str(pinned_path)
+        extension['pair_eligible_count'] = len(eligible)
+    relocation = self.recipe.get('factual_relocation_catalog')
+    if relocation:
+        if not pinned:
+            raise ValueError('Local acquisition requires a separate original TRAIN pair inventory.')
+        pairs = fixed_load_relocations(deck['inputs'], json.loads(Path(relocation).read_text()))
+        if any(pair[side] in eligible for pair in pairs for side in ('left', 'right')):
+            raise ValueError('A local family cannot reuse an original TRAIN case.')
+        deck['factual_examples'].extend(pairs)
+        extension.update(relocation_catalog=str(relocation), local_pairs=len(pairs),
+                         local_support='common world fluid and translated material and surface observations',
+                         pair_digest=semantic_json_digest(deck['factual_examples']))
     binding = ThermalSupportedResponseBinding(self, deck)
     binding.structural_families = ('measured_joint_layout_and_load',)
+    binding.local_families = ('fixed_load_relocation',)
     binding.native_views = (0, 1)
     binding.native_view_names = ('full', 'restricted')
     previous = binding.identity_payload

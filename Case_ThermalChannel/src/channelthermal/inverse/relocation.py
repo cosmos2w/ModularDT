@@ -9,7 +9,7 @@ from .assembly_bank import DOMAIN
 from .finite_request import interior_summary
 from .frozen_design import ThermalChart, _material
 from .material_observation import interior_temperatures
-from .inventory_solver import physical_identity
+from .inventory_geometry import physical_identity
 from .spatial_conditions import DY, XY
 
 
@@ -64,10 +64,11 @@ def intake_summary(temperature, velocity):
 class CoolingObserver:
     """Bind a dense frozen reader and both original IDs before switching priorities."""
 
-    def __init__(self, reader, source, receivers, *, key, intake=False):
+    def __init__(self, reader, source, receivers, *, key, intake=False, cumulative=False):
         if reader.mode != "dense" or reader.query.batch_size < 8:
             raise ValueError("Use a dense reader with capacity for eight simultaneous layouts")
         self.intake = intake
+        self.cumulative = cumulative
         self.names = tuple(receivers)
         if len(set(self.names)) != 2 or len(self.names) != 2:
             raise ValueError("Choose two distinct original member IDs")
@@ -83,17 +84,22 @@ class CoolingObserver:
         self.xy = self.chart.root[:, :2] / (2 * DOMAIN["module_radius"])
         self.available = np.flatnonzero(self.chart.active[:len(self.xy), :2].all(1)).tolist()
 
+    def layout(self, delta):
+        if self.cumulative:
+            return self.chart.relocate(delta, cumulative=True)
+        return self.chart.relocate(delta)
+
     def legal(self, delta):
-        return self.chart.relocate(delta) is not None
+        return self.layout(delta) is not None
 
     def physical_id(self, delta):
-        layout = self.chart.relocate(delta)
+        layout = self.layout(delta)
         if layout is None:
             raise ValueError("Cannot identify an inadmissible displacement")
         return physical_identity(layout, self.chart.source["reynolds"])
 
     def read(self, deltas, paths=False):
-        layouts = [self.chart.relocate(delta) for delta in deltas]
+        layouts = [self.layout(delta) for delta in deltas]
         if any(layout is None for layout in layouts):
             raise ValueError("Invalid cumulative edit")
         key = f"{self.key}:{next(self.calls)}"

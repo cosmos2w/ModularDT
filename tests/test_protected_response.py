@@ -131,6 +131,67 @@ def test_independent_stream_and_absent_families_do_not_reassign_quota():
     assert sequences[0] == sequences[1] and len(sequences[0]) == 38
 
 
+def matched_reader(objective, *, local=None):
+    provider, binding, observations = reader(scenes=7)
+    if local:
+        binding.local_families = ("relocation",)
+        for parent in (0, 3):
+            for offset in (1, 2, 3):
+                binding.deck["factual_examples"].append(dict(
+                    id=f"move_{parent}_{offset}", left=str(parent), right=str(parent + offset),
+                    action_family="relocation", source_kind="observed", group_id=str(parent)))
+    config = SimpleNamespace(seed=7, effective_cases=3, total_epochs=520, gradient_clip=.25)
+    settings = dict(reconstruction_epochs=500, structural_objective=objective, local_objective=local)
+    attach_factual_response(None, provider, settings, engine_config=config)
+    return provider, observations
+
+
+@pytest.mark.parametrize("objective", ["unused", "paired_fields", "paired_fields_and_change"])
+def test_matched_historical_and_balanced_local_streams_survive_partial_batches_and_resume(objective):
+    local = "paired_fields_and_change"
+    provider, observations = matched_reader(objective, local=local)
+    summary = provider.identity_payload()["factual_response"]
+    assert summary["updates_per_epoch"] == 3
+    assert summary["branches"]["local"]["draws"] == 12
+    assert summary["branches"]["structural"]["draws"] == (0 if objective == "unused" else 20)
+    parameter = torch.nn.Parameter(torch.tensor([1., 3.]))
+    optimizer = torch.optim.AdamW([parameter])
+    for index in range(7):
+        train(provider, parameter, optimizer, 501 + index // 3, index % 3)
+    prefix = len(observations)
+    saved = copy.deepcopy(provider.training_state_dict())
+    assert saved["factual_response"]["samplers"]["local"]["draws"] == 1
+    resumed, replay = matched_reader(objective, local=local)
+    resumed.load_training_state_dict(saved)
+    other = torch.nn.Parameter(parameter.detach().clone())
+    other_opt = torch.optim.AdamW([other])
+    other_opt.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+    for index in range(7, 60):
+        full = train(provider, parameter, optimizer, 501 + index // 3, index % 3)
+        part = train(resumed, other, other_opt, 501 + index // 3, index % 3)
+        assert full[0] == part[0] and torch.equal(full[1], part[1])
+    assert observations[prefix:] == replay
+    assert resumed.training_state_dict() == provider.training_state_dict()
+    children = [key for key, _ in observations if key.startswith("move_")]
+    assert len(children) == 12
+    assert all(len(set(children[j:j+6])) == 6 for j in (0, 6))
+    assert all(children[j].split("_")[1] != children[j+1].split("_")[1] for j in range(0, 12, 2))
+    row = dict(work_counts={})
+    provider.completed_training_epoch(parameter, None, 520, None, row)
+    work = row["work_counts"]
+    assert work["factual_structural_mixtures"] == (0 if objective == "unused" else 4)
+    assert work["factual_local_pairs"] == 12 and work["factual_operating_pairs"] == 76
+    if objective != "unused":
+        assert work["factual_structural_pairs"] == 20
+    pristine, expected = matched_reader("paired_fields")
+    fresh = torch.nn.Parameter(torch.tensor([1., 3.]))
+    fresh_opt = torch.optim.AdamW([fresh])
+    for index in range(60):
+        train(pristine, fresh, fresh_opt, 501 + index // 3, index % 3)
+    assert [r for r in observations if r[0].isdigit()] == [
+        r for r in expected if objective != "unused" or int(r[0]) % 2 == 0]
+
+
 def test_normalize_by_supported_field_weight_without_doubling_or_changing_units():
     results = []
     for count, factor in ((1, 1.), (2, 1.), (1, 1000.)):
