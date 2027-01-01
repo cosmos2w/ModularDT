@@ -48,10 +48,10 @@ class CompetitiveMotion(GuardedMotion):
     """
 
     def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
-                *, row_mask=None, present=None, response_edges=None):
+                *, row_mask=None, present=None, response_edges=None, receiver_paths=None):
         logits, moves, response = super().forward(
             edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
-            row_mask=row_mask, present=present, response_edges=response_edges,
+            row_mask=row_mask, present=present, response_edges=response_edges, receiver_paths=receiver_paths,
         )
         with torch.no_grad():
             gain = projected_gain(response, moves, groups, benefit, deficit, guard, row_mask=row_mask)
@@ -67,6 +67,15 @@ def competitive_targets(utility, valid, group_ids, group_count, *, sharpness=4.)
     every observation of one group equally leaves its probability unchanged.
     Mask zero-gain and losing actions and skip imitation if holding wins.
     """
+    if valid.ndim == 3:
+        ids = group_ids[:, None].expand_as(valid)
+        count = utility.new_zeros((*utility.shape[:2], group_count))
+        count.scatter_add_(2, ids, valid.to(utility))
+        frequency = count.gather(2, ids).clamp_min(1)
+        useful = valid & (utility > 0)
+        weight = sharpness * (4. * utility).asinh() - frequency.log()
+        probs = weight.masked_fill(~useful, torch.finfo(weight.dtype).min).softmax(-1)
+        return probs * useful, count > 0, useful.any(-1)
     count = utility.new_zeros(len(utility), group_count)
     count.scatter_add_(1, group_ids, valid.to(utility))
     frequency = count.gather(1, group_ids).clamp_min(1)
@@ -86,13 +95,19 @@ def motion_error(moves, ids, targets):
     return ((heading + radius) * active).sum(-1) / active.sum(-1).clamp_min(1)
 
 
+def weighted_imitation(logits, moves, group_ids, targets, weights, support, motion_weights=None):
+    ids = group_ids[:, None].expand_as(weights)
+    support = support.unsqueeze(1) if support.ndim == 2 else support
+    logp = logits.masked_fill(~support, -1.e6).log_softmax(-1)
+    group = -(logp.gather(2, ids) * weights).sum(-1)
+    motion = ((weights if motion_weights is None else motion_weights) * motion_error(moves, ids, targets)).sum(-1)
+    return group, motion
+
+
 def competitive_imitation(logits, moves, utility, valid, group_ids, targets):
     """Distill finite responses only on supported groups and active movers."""
     weights, support, teach = competitive_targets(utility, valid, group_ids, logits.size(-1))
-    ids = group_ids[:, None].expand_as(utility)
-    logp = logits.masked_fill(~support[:, None], -1.e6).log_softmax(-1)
-    group = -(logp.gather(2, ids) * weights).sum(-1)
-    motion = (weights * motion_error(moves, ids, targets)).sum(-1)
+    group, motion = weighted_imitation(logits, moves, group_ids, targets, weights, support)
     return group, motion, teach
 
 

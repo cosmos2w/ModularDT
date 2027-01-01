@@ -94,7 +94,96 @@ def _pad(array, shape):
     return result
 
 
-def compile_menu(menu, limits, normalization, *, members, count):
+ACHIEVED_RECIPES = ("temperature", "speed_or_flow", "local_pair", "reversed", "half",
+                    "amplified", "disjoint", "additional_lock")
+BAND = .10
+
+
+def achieved_library(requests, spec, limits, scene, moves, changes, scale, rng):
+    """Replace only the designated auxiliary slots with movement-induced bands."""
+    matrix, signed, guard = (requests[name].copy() for name in ("benefit", "signed", "guard"))
+    row_mask = np.ones_like(guard)
+    permissions = np.broadcast_to(scene.allowed, (*guard.shape[:2], len(scene.xy))).copy()
+    targets = np.zeros((*guard.shape[:2], len(scene.values)))
+    readings = np.zeros_like(targets, dtype=bool)
+    transformed = np.zeros(guard.shape[:2], dtype=bool)
+    sizes = (moves != 0).any(-1).sum(-1)
+    permuted = rng.permutation(len(moves))
+    pools = [permuted[sizes[permuted] == size] for size in (1, 2)]
+    counters = [0, 0]
+    _, baseline, protection = [np.stack(rows) for rows in zip(
+        *(project_request(rule, scene.values, scale) for rule in limits), strict=True)]
+    audit = []
+
+    for slot, (request_set, auxiliary) in enumerate(
+            (index, auxiliary) for index in range(len(matrix)) if index % 8 >= 4 for auxiliary in (2, 3)):
+        recipe = ACHIEVED_RECIPES[(slot + slot // 8) % len(ACHIEVED_RECIPES)]
+        side = slot % 2
+        needed = slot % 2
+        available = needed if len(pools[needed]) else 1 - needed
+        actions = pools[available]
+        anchor = int(actions[counters[available] % len(actions)])
+        repeated = counters[available] >= len(actions)
+        counters[available] += 1
+        temperature, speed = spec["temperature"][side], spec["speed"][side]
+        temperature_slot = int(rng.integers(len(temperature)))
+        active = [int(temperature[temperature_slot])]
+        source = [anchor]
+        factor = {"reversed": -1., "half": .5, "amplified": 1.5}.get(recipe, 1.)
+        if recipe == "speed_or_flow":
+            options = (*speed, *spec["flow"])
+            active = [int(options[rng.integers(len(options))])]
+        elif recipe == "local_pair":
+            active.append(int(speed[temperature_slot % len(speed)]))
+            source.append(anchor)
+        elif recipe == "disjoint":
+            other = spec["temperature"][1 - side]
+            active.append(int(other[rng.integers(len(other))]))
+            index = np.flatnonzero(permuted == anchor)[0]
+            source.append(int(permuted[(index + 1) % len(permuted)]))
+
+        index = (request_set, auxiliary)
+        values = factor * changes[source, active]
+        targets[index][active] = values
+        readings[index][active] = True
+        transformed[index] = True
+        matrix[index] = 0.
+        signed[index] = 0.
+        guard[index] = False
+        row_mask[index] = False
+
+        for pair, (reading, value) in enumerate(zip(active, values, strict=True)):
+            row = 2 * pair
+            matrix[index][row:row + 2, reading] = [-1., 1.]
+            signed[index][row:row + 2] = [-value - BAND, value - BAND]
+            row_mask[index][row:row + 2] = True
+        guard_groups = spec["guards"][side]
+        start = slot // 2
+        chosen = [guard_groups[(start + shift) % len(guard_groups)] for shift in range(3)]
+        guard_rows = [group[(start // len(guard_groups)) % len(group)] for group in chosen]
+        if not protection[side, guard_rows].all():
+            raise ValueError("Achieved requests require existing protected engineering limits")
+        rows = slice(2 * len(active), 2 * len(active) + len(guard_rows))
+        matrix[index][rows] = -limits[side].matrix[guard_rows] * scale / limits[side].scale[guard_rows, None]
+        signed[index][rows] = baseline[side, guard_rows]
+        guard[index][rows] = True
+        row_mask[index][rows] = True
+
+        locked = None
+        if recipe == "additional_lock":
+            eligible = np.flatnonzero(scene.allowed)
+            locked = int(eligible[np.argmax(scene.power[eligible])] if scene.power is not None else eligible[0])
+            permissions[index][locked] = False
+        audit.append(dict(slot=[request_set, auxiliary], recipe=recipe, priority=side, source=source,
+                          factor=factor, readings=active, guard_rows=guard_rows,
+                          anchor_class=available + 1, requested_class=needed + 1, repeated_anchor=repeated,
+                          lock=locked, anchor_uses_lock=locked is not None and bool(moves[anchor, locked].any())))
+
+    return dict(changed_benefit=matrix, changed_signed=signed, changed_guard=guard, row_mask=row_mask,
+                request_allowed=permissions, band_target=targets, band_readings=readings, transformed=transformed), audit
+
+
+def compile_menu(menu, limits, normalization, *, members, count, achieved_spec=None):
     scene, moves = menu["scene"], menu["moves"]
     scale = scene.scale(normalization)
     changes = (menu["values"] - scene.values) / scale
@@ -131,11 +220,21 @@ def compile_menu(menu, limits, normalization, *, members, count):
         allowed=_pad(scene.allowed, (members,)), present=np.arange(members) < len(scene.xy),
         teaching=demonstration, **requests,
     )
+    achieved = None
+    if achieved_spec is not None:
+        replacement_rng = np.random.default_rng([225189, menu["ordinal"], menu["depth"] + 2])
+        additional, achieved = achieved_library(requests, achieved_spec, limits, scene, moves, changes, scale,
+                                                replacement_rng)
+        additional["request_allowed"] = _pad(additional["request_allowed"], (64, 4, members))
+        data.update(additional)
     for route in ("applied", "distance"):
         edges, overlap = scene.edges(normalization, route)
         data[f"edges_{route}"] = _pad(edges, (members, readings, edges.shape[-1]))
         data[f"overlap_{route}"] = _pad(overlap, (readings, members, members))
         data[f"slope_{route}"] = _pad(scene.slope(normalization, route), (members, readings, 2))
+        if achieved_spec is not None:
+            paths = scene.paths(route)
+            data[f"receiver_paths_{route}"] = _pad(paths, (readings, paths.shape[1], members))
 
     def tensor(value):
         return torch.as_tensor(value.astype(np.float32) if value.dtype.kind == "f" else value)
@@ -144,4 +243,6 @@ def compile_menu(menu, limits, normalization, *, members, count):
                  groups=len(set(ids[:len(moves)])), protection_pairs=contrasts,
                  positive_directions=(changes > 0.).sum(0).tolist(), negative_directions=(changes < 0.).sum(0).tolist(),
                  priority=menu.get("priority"), teaching=audit, reserved_rejections=menu.get("reserved_rejections", 0))
+    if achieved is not None:
+        stats["replacement_requests"] = achieved
     return {name: tensor(array) for name, array in data.items()}, stats

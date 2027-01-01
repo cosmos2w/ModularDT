@@ -90,12 +90,14 @@ def adjust_motion(force, vectors, legal, *, angle=30):
 class CalibratedMotion(CompetitiveMotion):
     """The two controls change the routing and prior used by the proposal only."""
 
-    def __init__(self, channels, width=40, *, pooling="original", route="applied", zero_prior=False):
+    def __init__(self, channels, width=40, *, pooling="original", route="applied", zero_prior=False,
+                 receiver_transport=False):
         super().__init__(channels, width, pooling=pooling)
         if route not in ROUTES:
             raise ValueError("Unknown proposal route")
         self.route = route
         self.zero_prior = zero_prior
+        self.receiver_transport = receiver_transport
 
 
 class FieldEditor:
@@ -129,7 +131,8 @@ class FieldEditor:
         return adjust_motion(self.force(scene, limits), vectors, legal, angle=angle)
 
     @torch.no_grad()
-    def propose(self, scene, limits, *, offset=0, count=4, feature_route=None, slope_route=None):
+    def propose(self, scene, limits, *, offset=0, count=4, feature_route=None, slope_route=None,
+                transport_route=None, exact_offset=False):
         """Return raw member vectors and the ranks, groups and responses behind them."""
         if count < 1 or offset < 0:
             raise ValueError("Expected a positive proposal count and nonnegative offset")
@@ -143,10 +146,11 @@ class FieldEditor:
         groups = group_index(members)
         groups = groups[scene.allowed[groups].all(-1)]
         size = len(groups)
-        if not size:
-            return np.empty((0, members, 2)), dict(groups=groups, probabilities=np.empty(0), tangent=prior)
-        count = min(size, count)
-        start = min(offset % (count * ((size + count - 1) // count)), size - count)
+        remaining = size - offset if exact_offset else size
+        if remaining <= 0:
+            return np.empty((0, members, 2)), dict(groups=groups[:0], probabilities=np.empty(0), tangent=prior)
+        count = min(remaining, count)
+        start = offset if exact_offset else min(offset % (count * ((size + count - 1) // count)), size - count)
 
         def array(item, dtype=torch.float32):
             return torch.as_tensor(item, dtype=dtype, device=self.device).unsqueeze(0)
@@ -154,10 +158,11 @@ class FieldEditor:
         residual_edges = None
         if route != residual_route:
             residual_edges = array(scene.edges(self.normalization, residual_route)[0])
+        paths = array(scene.paths(transport_route or route)) if self.model.receiver_transport else None
         logits, motion, response = self.model(
             array(edges), array(prior), array(overlap), array(benefit)[None], array(signed)[None], array(guard)[None],
             array(scene.xy), torch.as_tensor(groups, device=self.device), array(scene.allowed, torch.bool),
-            response_edges=residual_edges,
+            response_edges=residual_edges, receiver_paths=paths,
         )
         index = logits[0, 0].argsort(descending=True, stable=True)[start:start + count]
         chosen = groups[index.cpu().numpy()]

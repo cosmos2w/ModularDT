@@ -22,6 +22,7 @@ def cooling_request(priority):
 
 
 INTAKE = np.arange(len(XY)).reshape(DOMAIN["ny"], DOMAIN["nx"])[8:56, 120:128].reshape(8, 48)
+INTAKE_PATCH = INTAKE.reshape(8, 6, 8)[:, 2:4, :4].reshape(8, 8)
 
 
 def intake_request(target, protected, *, cooling=.5, device=0, protect_both=False):
@@ -64,12 +65,17 @@ def intake_summary(temperature, velocity):
 class CoolingObserver:
     """Bind a dense frozen reader and both original IDs before switching priorities."""
 
-    def __init__(self, reader, source, receivers, *, key, intake=False, cumulative=False):
+    def __init__(self, reader, source, receivers, *, key, intake=False, cumulative=False, patch=False):
         if reader.mode != "dense" or reader.query.batch_size < 8:
             raise ValueError("Use a dense reader with capacity for eight simultaneous layouts")
+        if patch and not intake:
+            raise ValueError("Thermal patches require intake observations")
         self.intake = intake
+        self.patch = patch
+        self.temperature_cells = INTAKE_PATCH if patch else INTAKE
         self.cumulative = cumulative
         self.names = tuple(receivers)
+        self.last_work = {}
         if len(set(self.names)) != 2 or len(self.names) != 2:
             raise ValueError("Choose two distinct original member IDs")
         indices = [list(source["member_ids"]).index(name) for name in self.names]
@@ -119,10 +125,12 @@ class CoolingObserver:
         else:
             observations = self.reader.materials(source, layouts, self.names, key=key)
         results = []
+        material_samples = 0
         for layout, obs in zip(layouts, observations, strict=True):
             if not np.array_equal(layout, obs.members) or not obs.field.valid[self.outlet, 0].all():
                 raise ValueError("Changed material identity or missing outlet")
             local, temperature, weights = interior_temperatures(obs, self.names, domain=DOMAIN)
+            material_samples += int(np.size(temperature))
             row = interior_summary(local, temperature)
             flux = DY * obs.field.values[self.outlet, 0].astype(float).sum()
             row["values"] = np.r_[row.pop("mean"), flux]
@@ -130,7 +138,12 @@ class CoolingObserver:
                 if not obs.field.valid[INTAKE][:, :, [4, 0]].all():
                     raise ValueError("Missing outlet intake support")
                 row.update(intake_summary(obs.field.values[INTAKE, 4], obs.field.values[INTAKE, 0]))
-                row["values"] = np.r_[row.pop("strips"), row["values"]]
+                readings = row.pop("strips")
+                if self.patch:
+                    temperature = obs.field.values[self.temperature_cells, 4].astype(float)
+                    readings[:8] = temperature.mean(1)
+                    row["patch_max"] = temperature.max(1)
+                row["values"] = np.r_[readings, row["values"]]
                 row["physical_id"] = physical_identity(layout, source["reynolds"])
             if paths:
                 weights.append(dict.fromkeys(self.outlet, 1 / len(self.outlet)))
@@ -139,17 +152,25 @@ class CoolingObserver:
                 if self.intake:
                     strips = np.stack([self.reader.mass(capture, dict.fromkeys(cells, 1 / len(cells)))[0]
                                        for cells in INTAKE])
-                    mass = np.concatenate((strips, strips, mass))
+                    temperature_mass = strips
+                    if self.patch:
+                        temperature_mass = np.stack([self.reader.mass(capture, dict.fromkeys(cells, 1 / len(cells)))[0]
+                                                     for cells in self.temperature_cells])
+                    mass = np.concatenate((temperature_mass, strips, mass))
                     distance = np.broadcast_to(distance[0], mass.shape)
                     positions = XY[INTAKE].mean(1)
-                    locations = np.vstack((positions, positions, locations))
+                    locations = np.vstack((XY[self.temperature_cells].mean(1), positions, locations))
                     row.update(receiver_xy=capture.environment_positions / diameter,
                                receiver_role=np.ones(len(capture.environment_ids), dtype=int),
                                measurement_xy=locations / diameter)
+                    if self.patch:
+                        row["intake_temperature_cells"] = self.temperature_cells.copy()
                     self.last_capture = capture
                 row.update(receiver_mass=mass, receiver_distance=distance / diameter, mass=mass.sum(1),
                            distance=np.linalg.norm(locations[:, None] - layout[None, :, :2], axis=2) / diameter)
             results.append(row)
+        native = getattr(self.reader, "native", None)
+        self.last_work = dict(getattr(native, "last_batch_work", {}), material_readback_samples=material_samples)
         return results
 
 

@@ -10,6 +10,7 @@ from honf_inverse_core.assembly.field_editor import CalibratedMotion, FieldEdito
 from honf_inverse_core.assembly.field_examples import compile_menu, correction_labels
 from honf_inverse_core.assembly.field_learning import correction_loss, objective, utilities, visit_schedule
 from honf_inverse_core.assembly.field_slope import BASIS, EditorScene, calibrate
+from honf_inverse_core.assembly.guarded_motion import receiver_directions
 from honf_inverse_core.assembly.relocation_context import group_index
 
 
@@ -70,13 +71,15 @@ def test_mixed_operator_batched_agrees_with_single_requests_and_padding(pooling)
 
 
 @pytest.mark.parametrize("route", ["applied", "distance"])
-def test_zero_prior_attention_uses_learned_response_without_linear_coefficients(route):
+@pytest.mark.parametrize("receiver_transport", [False, True])
+def test_zero_prior_attention_uses_learned_response_without_linear_coefficients(route, receiver_transport):
     scene, _, limits = scene_example()
     normalization = dict(basis=BASIS, center=[0.], scale=[1.], response=[1.])
     edges, _ = scene.edges(normalization, route)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        model = CalibratedMotion(edges.shape[-1], pooling="attention", route=route, zero_prior=True)
+        model = CalibratedMotion(edges.shape[-1], pooling="attention", route=route, zero_prior=True,
+                                 receiver_transport=receiver_transport)
     editor = FieldEditor(model, normalization)
     moves, info = editor.propose(scene, limits[0])
     assert not info["tangent"].any()
@@ -92,6 +95,20 @@ def test_zero_prior_attention_uses_learned_response_without_linear_coefficients(
             np.testing.assert_array_equal(info[key], alternative[key])
     else:
         assert not np.allclose(info["response"], alternative["response"])
+
+
+def test_exact_proposal_offsets_do_not_repeat_groups_when_batch_size_changes():
+    scene, _, limits = scene_example()
+    normalization = dict(basis=BASIS, center=[0.], scale=[1.], response=[1.])
+    channels = scene.edges(normalization, "applied")[0].shape[-1]
+    editor = FieldEditor(CalibratedMotion(channels, zero_prior=True), normalization)
+    expected, full = editor.propose(scene, limits[0], count=6)
+    first, first_info = editor.propose(scene, limits[0], count=4, exact_offset=True)
+    second, second_info = editor.propose(scene, limits[0], offset=4, count=3, exact_offset=True)
+    empty, exhausted = editor.propose(scene, limits[0], offset=6, count=1, exact_offset=True)
+    np.testing.assert_array_equal(np.concatenate([first, second]), expected)
+    np.testing.assert_array_equal(np.concatenate([first_info["groups"], second_info["groups"]]), full["groups"])
+    assert empty.shape == (0, len(scene.xy), 2) and exhausted["groups"].shape == (0, 2)
 
 
 def test_joint_slope_fit_routing_and_fixed_correction():
@@ -282,3 +299,75 @@ def test_owner_schedule_never_uses_later_diagnostics_for_updates(tmp_path):
     assert "edges_distance" not in data.inputs
     exposure = data.teaching_exposure(8)
     assert len(exposure["states"]) == 8 and all(row["active_visits"] == 1 for row in exposure["states"])
+
+
+def test_receiver_groups_bound_signed_vectors_before_reducing():
+    response = torch.tensor([[[[2., 0.], [0., 4.]], [[1., 0.], [1., 0.]]]])
+    grouped = torch.tensor([[[[1., 0.], [0., 0.]], [[1., 0.], [0., 0.]]]])
+    separated = grouped.clone()
+    separated[:, 1] = separated[:, 1].flip(1)
+    assert torch.equal(grouped.sum(2), separated.sum(2))
+    weights = torch.ones(1, 2, 1, 1)
+    demand = torch.tensor([[1., -1.]])
+    actual = receiver_directions(response, grouped, demand, weights)
+    separate = receiver_directions(response, separated, demand, weights)
+    torch.testing.assert_close(actual[0, 0, 0, 0], torch.tensor([2., -4.]) / (1 + np.sqrt(5.)))
+    torch.testing.assert_close(separate[0, 0, 0, 0], torch.tensor([2. / 3., -4. / 5.]))
+    assert not torch.allclose(actual, separate)
+    assert actual[..., 1, :].count_nonzero() == 0
+    flipped = receiver_directions(response, grouped, -demand, weights)
+    torch.testing.assert_close(flipped, -actual)
+    torch.testing.assert_close(receiver_directions(response.flip(1), grouped.flip(-1), demand, weights),
+                               actual.flip(-2))
+    single = torch.tensor([[0., -1.]])
+    torch.testing.assert_close(receiver_directions(response, grouped, single, weights),
+                               receiver_directions(response, separated, single, weights))
+    opposing = response.clone()
+    opposing[:, :, 1] = response[:, :, 0]
+    assert receiver_directions(opposing, grouped, demand, weights).count_nonzero() == 0
+
+
+def test_field_matching_respects_request_specific_movers_and_keeps_response_observation():
+    from honf_inverse_core.assembly.field_learning import request_targets
+
+    inputs = dict(
+        signed=torch.tensor([[[-1.1, .9, -.2], [-1.1, .9, -.2]]]),
+        guard=torch.tensor([[[False, False, True], [False, False, True]]]),
+        benefit=torch.tensor([[[[-1., 0.], [1., 0.], [0., 1.]], [[-1., 0.], [1., 0.], [0., 1.]]]]),
+        observations=torch.tensor([[[1., 0.], [1., 0.], [1., -.3], [3., 0.], [.7, 0.]]]),
+        band_target=torch.tensor([[[1., 0.], [1., 0.]]]),
+        band_readings=torch.tensor([[[True, False], [True, False]]]),
+        row_mask=torch.ones(1, 2, 3, dtype=torch.bool),
+        request_allowed=torch.tensor([[[True, True], [True, False]]]),
+        transformed=torch.ones(1, 2, dtype=torch.bool),
+        group_ids=torch.tensor([[0, 0, 1, 2, 2]]),
+        targets=torch.tensor([[[[.6, 0.], [0., 0.]], [[-.6, 0.], [0., 0.]], [[.4, 0.], [.3, 0.]],
+                               [[.8, 0.], [0., 0.]], [[.4, 0.], [0., 0.]]]]),
+        design=torch.tensor([[[[.6, 0.], [0., 0.]], [[-.6, 0.], [0., 0.]], [[.4, 0.], [.3, 0.]],
+                              [[0., 0.], [.8, 0.]], [[0., 0.], [.4, 0.]]]]),
+        valid=torch.ones(1, 5, dtype=torch.bool), field_match=True)
+    weights, support, useful, motion = request_targets(inputs, 3)
+    assert useful.all()
+    assert torch.equal(support, torch.tensor([[[True, True, True], [True, False, False]]]))
+    assert (weights[..., 2:4] == 0.).all()
+    assert weights[0, 0, 4] > 0 and weights[0, 1, 4] == 0
+    assert (weights[..., :2] > 0.).all()
+    assert (motion[..., 1] == 0.).all()
+    torch.testing.assert_close(motion[..., 0], weights[..., :2].sum(-1))
+    assert inputs["valid"].all() and inputs["observations"][0, 2, 1] < 0
+
+
+def test_permission_mask_changes_only_its_request_group_logits():
+    groups = torch.as_tensor(group_index(2))
+    model = CalibratedMotion(6, pooling="attention")
+    edges, tangent = torch.randn(1, 2, 2, 6), torch.randn(1, 2, 2, 2)
+    overlap, xy = torch.rand(1, 2, 2, 2), torch.randn(1, 2, 2)
+    benefit = torch.eye(2).expand(1, 2, 2, 2)
+    deficit = torch.ones(1, 2, 2)
+    guard = torch.zeros_like(deficit, dtype=torch.bool)
+    allowed = torch.tensor([[[True, True], [True, False]]])
+    logits, _, response = model(edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed)
+    assert (logits[0, 0] > -1.e5).all()
+    torch.testing.assert_close(logits[0, 1, 0], logits[0, 0, 0])
+    assert (logits[0, 1, 1:] < -1.e5).all()
+    assert response.shape == tangent.shape

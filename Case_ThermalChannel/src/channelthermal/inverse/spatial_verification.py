@@ -254,7 +254,7 @@ def material_reference(fields, module_ids, members, receivers):
                 source_total=source.sum(), outlet_edge=flux[-1], points_per_disk=len(local), **summary)
 
 
-def intake_reference(fields, module_ids, members, receivers):
+def intake_reference(fields, module_ids, members, receivers, *, patch=False):
     """Integrate the same physical fluid strips by cell centers on either simulator mesh."""
     row = material_reference(fields, module_ids, members, receivers)
     fields = np.asarray(fields)
@@ -264,6 +264,7 @@ def intake_reference(fields, module_ids, members, receivers):
     columns = np.flatnonzero(x >= 11.25)
     edges = np.linspace(.75, 5.25, 9)
     strips = []
+    patches = []
     for lo, hi in zip(edges[:-1], edges[1:], strict=True):
         support = np.ix_(np.flatnonzero((y >= lo) & (y < hi)), columns)
         if (np.asarray(module_ids)[support] != -1).any():
@@ -273,6 +274,18 @@ def intake_reference(fields, module_ids, members, receivers):
             raise ValueError("The intake support did not preserve physical area")
         temp, speed = strip[..., 4], strip[..., 0]
         strips.append([temp.mean(), speed.mean(), temp.max(), (speed * temp).mean()])
+        if patch:
+            patch_rows = np.flatnonzero((y >= lo + .1875) & (y < lo + .375))
+            patch_cols = np.flatnonzero((x >= 11.25) & (x < 11.625))
+            support = np.ix_(patch_rows, patch_cols)
+            patch_temp = fields[support][..., 4].astype(float)
+            if (patch_temp.shape != (2 * ny // 64, 4 * nx // 128)
+                    or (np.asarray(module_ids)[support] != -1).any()):
+                raise ValueError("The Thermal patch did not preserve fluid support")
+            patches.append([patch_temp.mean(), patch_temp.max()])
     temp, speed, peak, heat = np.asarray(strips).T
     row.update(values=np.r_[temp, speed, row["values"]], strip_max=peak, strip_heat=heat)
+    if patch:
+        patch_mean, patch_peak = np.asarray(patches).T
+        row.update(patch_values=np.r_[patch_mean, row["values"][8:]], patch_max=patch_peak)
     return row

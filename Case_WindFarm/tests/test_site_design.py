@@ -9,6 +9,7 @@ from windfarm.data import NativeCase
 from windfarm.geometry import environment_representation, global_geometry_features, module_geometry, support_geometry
 from windfarm.inverse.site_design import WINDS, WindSite, choose_receivers, inflow_boxes, rotation
 from windfarm.inverse.site_reference import FRAME, SCHEMA, UNITS, measure_site, site_changes
+from windfarm.inverse.site_request import inflow_limits, maintenance_case
 
 
 def cases():
@@ -45,6 +46,32 @@ def test_shared_physical_site_uses_all_winds_and_locks_receivers():
     frames[2] = replace(frames[2], module_centers=frames[2].module_centers[::-1])
     with pytest.raises(ValueError, match="order"):
         WindSite(None, frames, [0, 1])
+
+
+def test_weighted_inflow_preserves_each_wind_and_receiver_floor():
+    standard = inflow_limits("lower")
+    uniform = inflow_limits("lower", wind_weights=[1 / 3] * 3)
+    weighted = inflow_limits("lower", wind_weights=[.6, .3, .1])
+    for name in ("matrix", "bound", "scale", "protection"):
+        np.testing.assert_array_equal(getattr(standard, name), getattr(uniform, name))
+    np.testing.assert_array_equal(standard.matrix[8:], weighted.matrix[8:])
+    np.testing.assert_array_equal(standard.bound, weighted.bound)
+    np.testing.assert_array_equal(standard.protection, weighted.protection)
+    readings = np.repeat([9., 8., 7.], 16)
+    np.testing.assert_allclose(weighted.matrix[:8] @ readings, -8.5)
+    np.testing.assert_allclose(weighted.matrix[8:] @ readings, -np.repeat([9., 8., 7.], 2))
+    with pytest.raises(ValueError, match="weights"):
+        inflow_limits("lower", wind_weights=[.6, .3, .2])
+
+
+def test_maintenance_case_locks_closest_upstream_turbine_by_physical_id():
+    case = {"xy": [[5., 0.], [5., 4.], [3., -1.], [3., 1.], [4., 4.], [5.1, 0.]],
+            "receivers": [0, 1], "available": [2, 3, 4, 5], "member_ids": [40, 41, 35, 7, 1, 2]}
+    lower, upper = (maintenance_case(case, priority) for priority in ("lower", "upper"))
+    assert (lower["lock"], upper["lock"]) == (3, 4)
+    assert lower["available"] == [2, 4, 5]
+    assert upper["available"] == [2, 3, 5]
+    assert case["available"] == [2, 3, 4, 5]
 
 
 def fixture():

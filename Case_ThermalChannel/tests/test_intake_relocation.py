@@ -2,7 +2,8 @@
 
 import numpy as np
 import pytest
-from channelthermal.inverse.relocation import INTAKE, intake_request, intake_summary
+from channelthermal.inverse.editing import thermal_design_case, thermal_design_limits
+from channelthermal.inverse.relocation import INTAKE, INTAKE_PATCH, intake_request, intake_summary
 from channelthermal.inverse.spatial_conditions import XY
 from channelthermal.inverse.spatial_verification import intake_reference
 
@@ -72,3 +73,37 @@ def test_protecting_two_heaters_keeps_separate_limits(device):
     candidate[16 + (1 - device)] += .001
     assert single.assess(hold, candidate).metrics()["passed"]
     assert double.assess(hold, candidate).metrics()["margin"] < 0.
+
+
+def test_patch_readback_detects_a_temperature_change_hidden_by_the_old_strip_mean():
+    members = np.array([[2., 2., 1.4], [5., 2., 1.2], [8., 3., 1.8], [6., 4., 1.1]])
+    physical = XY.reshape(64, 128, 2)
+    labels = np.full((64, 128), -1)
+    for index, (cx, cy, _) in enumerate(members):
+        labels[np.linalg.norm(physical - [cx, cy], axis=-1) <= .45] = index
+    field = np.zeros((64, 128, 5))
+    field[..., 0] = 1.
+    temperature = field.reshape(-1, 5)[:, 4]
+    temperature[INTAKE_PATCH[3]] = 5.
+    temperature[np.setdiff1d(INTAKE[3], INTAKE_PATCH[3])] = -1.
+    reference = intake_reference(field, labels, members, [2, 3], patch=True)
+    np.testing.assert_array_equal(reference["values"][:8], np.zeros(8))
+    np.testing.assert_array_equal(reference["patch_values"][:8], np.eye(8)[3]*5.)
+    np.testing.assert_array_equal(reference["patch_values"][8:], reference["values"][8:])
+    assert XY[INTAKE_PATCH[3], 0].max() < XY[INTAKE[3], 0].mean()
+
+
+def test_temperature_profiles_and_maintenance_preserve_standard_guards():
+    standard = thermal_design_limits("lower", "standard")
+    profile = thermal_design_limits("lower", "temperature_profile")
+    assert len(profile.bound) == 11
+    np.testing.assert_array_equal(profile.matrix[:9], standard.matrix)
+    np.testing.assert_array_equal(profile.bound[2:9], standard.bound[2:9])
+    np.testing.assert_array_equal(profile.protection[:9], standard.protection)
+    values = np.r_[np.full(8, 10.), np.full(8, .9), 10., 10., 5.]
+    assert standard.measure(values)["exact"] and not profile.measure(values)["exact"]
+    case = dict(members=[[1., 1., 2.], [2., 2., 2.], [3., 3., 2.]],
+                available=[0, 1], member_ids=["second", "first", "fixed"])
+    locked = thermal_design_case(case, "maintenance_lock")
+    assert locked["available"] == [0] and locked["lock"] == 1
+    assert case["available"] == [0, 1]

@@ -54,6 +54,26 @@ def _layers(channels, width, outputs):
     return nn.Sequential(nn.Linear(channels, width), nn.SiLU(), nn.Linear(width, outputs))
 
 
+def receiver_directions(response, paths, benefit, row_weights):
+    """Apply signed response and bound each receiver contribution before summing.
+
+    Paths retain the reading, receiver and heater axes. Row weights have a
+    separate axis for the target and protection calculations.
+    """
+    if benefit.ndim == 2:
+        demand = row_weights @ benefit
+    else:
+        demand = torch.einsum("btqk,bqkp->btqp", row_weights, benefit)
+    batch, readings, receivers, members = paths.shape
+    axes = demand.shape[1:3]
+    demand = demand.flatten(1, 2)
+    mass = (demand.abs() @ paths.flatten(2)).reshape(batch, *axes, receivers, members, 1)
+    weighted = paths.unsqueeze(-1) * response.transpose(1, 2).unsqueeze(2)
+    numerator = (demand @ weighted.flatten(2)).reshape(batch, *axes, receivers, members, 2)
+    local = numerator / (mass + 1.e-8)
+    return (mass * local / (1 + local.norm(dim=-1, keepdim=True))).sum(-3)
+
+
 class GuardedMotion(nn.Module):
     """Propose joint continuous movements without reading candidate layouts.
 
@@ -81,7 +101,7 @@ class GuardedMotion(nn.Module):
             raise ValueError("Expected original, attention or feedforward row pooling")
 
     def forward(self, edges, tangent, overlap, benefit, deficit, guard, xy, groups, allowed,
-                *, row_mask=None, present=None, response_edges=None):
+                *, row_mask=None, present=None, response_edges=None, receiver_paths=None):
         encoded = self.edge(edges)
         # An intervention may change the path features used to score groups
         # while holding both parts of the learned motion response fixed.
@@ -92,6 +112,7 @@ class GuardedMotion(nn.Module):
         if row_mask is not None:
             deficit = deficit.masked_fill(~row_mask, 0.)
             guard = guard.masked_fill(~row_mask, 0.)
+            benefit = benefit.masked_fill(~row_mask.unsqueeze(-1), 0.)
         # Pool only within each spatial row. Keep the row identity until its
         # deficit, local response and guard state interact with each member.
         basis = F.normalize(benefit.abs(), p=1, dim=-1)
@@ -116,11 +137,14 @@ class GuardedMotion(nn.Module):
         def pool(w, x):
             return (w[:, :, None, :, None] * x).sum(3)
 
-        force = pool(influence, slope)
+        if receiver_paths is None:
+            force, protect = pool(influence, slope), pool(proximity, slope)
+        else:
+            direction_weights = torch.stack([influence, proximity], dim=1)
+            force, protect = receiver_directions(response, receiver_paths, benefit, direction_weights).unbind(1)
         norm = force.norm(dim=-1, keepdim=True)
         relative = norm / norm.amax(2, keepdim=True).clamp_min(1.e-6)
         direction = F.normalize(force, dim=-1, eps=1.e-6)
-        protect = pool(proximity, slope)
         state = self.fuse(torch.cat([pool(influence, features), pool(proximity, features),
                                      direction, relative, norm.asinh(), protect.asinh()], -1))
         if self.pooling != "original":
@@ -160,8 +184,9 @@ class GuardedMotion(nn.Module):
         interaction = torch.stack([distinct, sep / 10, active_overlap, guard_overlap, closing,
                                    total, closing / (1. + sep)], -1)
         context = self.pair(torch.cat([a + other, (a - other).abs(), interaction], -1))
-        live = allowed[:, left] & allowed[:, right]
-        logits = (self.score(context).squeeze(-1) + total).masked_fill(~live[:, None], -1.e6)
+        allowed = allowed.unsqueeze(1) if allowed.ndim == 2 else allowed
+        live = allowed[..., left] & allowed[..., right]
+        logits = (self.score(context).squeeze(-1) + total).masked_fill(~live, -1.e6)
         states = torch.stack([a, other], -2)
         raw = self.motion(torch.cat([states, context.unsqueeze(-2).expand_as(states)], -1))
         guide = torch.stack([direction[:, :, left], direction[:, :, right]], -2)

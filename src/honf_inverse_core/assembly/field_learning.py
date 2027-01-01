@@ -7,11 +7,15 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .competitive_motion import competitive_imitation, competitive_targets, field_gain, motion_error
+from .competitive_motion import (competitive_imitation, competitive_targets, field_gain, motion_error,
+                                 weighted_imitation)
+from .field_examples import BAND
 from .relocation_context import group_index
 
 TERMS = (("group", 1.), ("motion", 1.5), ("response", .7))
 REQUEST_KEYS = ("signed", "guard", "benefit", "nominal")
+ACHIEVED_KEYS = ("row_mask", "request_allowed", "band_target", "band_readings", "transformed")
+REQUEST_MODES = ("original", "achieved", "field-matched")
 
 
 def visit_schedule(owners, epochs, collected):
@@ -31,19 +35,27 @@ def visit_schedule(owners, epochs, collected):
 class FieldMenus:
     """Precompute only the fields of the selected routing control for each visit."""
 
-    def __init__(self, coverage, *, collection=None, route="applied", zero_prior=False, teaching=False, device):
+    def __init__(self, coverage, *, collection=None, route="applied", zero_prior=False, teaching=False,
+                 requests="original", receiver_transport=False, device):
         bank = torch.load(coverage, map_location="cpu", weights_only=True)
         self.normalization = bank["normalization"]
         owners = bank["owners"]
         if len(set(owners)) != len(owners):
             raise ValueError("Duplicate FIT owner")
         self.teaching = teaching
+        if requests not in REQUEST_MODES:
+            raise ValueError("Unknown field request training mode")
+        self.request_mode = requests
         groups = group_index(bank["members"])
         self.groups = torch.as_tensor(groups, device=device)
         self.provider = dict(coverage=str(Path(coverage).resolve()), route=route, zero_prior=zero_prior,
                              teaching=teaching, owners=owners, checkpoint=bank["checkpoint"],
                              diagnostics=bank["diagnostics"], monitor=bank["monitor"], request_seed=608,
                              visits="One visit per owner. Alternate coverage and rotating collection depths.")
+        if "forward" in bank:
+            self.provider["forward"] = bank["forward"]
+        if requests != "original" or receiver_transport:
+            self.provider.update(requests=requests, receiver_transport=receiver_transport)
         rows = list(bank["rows"])
         for index, uid in enumerate(owners):
             if rows[index] != [uid, "fit", -1]:
@@ -64,7 +76,8 @@ class FieldMenus:
             extra = torch.load(collection, map_location="cpu", weights_only=True)
             expected = [[uid, "fit", depth] for uid in owners for depth in range(4)]
             if (extra["rows"] != expected or extra["checkpoint"] != bank["checkpoint"]
-                    or extra["coverage"] != self.provider["coverage"] or extra["members"] != bank["members"]):
+                    or extra["coverage"] != self.provider["coverage"] or extra["members"] != bank["members"]
+                    or extra.get("forward") != bank.get("forward")):
                 raise ValueError("Collection differs from the requested owners, states or field provider")
             train.extend(range(len(rows), len(rows) + len(expected)))
             rows.extend(expected)
@@ -75,27 +88,42 @@ class FieldMenus:
         self.requests = torch.as_tensor(requests, device=device)
         self.provider["rows"] = rows
         self.inputs = {}
+        required = ("changed_benefit", "changed_signed", "changed_guard", *ACHIEVED_KEYS)
+        if self.request_mode != "original" and any(key not in bank["pack"] for key in required):
+            raise ValueError("Achieved request training requires a Round 22 prepared bank")
+        if receiver_transport and ("receiver_paths_" + route) not in bank["pack"]:
+            raise ValueError("Routed direction training requires the selected receiver tensor")
         for key in chunks[0]:
             name = key
-            if key.startswith(("slope_", "edges_", "overlap_")):
+            if key.startswith(("slope_", "edges_", "overlap_", "receiver_paths_")):
                 if not key.endswith("_" + route):
                     continue
-                name = key.split("_")[0]
+                name = key.rsplit("_", 1)[0]
+                if name == "receiver_paths" and not receiver_transport:
+                    continue
+            if key in ("benefit", "signed", "guard") and self.request_mode != "original":
+                continue
+            if key in required:
+                if self.request_mode == "original":
+                    continue
+                name = key.removeprefix("changed_")
             value = torch.cat([chunk[key] for chunk in chunks]).to(device)
             self.inputs[name] = torch.zeros_like(value) if name == "slope" and zero_prior else value
 
     def size(self, split):
         return self.states.size(1) if split == "training" else len(self.selection[split])
 
-    def batch(self, split, indices, *, epoch, device):
+    def batch(self, split, indices, *, epoch, device, fixed_request=0):
         ids = indices.to(device)
         if split == "training":
             selected = self.states[epoch - 1, ids]
             request = self.requests[epoch - 1, ids]
         else:
-            selected, request = self.selection[split][ids], torch.zeros_like(ids)
-        inputs = {key: value[selected, request] if key in REQUEST_KEYS else value[selected]
+            selected, request = self.selection[split][ids], torch.full_like(ids, fixed_request)
+        inputs = {key: value[selected, request] if key in (*REQUEST_KEYS, *ACHIEVED_KEYS) else value[selected]
                   for key, value in self.inputs.items()}
+        if self.request_mode != "original":
+            inputs["field_match"] = self.request_mode == "field-matched"
         return inputs, self.groups, self.teaching
 
     def teaching_exposure(self, completed):
@@ -116,17 +144,92 @@ class FieldMenus:
                      torch.nonzero(teaching[index]).tolist()]
             visits.append(dict(owner=owner, depth=depth, visits=int(count[index]), nominal=int(nominal[index]),
                                active_visits=int(nominal[index]) if self.teaching and pairs else 0, pairs=pairs))
-        return dict(completed=completed, enabled=self.teaching, states=visits)
+        summary = dict(completed=completed, enabled=self.teaching, states=visits)
+        if self.request_mode != "original":
+            slots = self.inputs["transformed"].cpu()[states, request]
+            summary.update(replacement_requests=int(slots.sum()), request_presentations=slots.numel(),
+                           replacement_fraction=float(slots.float().mean()) if slots.numel() else 0.)
+        return summary
 
 
 def predict(model, inputs, groups):
     return model(inputs["edges"], inputs["slope"], inputs["overlap"], inputs["benefit"], inputs["signed"],
-                 inputs["guard"], inputs["xy"], groups, inputs["allowed"], present=inputs["present"])
+                 inputs["guard"], inputs["xy"], groups, inputs.get("request_allowed", inputs["allowed"]),
+                 present=inputs["present"], row_mask=inputs.get("row_mask"),
+                 receiver_paths=inputs.get("receiver_paths"))
 
 
 def utilities(inputs):
     relief = torch.einsum("bap,bqkp->bqak", inputs["observations"], inputs["benefit"])
-    return field_gain(inputs["signed"], inputs["guard"], relief)
+    deficit, guard = inputs["signed"], inputs["guard"]
+    if "row_mask" in inputs:
+        mask = inputs["row_mask"]
+        relief = relief.masked_fill(~mask.unsqueeze(2), 0.)
+        deficit = deficit.masked_fill(~mask, 0.)
+        guard = guard & mask
+    return field_gain(deficit, guard, relief)
+
+
+def request_action_support(inputs):
+    """An action keeps its original movers and may be invalid for just one request."""
+    movers = inputs["design"].ne(0).any(-1)
+    incompatible = (movers[:, None] & ~inputs["request_allowed"].unsqueeze(2)).any(-1)
+    return inputs["valid"][:, None] & ~incompatible
+
+
+def field_match_support(inputs, utility, valid):
+    readings, target = inputs["band_readings"], inputs["band_target"]
+    count = readings.sum(-1, keepdim=True).clamp_min(1)
+    error = (inputs["observations"][:, None] - target.unsqueeze(2)).abs().sub(BAND).relu().square()
+    band_error = (error * readings.unsqueeze(2)).sum(-1) / count
+    hold_error = (target.abs().sub(BAND).relu().square() * readings).sum(-1, keepdim=True) / count
+    signed = inputs["signed"].unsqueeze(2)
+    mask = (inputs["guard"] & inputs["row_mask"]).unsqueeze(2)
+    relief = torch.einsum("bap,bqkp->bqak", inputs["observations"], inputs["benefit"])
+    after = signed - relief
+    damage = ((after.relu() - signed.relu()).relu() * mask).norm(dim=-1)
+    newly_violated = ((signed <= 1.e-10) & (after > 1.e-10) & mask).any(-1)
+    helpful = valid & (band_error < hold_error) & (utility > 0) & ~newly_violated
+    return band_error, hold_error, damage, newly_violated, helpful
+
+
+def medoid_weights(weights, ids, targets, groups):
+    """Place group mass on the observed movement closest to its weighted mean."""
+    targets = targets.flatten(-2)[:, None].expand(*weights.shape, -1)
+    indices = ids.unsqueeze(-1).expand_as(targets)
+    shape = (*weights.shape[:2], groups)
+    group_mass = weights.new_zeros(shape).scatter_add_(2, ids, weights)
+    weighted = weights.new_zeros((*shape, targets.size(-1)))
+    weighted.scatter_add_(2, indices, weights.unsqueeze(-1) * targets)
+    center = weighted / group_mass.clamp_min(torch.finfo(weights.dtype).tiny).unsqueeze(-1)
+    distance = (targets - center.gather(2, indices)).square().sum(-1)
+    distance = distance.masked_fill(weights <= 0, torch.inf)
+    closest = weights.new_full(shape, torch.inf).scatter_reduce_(2, ids, distance, reduce="amin")
+    index = torch.arange(weights.size(-1), device=weights.device).expand_as(ids)
+    sentinel = weights.size(-1)
+    tied = (distance == closest.gather(2, ids)) & (weights > 0)
+    selected = ids.new_full(shape, sentinel).scatter_reduce_(2, ids, index.masked_fill(~tied, sentinel),
+                                                            reduce="amin")
+    return group_mass.gather(2, ids) * (index == selected.gather(2, ids))
+
+
+def request_targets(inputs, groups):
+    """Use original competition everywhere except field-matched replacement slots."""
+    utility = utilities(inputs)
+    valid = request_action_support(inputs)
+    ids = inputs["group_ids"][:, None].expand_as(utility)
+    weights, support, helpful = competitive_targets(utility, valid, inputs["group_ids"], groups)
+    if not inputs["field_match"]:
+        return weights, support, helpful, weights
+    count = weights.new_zeros((*weights.shape[:2], groups)).scatter_add_(2, ids, valid.to(weights))
+    frequency = count.gather(2, ids).clamp_min(1.)
+    error, _, harm, _, useful = field_match_support(inputs, utility, valid)
+    log_weight = -(error + .5 * harm) / .25 - frequency.log()
+    alternatives = log_weight.masked_fill(~useful, torch.finfo(log_weight.dtype).min).softmax(-1) * useful
+    medoids = medoid_weights(alternatives, ids, inputs["targets"], groups)
+    replace = inputs["transformed"].unsqueeze(-1)
+    return (torch.where(replace, alternatives, weights), support,
+            torch.where(inputs["transformed"], useful.any(-1), helpful), torch.where(replace, medoids, weights))
 
 
 def correction_loss(moves, inputs):
@@ -141,8 +244,13 @@ def correction_loss(moves, inputs):
 def objective(model, batch):
     inputs, groups, teaching = batch
     logits, moves, response = predict(model, inputs, groups)
-    group, motion, helpful = competitive_imitation(
-        logits, moves, utilities(inputs), inputs["valid"], inputs["group_ids"], inputs["targets"])
+    if "transformed" in inputs:
+        weights, support, helpful, representatives = request_targets(inputs, logits.size(-1))
+        group, motion = weighted_imitation(logits, moves, inputs["group_ids"], inputs["targets"], weights, support,
+                                           representatives)
+    else:
+        group, motion, helpful = competitive_imitation(
+            logits, moves, utilities(inputs), inputs["valid"], inputs["group_ids"], inputs["targets"])
     prediction = inputs["design"].flatten(2) @ response.transpose(2, 3).flatten(1, 2)
     error = F.smooth_l1_loss(prediction.asinh(), inputs["observations"].asinh(), reduction="none").mean(-1)
     valid = inputs["valid"]
@@ -163,7 +271,7 @@ def diagnostics(model, data, epoch):
         device = data.groups.device
         indices = torch.arange(data.size(split), device=device)
         inputs, groups, _ = data.batch(split, indices, epoch=epoch, device=device)
-        scores, moves, _ = predict(model, inputs, groups)
+        scores, moves, response = predict(model, inputs, groups)
         weights, support, helpful = competitive_targets(utilities(inputs), inputs["valid"],
                                                        inputs["group_ids"], scores.size(-1))
         target = torch.zeros_like(scores).scatter_add_(2, inputs["group_ids"][:, None].expand_as(weights), weights)
@@ -174,7 +282,50 @@ def diagnostics(model, data, epoch):
                              first_motion=best.tolist(), useful_request=helpful.tolist(),
                              valid_actions=inputs["valid"].sum(1).tolist(), observed_groups=support.sum(1).tolist(),
                              top_four_mass=target.gather(2, choices).sum(-1).tolist())
+        if data.request_mode != "original":
+            prediction = inputs["design"].flatten(2) @ response.transpose(2, 3).flatten(1, 2)
+            panels[split]["mean_response_abs_error"] = (
+                ((prediction - inputs["observations"]).abs() * inputs["valid"].unsqueeze(-1)).sum(1)
+                / inputs["valid"].sum(1, keepdim=True).clamp_min(1)).tolist()
+            panels[split]["replacement_requests"] = replacement_diagnostics(model, data, groups, split, indices,
+                                                                            epoch, device)
     return {"fixed_requests": panels}
+
+
+def replacement_diagnostics(model, data, groups, split, indices, epoch, device):
+    """Audit each transformed recipe once per fixed owner and state at each review."""
+    results = []
+    for slot in range(4, 8):
+        inputs, _, _ = data.batch(split, indices, epoch=epoch, device=device, fixed_request=slot)
+        scores, moves, _ = predict(model, inputs, groups)
+        weights, _, helpful, representatives = request_targets(inputs, len(groups))
+        utility, valid = utilities(inputs), request_action_support(inputs)
+        error, hold, harm, breached, matched = field_match_support(inputs, utility, valid)
+        target_holds = ((inputs["signed"] <= 1.e-10) | ~inputs["row_mask"]).all(-1)
+        ids = inputs["group_ids"]
+        selected = weights[:, 2:] > 0.
+        vectors = F.normalize(inputs["targets"], dim=-1)
+        opposition = (torch.einsum("basd,bhsd->bahs", vectors, vectors) < 0.).any(-1)
+        shared = (ids.unsqueeze(1) == ids.unsqueeze(2)) & opposition
+        conflict = selected & (selected.unsqueeze(2) & shared.unsqueeze(1)).any(-1)
+        within_group = weights.new_zeros((*selected.shape[:2], len(groups)))
+        within_group.scatter_add_(2, ids[:, None].expand_as(selected), conflict.to(weights))
+        first = scores[:, 2:].argmax(-1, keepdim=True)
+        offered = moves[:, 2:].gather(2, first[..., None, None].expand(-1, -1, -1, 2, 2)).squeeze(2)
+        results.append(dict(
+            request_set=slot, allowed_actions=valid[:, 2:].sum(-1).tolist(),
+            exact_band_actions=(valid & (error == 0))[:, 2:].sum(-1).tolist(),
+            matched_actions=matched[:, 2:].sum(-1).tolist(), useful_requests=helpful[:, 2:].tolist(),
+            passing_hold=target_holds[:, 2:].tolist(), hold_band_error=hold[:, 2:, 0].tolist(),
+            guard_conflicts=(valid & (error < hold) & breached)[:, 2:].sum(-1).tolist(),
+            mean_extra_guard_harm=((harm * weights).sum(-1)[:, 2:]).tolist(),
+            weighted_actions=selected.sum(-1).tolist(), represented_mass=representatives[:, 2:].sum(-1).tolist(),
+            represented_actions=(representatives[:, 2:] > 0.).sum(-1).tolist(),
+            discarded_actions=(selected.sum(-1) - (representatives[:, 2:] > 0.).sum(-1)).tolist(),
+            groups_with_opposing_headings=(within_group > 0).sum(-1).tolist(),
+            first_group=groups[first.squeeze(-1)].tolist(), first_motion=offered.tolist(),
+        ))
+    return results
 
 
 def verify_recovery(left, right):

@@ -3,7 +3,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from honf_inverse_core.assembly.edit_trajectory import ForecastLayouts, edit_trajectory
+from honf_inverse_core.assembly.edit_trajectory import (
+    ForecastLayouts, edit_trajectory, retain_two_trajectories, select_visited_layouts,
+)
 from honf_inverse_core.assembly.field_control import FieldLimits
 from windfarm.inverse.site_request import inflow_limits
 
@@ -64,6 +66,41 @@ def test_no_acceptance_on_tie_and_no_unpaid_retry():
     path = edit_trajectory(bank, Editor(), scene_at, limits(0))
     assert path["primary"] == 0 and path["charged"] == 25
     assert not any(s["capture"] or s["accepted"] for s in path["steps"])
+
+
+def test_retention_replays_opening_and_bills_each_branch_capture():
+    class GuardedObserver(Observer):
+        def read(self, layouts, paths):
+            return [dict(values=np.array([2. - layout[0, 0] - .6*layout[1, 0], layout[0, 0] - .1]))
+                    for layout in layouts]
+
+    class GuardedEditor(Editor):
+        def propose(self, scene, limits, *, count, offset, **kwargs):
+            vectors = np.zeros((4, 4, 2))
+            vectors[0, 0, 0] = 1.
+            vectors[1, 1, 0] = .8
+            vectors[2, 2, 0] = .25
+            return vectors[offset:offset+count], {}
+
+    bank = ForecastLayouts(GuardedObserver())
+    controller = FieldLimits(np.eye(2), [0., 0.], [1., 1.], [False, True])
+    buffer = [0., .05]
+    editor = GuardedEditor()
+    greedy = edit_trajectory(bank, editor, scene_at, controller)
+    replay = select_visited_layouts(bank.records, greedy["steps"], controller, buffer)
+    retained = retain_two_trajectories(bank, editor, scene_at, controller, buffer)
+    opening = greedy["steps"][0]["offers"]
+    assert retained["steps"][0]["branches"][0]["offers"] == opening
+    assert retained["steps"][0]["retained"] == opening[:2]
+    assert replay["prefixes"][1]["ordinary"] == opening[0]
+    assert replay["prefixes"][1]["veto"] == replay["prefixes"][1]["primary"] == opening[1]
+    second = retained["steps"][1]
+    assert second["charged"] == 9
+    assert all(batch["slots"] == 2 and batch["capture"] and len(batch["offers"]) == 1
+               for batch in second["branches"])
+    assert retained["charged"] <= 25
+    assert retained["primary_lineage"][0] == 0
+    assert retained["primary_lineage"][-1] == retained["primary"]
 
 
 def test_wind_priority_exchange_reverses_strips_and_keeps_all_winds():

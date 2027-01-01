@@ -9,12 +9,12 @@ from honf_inverse_core.assembly.field_slope import EditorScene
 
 from .assembly_bank import DOMAIN
 from .inventory_geometry import LOWER, UPPER
-from .relocation import CoolingObserver
+from .relocation import CoolingObserver, INTAKE, INTAKE_PATCH
 
 DIAMETER = 2 * DOMAIN["module_radius"]
 
 
-def thermal_limits(priority, held=False):
+def thermal_limits(priority, held=False, *, profile=False):
     """Measure both downstream halves and the two named devices, speeds and flux."""
     if priority not in ("lower", "upper"):
         raise ValueError("Expected lower or upper cooling priority")
@@ -29,7 +29,36 @@ def thermal_limits(priority, held=False):
     bound = np.r_[ceiling[::-1] if flip else ceiling, [20., 17.] if flip else [17., 20.], -.72, -.72, -3.95]
     scales = np.r_[np.full(6, 3.), .09, .09, .16]
     guard = [flip, flip, not flip, not flip, flip, not flip, True, True, True]
+    if profile:
+        if held:
+            raise ValueError("Profile bounds use the standard strip measurements")
+        target = [2, 3] if flip else [0, 1]
+        lower = -bound[target] + 1.5
+        bound[target] += 1.5
+        matrix = np.vstack((matrix, -matrix[target]))
+        bound = np.r_[bound, lower]
+        scales = np.r_[scales, scales[target]]
+        guard.extend((False, False))
     return FieldLimits(matrix, bound, scales, guard)
+
+
+THERMAL_SETTINGS = ("standard", "held_weighting", "unseen_patch", "maintenance_lock", "temperature_profile")
+
+
+def thermal_design_case(case, setting):
+    """Choose permissions using the original loads and persistent IDs."""
+    if setting not in THERMAL_SETTINGS:
+        raise ValueError(f"Unknown Thermal design setting: {setting}")
+    if setting != "maintenance_lock" or not case["available"]:
+        return case
+    locked = min(case["available"], key=lambda index: (-case["members"][index][2], case["member_ids"][index]))
+    return dict(case, lock=locked, available=[index for index in case["available"] if index != locked])
+
+
+def thermal_design_limits(priority, setting):
+    if setting not in THERMAL_SETTINGS:
+        raise ValueError(f"Unknown Thermal design setting: {setting}")
+    return thermal_limits(priority, held=setting == "held_weighting", profile=setting == "temperature_profile")
 
 
 def thermal_source(case):
@@ -42,10 +71,10 @@ def thermal_source(case):
                 power_mode="fixed", power_bounds=[float(members[:, 2].sum())] * 2, named_member_ids=names)
 
 
-def make_observer(reader, case):
+def make_observer(reader, case, *, patch=False):
     source = thermal_source(case)
     return CoolingObserver(reader, source, source["named_member_ids"], key=f"{case['id']}_{time_ns()}",
-                           intake=True, cumulative=True)
+                           intake=True, cumulative=True, patch=patch)
 
 
 def thermal_scene(case, observation, delta=None):
@@ -58,11 +87,16 @@ def thermal_scene(case, observation, delta=None):
     hi = UPPER[:2] / DIAMETER - xy
     bounds = np.column_stack([lo[:, 0], hi[:, 0], lo[:, 1], hi[:, 1]])
     index = np.arange(len(members))
+    measures = np.r_[np.full(16, .75 * 4.5 / 8 / DIAMETER**2), np.full(2, np.pi * .35**2), 6 / DIAMETER]
+    if "intake_temperature_cells" in observation:
+        if not np.array_equal(observation["intake_temperature_cells"], INTAKE_PATCH):
+            raise ValueError("Thermal patch support changed")
+        measures[:8] *= INTAKE_PATCH.shape[1] / INTAKE.shape[1]
     return EditorScene(
         xy=xy, allowed=np.isin(index, case["available"]), bounds=bounds,
         power=members[:, 2] / 2., named=np.isin(index, case["receivers"]), flow=case["reynolds"] / 100.,
         quantities=np.r_[np.zeros(8, int), np.ones(8, int), 0, 0, 2],
-        measures=np.r_[np.full(16, .75 * 4.5 / 8 / DIAMETER**2), np.full(2, np.pi * .35**2), 6 / DIAMETER],
+        measures=measures,
         strips=np.r_[np.tile(np.arange(8) + .5, 2) / 8 - .5, 0, 0, 0],
         frames=np.broadcast_to(np.eye(2), (19, 2, 2)), values=np.asarray(observation["values"], float),
         measurement_xy=np.asarray(observation["measurement_xy"], float),
@@ -74,7 +108,7 @@ def thermal_scene(case, observation, delta=None):
 class ThermalReservations:
     """Exclude fresh installations and all neutral variants from FIT acquisition."""
 
-    def __init__(self, cases, neutral):
+    def __init__(self, cases, neutral, *, fixed=None):
         from ..data.coverage_sampling import CenterHistory
 
         roots = {case["id"]: np.asarray(case["members"], float) for case in cases}
@@ -84,7 +118,7 @@ class ThermalReservations:
         self.inventories = {uid: tuple(sorted(members[:, 2])) for uid, members in roots.items()}
         layouts = list(roots.values())
         for row in neutral:
-            if len(row["layouts"]) != 3:
+            if len(row["layouts"]) != 3 and not (not row["layouts"] and row.get("missing_reason")):
                 raise ValueError("Incomplete neutral family")
             for delta in row["layouts"].values():
                 members = roots[row["id"]].copy()
@@ -93,6 +127,17 @@ class ThermalReservations:
                     raise ValueError("Neutral movement shape or units")
                 members[:, :2] += DIAMETER * displacement
                 layouts.append(members)
+        if fixed is not None:
+            if len(fixed) != len({row["id"] for row in fixed}) or any(row["id"] not in roots for row in fixed):
+                raise ValueError("Fixed controls require distinct reserved installations")
+            for row in fixed:
+                for action in row["actions"]:
+                    members = roots[row["id"]].copy()
+                    displacement = np.asarray(action["move"], float)
+                    if displacement.shape != members[:, :2].shape or not np.isfinite(displacement).all():
+                        raise ValueError("Fixed control movement shape or units")
+                    members[:, :2] += DIAMETER * displacement
+                    layouts.append(members)
         self.history = CenterHistory(layouts)
 
     def for_owner(self, case):
