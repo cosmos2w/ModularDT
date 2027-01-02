@@ -42,14 +42,24 @@ def thermal_limits(priority, held=False, *, profile=False):
     return FieldLimits(matrix, bound, scales, guard)
 
 
-THERMAL_SETTINGS = ("standard", "held_weighting", "unseen_patch", "maintenance_lock", "temperature_profile")
+THERMAL_SETTINGS = (
+    "standard", "held_weighting", "unseen_patch", "maintenance_lock", "temperature_profile",
+    "unseen_patch_maintenance_lock",
+)
+
+
+def thermal_uses_patch(setting):
+    """Share the selected temperature support across forecast and physical readback."""
+    if setting not in THERMAL_SETTINGS:
+        raise ValueError(f"Unknown Thermal design setting: {setting}")
+    return setting in ("unseen_patch", "unseen_patch_maintenance_lock")
 
 
 def thermal_design_case(case, setting):
     """Choose permissions using the original loads and persistent IDs."""
     if setting not in THERMAL_SETTINGS:
         raise ValueError(f"Unknown Thermal design setting: {setting}")
-    if setting != "maintenance_lock" or not case["available"]:
+    if setting not in ("maintenance_lock", "unseen_patch_maintenance_lock") or not case["available"]:
         return case
     locked = min(case["available"], key=lambda index: (-case["members"][index][2], case["member_ids"][index]))
     return dict(case, lock=locked, available=[index for index in case["available"] if index != locked])

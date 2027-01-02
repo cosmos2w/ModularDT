@@ -357,6 +357,102 @@ def test_field_matching_respects_request_specific_movers_and_keeps_response_obse
     assert inputs["valid"].all() and inputs["observations"][0, 2, 1] < 0
 
 
+def test_protected_later_targets_keep_masks_and_recompute_motion_representatives(monkeypatch):
+    from honf_inverse_core.assembly import field_learning
+    from honf_inverse_core.assembly.field_learning import request_targets
+
+    vectors = torch.tensor([[[[.6, 0.], [0., 0.]], [[-.6, 0.], [0., 0.]], [[.4, 0.], [.3, 0.]],
+                             [[-.4, 0.], [-.3, 0.]], [[0., 0.], [.6, 0.]], [[0., 0.], [0., 0.]]]])
+    observations = torch.tensor([[[.7, -.05, 0., -1.], [.7, .01, 0., -1.], [.7, -.12, 0., -1.],
+                                  [.7, .03, 0., -1.], [.7, .40, 0., -1.], [0., 0., 0., 0.]]])
+    rows = torch.tensor([[[1., 0., 0., 0.], [0., 1., 0., 0.], [0., -1., 0., 0.],
+                          [0., 0., 1., 0.], [0., 0., 0., 1.]]])
+    allowed = torch.tensor([[[True, True], [True, False], [True, True], [True, True]]])
+    inputs = dict(signed=torch.tensor([[[.8, -.08, -.22, .2, -.01]]]).expand(1, 4, 5),
+                  guard=torch.tensor([[[False, True, True, True, True]]]).expand(1, 4, 5),
+                  row_mask=torch.tensor([[[True, True, True, True, False]]]).expand(1, 4, 5),
+                  benefit=rows.expand(1, 4, 5, 4), observations=observations,
+                  band_target=torch.tensor([[[.7, 0., 0., 0.]]]).expand(1, 4, 4),
+                  band_readings=torch.tensor([[[True, False, False, False]]]).expand(1, 4, 4),
+                  request_allowed=allowed, transformed=torch.tensor([[False, False, True, False]]),
+                  group_ids=torch.tensor([[0, 0, 1, 1, 2, 0]]),
+                  design=vectors, targets=vectors, valid=torch.tensor([[True, True, True, True, True, False]]),
+                  field_match=True)
+    original, support, helpful, original_motion = request_targets(inputs, 3)
+    changed, new_support, new_helpful, motion, audit = request_targets(
+        dict(inputs, protected_later_depth=torch.tensor([2])), 3, audit=True)
+    assert torch.equal(new_support, support) and torch.equal(new_helpful, helpful)
+    assert support[0, 0, 2] and changed[0, 0, 4] == 0.  # Unsafe singleton stays in the denominator.
+    assert not support[0, 1, 1] and changed[0, 1, 3] == 0.  # A locked member removes the pair.
+    assert changed[0, 0, 2] == 0. and changed[0, 0, 3] > 0.  # Two distinct joint actions.
+    assert audit["crossing"][0, 0].tolist() == [False, False, True, False, True, False]
+    assert torch.equal(motion[:, :2], changed[:, :2])
+    expected = original[0, 0] * torch.tensor([np.exp(-.5), 1., 0., 1., 0., 1.])
+    torch.testing.assert_close(changed[0, 0].double(), expected / expected.sum())
+    torch.testing.assert_close(changed.sum(-1), torch.ones_like(changed.sum(-1)))
+    assert original_motion[0, 2, 0] > 0. and motion[0, 2, 0] == 0. and motion[0, 2, 1] > 0.
+    assert torch.equal(inputs["valid"], torch.tensor([[True, True, True, True, True, False]]))
+    fitted = (torch.zeros(1, 4, 3), torch.zeros(1, 4, 3, 2, 2), torch.zeros(1, 2, 4, 2))
+    monkeypatch.setattr(field_learning, "predict", lambda *_: fitted)
+    baseline = objective(None, (inputs, None, False))
+    protected = objective(None, (dict(inputs, protected_later_depth=torch.tensor([2])), None, False))
+    assert all(torch.equal(left, right) for left, right in zip(baseline["response"], protected["response"]))
+    for depth in (-2, -1, 0, 4):
+        untouched = request_targets(dict(inputs, protected_later_depth=torch.tensor([depth])), 3)
+        assert all(torch.equal(before, after) for before, after in zip(
+            (original, support, helpful, original_motion), untouched, strict=True))
+
+
+def test_protected_later_weights_preserve_fallbacks_and_equal_distributions():
+    from honf_inverse_core.assembly.field_learning import protected_later_weights
+
+    inputs = dict(
+        protected_later_depth=torch.tensor([1]), signed=torch.tensor([[[.6, -.08], [.6, -.08], [.6, -.08],
+                                                                      [0., -.08], [.6, .08]]]),
+        row_mask=torch.ones(1, 5, 2, dtype=torch.bool),
+        guard=torch.tensor([[[False, True]]]).expand(1, 5, 2),
+    )
+    original = torch.tensor([[[.3, .7], [0., 0.], [.3, .7], [.3, .7], [.3, .7]]])
+    after = torch.tensor([[[[0., .02], [0., .10]], [[0., .02], [0., .10]], [[0., -.07], [0., -.07]],
+                           [[0., .02], [0., .10]], [[0., .20], [0., .30]]]])
+    revised, audit = protected_later_weights(inputs, original, torch.ones_like(original, dtype=torch.bool), after)
+    assert torch.equal(original, revised)
+    assert not audit["changed"].any()
+    assert audit["all_unsafe"].tolist() == [[True, False, False, False, False]]
+    assert audit["empty"].tolist() == [[False, True, False, False, False]]
+
+
+def test_protected_later_depth_uses_the_selected_row_after_the_monitor_gap(tmp_path):
+    from honf_inverse_core.assembly.field_learning import ACHIEVED_KEYS, FieldMenus
+
+    def packed(size):
+        changed = {name: torch.zeros(size, 64, 4) for name in
+                   ("changed_signed", "changed_benefit", "changed_guard", *ACHIEVED_KEYS)}
+        return dict(changed, nominal=torch.zeros(size, 64, dtype=torch.bool),
+                    slope_applied=torch.ones(size, 1), edges_applied=torch.zeros(size, 1))
+
+    coverage, collection = (tmp_path / name for name in ("coverage.pt", "uniform.pt"))
+    owners = ["first", "second"]
+    rows = [[owner, "fit", -1] for owner in owners]
+    monitor = [["first", "fit", -2], ["monitor", "development", -1], ["monitor", "development", -2]]
+    states = [[owner, "fit", depth] for owner in owners for depth in range(4)]
+    common = dict(checkpoint="common", members=2)
+    torch.save(dict(common, owners=owners, diagnostics=["first"], monitor=["monitor"],
+                    normalization={}, rows=rows + monitor, pack=packed(5)), coverage)
+    torch.save(dict(common, rows=states, coverage=str(coverage), allocation="uniform", pack=packed(8)), collection)
+    data = FieldMenus(coverage, collection=collection, zero_prior=True, requests="field-matched",
+                      protected_later_targets=True, device="cpu")
+    np.testing.assert_array_equal(data.requests, np.random.default_rng(608).integers(64, size=(1000, 2)))
+    assert set(data.requests.flatten().tolist()) == set(range(64))
+    assert data.depths.tolist() == [-1, -1, -2, -1, -2, 0, 1, 2, 3, 0, 1, 2, 3]
+    for epoch in range(1, 9):
+        inputs, _, _ = data.batch("training", torch.arange(2), epoch=epoch, device="cpu")
+        assert inputs["protected_later_depth"].tolist() == [
+            (rows + monitor + states)[index][2] for index in data.states[epoch - 1]]
+    inputs, _, _ = data.batch("monitoring", torch.arange(2), epoch=1, device="cpu")
+    assert inputs["protected_later_depth"].tolist() == [-1, -2]
+
+
 def test_permission_mask_changes_only_its_request_group_logits():
     groups = torch.as_tensor(group_index(2))
     model = CalibratedMotion(6, pooling="attention")

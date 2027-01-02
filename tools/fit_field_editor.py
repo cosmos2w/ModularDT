@@ -15,7 +15,8 @@ from honf_inverse_core.assembly.field_collection import select_allocation
 from honf_inverse_core.assembly.field_editor import CalibratedMotion, SCHEMA
 from honf_inverse_core.assembly.field_examples import compile_menu
 from honf_inverse_core.assembly.field_learning import (
-    REQUEST_MODES, TERMS, FieldMenus, diagnostics, objective, verify_recovery,
+    PROTECTED_LATER_TARGETS, REQUEST_MODES, TERMS, FieldMenus, audit_protected_targets, diagnostics,
+    objective, verify_recovery,
 )
 from honf_inverse_core.assembly.field_slope import calibrate
 from honf_inverse_core.assembly.multiregion_fit import fit_multiregion, resolved_configuration
@@ -123,8 +124,11 @@ def prepare(args):
 def fit(args):
     started = perf_counter()
     seed_all(0)
+    if args.protected_later_targets and args.pooling != "attention":
+        raise ValueError("Protected later targets require attention pooling")
     data = FieldMenus(args.coverage, collection=args.collection, route=args.route, zero_prior=args.zero_prior,
                       teaching=args.teaching, requests=args.requests, receiver_transport=args.receiver_transport,
+                      protected_later_targets=args.protected_later_targets,
                       device=args.device)
     dims = dict(channels=data.inputs["edges"].shape[-1], width=40, pooling=args.pooling,
                 route=args.route, zero_prior=args.zero_prior)
@@ -138,6 +142,8 @@ def fit(args):
                   fit="shared over requests")
     if args.requests != "original" or args.receiver_transport:
         recipe.update(requests=args.requests, receiver_transport=args.receiver_transport)
+    if args.protected_later_targets:
+        recipe["protected_later_targets"] = PROTECTED_LATER_TARGETS
     config = resolved_configuration(configuration=args.name, seed=0, bank=args.coverage.resolve(), dimensions=dims,
                                     parents=[data.provider["checkpoint"]], technical=args.technical, recipe=recipe)
     config["schedule"]["peak_lr"] = .001
@@ -156,6 +162,8 @@ def fit(args):
                        training_reduction="Mean over owner visits and four requests. Unavailable imitation is zero. "
                        "Teaching is normalized over the qualifying gain weights in each batch, zero when empty.",
                        validation_reduction="Fixed root and later state, same objective. No correction pairs on these menus.")
+    if args.protected_later_targets:
+        definitions["protected_later_targets"] = PROTECTED_LATER_TARGETS
     for category in ("training_columns", "validation_columns"):
         for column in definitions[category]:
             if column["name"] in dict(terms):
@@ -171,6 +179,15 @@ def fit(args):
     if args.collection:
         _atomic_json(args.run / "metrics/teaching_exposure.json", data.teaching_exposure(result["epoch"]))
     print(json.dumps(result), flush=True)
+
+
+def audit_protected(args):
+    data = FieldMenus(args.coverage, collection=args.collection, zero_prior=True, requests="field-matched",
+                      protected_later_targets=True, device=args.device)
+    result = audit_protected_targets(data)
+    _atomic_json(args.output, result)
+    print(json.dumps({key: result[key] for key in ("checkpoint", "supported", "changed_owners",
+                                                    "eligible_joint_owners")}), flush=True)
 
 
 def main():
@@ -196,8 +213,14 @@ def main():
     train_parser.add_argument("--pooling", choices=("original", "attention", "feedforward"), default="original")
     train_parser.add_argument("--route", choices=("applied", "distance"), default="applied")
     train_parser.add_argument("--requests", choices=REQUEST_MODES, default="original")
-    for flag in ("teaching", "technical", "zero-prior", "receiver-transport", "resume", "no-progress"):
+    for flag in ("teaching", "technical", "zero-prior", "receiver-transport", "protected-later-targets", "resume",
+                 "no-progress"):
         train_parser.add_argument("--" + flag, action="store_true")
+    audit = sub.add_parser("audit-protected")
+    audit.add_argument("--coverage", type=Path, required=True)
+    audit.add_argument("--collection", type=Path, required=True)
+    audit.add_argument("--device", default="cpu")
+    audit.add_argument("--output", type=Path, required=True)
     check = sub.add_parser("verify")
     check.add_argument("--uninterrupted", type=Path, required=True)
     check.add_argument("--resumed", type=Path, required=True)
@@ -208,6 +231,8 @@ def main():
         prepare(args)
     elif args.mode == "fit":
         fit(args)
+    elif args.mode == "audit-protected":
+        audit_protected(args)
     else:
         print(json.dumps(verify_recovery(args.uninterrupted, args.resumed)), flush=True)
 

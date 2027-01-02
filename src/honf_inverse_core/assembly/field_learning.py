@@ -16,6 +16,7 @@ TERMS = (("group", 1.), ("motion", 1.5), ("response", .7))
 REQUEST_KEYS = ("signed", "guard", "benefit", "nominal")
 ACHIEVED_KEYS = ("row_mask", "request_allowed", "band_target", "band_readings", "transformed")
 REQUEST_MODES = ("original", "achieved", "field-matched")
+PROTECTED_LATER_TARGETS = {"depths": [1, 2, 3], "margin": .10, "tolerance": 1.e-10}
 
 
 def visit_schedule(owners, epochs, collected):
@@ -36,7 +37,7 @@ class FieldMenus:
     """Precompute only the fields of the selected routing control for each visit."""
 
     def __init__(self, coverage, *, collection=None, route="applied", zero_prior=False, teaching=False,
-                 requests="original", receiver_transport=False, device):
+                 requests="original", receiver_transport=False, protected_later_targets=False, device):
         bank = torch.load(coverage, map_location="cpu", weights_only=True)
         self.normalization = bank["normalization"]
         owners = bank["owners"]
@@ -46,6 +47,10 @@ class FieldMenus:
         if requests not in REQUEST_MODES:
             raise ValueError("Unknown field request training mode")
         self.request_mode = requests
+        self.protected_later_targets = protected_later_targets
+        if protected_later_targets and (requests != "field-matched" or not collection or not zero_prior
+                                        or teaching or receiver_transport):
+            raise ValueError("Protected later targets require direct zero-prior Field-matched Attention")
         groups = group_index(bank["members"])
         self.groups = torch.as_tensor(groups, device=device)
         self.provider = dict(coverage=str(Path(coverage).resolve()), route=route, zero_prior=zero_prior,
@@ -79,6 +84,8 @@ class FieldMenus:
                     or extra["coverage"] != self.provider["coverage"] or extra["members"] != bank["members"]
                     or extra.get("forward") != bank.get("forward")):
                 raise ValueError("Collection differs from the requested owners, states or field provider")
+            if protected_later_targets and extra["allocation"] != "uniform":
+                raise ValueError("Protected later targets require uniform collection")
             train.extend(range(len(rows), len(rows) + len(expected)))
             rows.extend(expected)
             self.provider.update(collection=str(Path(collection).resolve()), allocation=extra["allocation"])
@@ -87,6 +94,9 @@ class FieldMenus:
         self.states = torch.as_tensor(np.asarray(train)[schedule], device=device)
         self.requests = torch.as_tensor(requests, device=device)
         self.provider["rows"] = rows
+        if protected_later_targets:
+            self.provider["protected_later_targets"] = PROTECTED_LATER_TARGETS
+            self.depths = torch.tensor([depth for _, _, depth in rows], device=device)
         self.inputs = {}
         required = ("changed_benefit", "changed_signed", "changed_guard", *ACHIEVED_KEYS)
         if self.request_mode != "original" and any(key not in bank["pack"] for key in required):
@@ -120,11 +130,23 @@ class FieldMenus:
             request = self.requests[epoch - 1, ids]
         else:
             selected, request = self.selection[split][ids], torch.full_like(ids, fixed_request)
+        return self.selected_batch(selected, request)
+
+    def selected_batch(self, selected, request):
         inputs = {key: value[selected, request] if key in (*REQUEST_KEYS, *ACHIEVED_KEYS) else value[selected]
                   for key, value in self.inputs.items()}
         if self.request_mode != "original":
             inputs["field_match"] = self.request_mode == "field-matched"
+        if self.protected_later_targets:
+            inputs["protected_later_depth"] = self.depths[selected]
         return inputs, self.groups, self.teaching
+
+    def state_dict(self):
+        return self.provider.get("protected_later_targets")
+
+    def load_state_dict(self, state):
+        if state != self.state_dict():
+            raise ValueError("Checkpoint target weighting differs from the requested recipe")
 
     def teaching_exposure(self, completed):
         """Summarize realized visits up to the checkpoint from the fixed owner schedule."""
@@ -149,6 +171,10 @@ class FieldMenus:
             slots = self.inputs["transformed"].cpu()[states, request]
             summary.update(replacement_requests=int(slots.sum()), request_presentations=slots.numel(),
                            replacement_fraction=float(slots.float().mean()) if slots.numel() else 0.)
+        if self.protected_later_targets:
+            summary["visits_by_depth"] = {str(depth): sum(int(count[index]) for index, row in
+                                                          enumerate(self.provider["rows"]) if row[2] == depth)
+                                           for depth in (-1, 0, 1, 2, 3)}
         return summary
 
 
@@ -177,7 +203,12 @@ def request_action_support(inputs):
     return inputs["valid"][:, None] & ~incompatible
 
 
-def field_match_support(inputs, utility, valid):
+def action_residuals(inputs):
+    relief = torch.einsum("bap,bqkp->bqak", inputs["observations"], inputs["benefit"])
+    return inputs["signed"].unsqueeze(2) - relief
+
+
+def field_match_support(inputs, utility, valid, *, after=None):
     readings, target = inputs["band_readings"], inputs["band_target"]
     count = readings.sum(-1, keepdim=True).clamp_min(1)
     error = (inputs["observations"][:, None] - target.unsqueeze(2)).abs().sub(BAND).relu().square()
@@ -185,8 +216,8 @@ def field_match_support(inputs, utility, valid):
     hold_error = (target.abs().sub(BAND).relu().square() * readings).sum(-1, keepdim=True) / count
     signed = inputs["signed"].unsqueeze(2)
     mask = (inputs["guard"] & inputs["row_mask"]).unsqueeze(2)
-    relief = torch.einsum("bap,bqkp->bqak", inputs["observations"], inputs["benefit"])
-    after = signed - relief
+    if after is None:
+        after = action_residuals(inputs)
     damage = ((after.relu() - signed.relu()).relu() * mask).norm(dim=-1)
     newly_violated = ((signed <= 1.e-10) & (after > 1.e-10) & mask).any(-1)
     helpful = valid & (band_error < hold_error) & (utility > 0) & ~newly_violated
@@ -213,7 +244,35 @@ def medoid_weights(weights, ids, targets, groups):
     return group_mass.gather(2, ids) * (index == selected.gather(2, ids))
 
 
-def request_targets(inputs, groups):
+def protected_later_weights(inputs, original, valid, after):
+    """Reweight finite actions near a satisfied guard, keeping fallbacks exact."""
+    margin = PROTECTED_LATER_TARGETS["margin"]
+    tolerance = PROTECTED_LATER_TARGETS["tolerance"]
+    depth = inputs["protected_later_depth"]
+    signed = inputs["signed"]
+    active = signed.masked_fill(~inputs["row_mask"], 0.).relu().norm(dim=-1) > tolerance
+    active &= ((depth >= 1) & (depth <= 3)).unsqueeze(1)
+    protected = (inputs["guard"] & inputs["row_mask"] & (signed <= tolerance)).unsqueeze(2)
+    crossing = ((after > tolerance) & protected).any(-1)
+    before = signed.unsqueeze(2)
+    erosion = ((after + margin).relu() - (before + margin).relu()).relu()
+    risk = erosion.masked_fill(~protected, 0.).amax(-1) / margin
+
+    positive = original > 0.
+    eligible = positive & valid & ~crossing
+    has_eligible = eligible.any(-1)
+    removes_mass = (positive & ~eligible).any(-1)
+    unequal_risk = risk.masked_fill(~eligible, -torch.inf).amax(-1) > risk.masked_fill(~eligible, torch.inf).amin(-1)
+    changed = active & has_eligible & (removes_mass | unequal_risk)
+    scores = (original.log() - risk).masked_fill(~eligible, torch.finfo(original.dtype).min)
+    revised = scores.softmax(-1) * eligible
+    weights = torch.where(changed.unsqueeze(-1), revised, original)
+    return weights, dict(active=active, changed=changed, eligible=eligible, crossing=crossing,
+                         all_unsafe=active & positive.any(-1) & ~has_eligible,
+                         empty=active & ~positive.any(-1))
+
+
+def request_targets(inputs, groups, *, audit=False):
     """Use original competition everywhere except field-matched replacement slots."""
     utility = utilities(inputs)
     valid = request_action_support(inputs)
@@ -223,13 +282,25 @@ def request_targets(inputs, groups):
         return weights, support, helpful, weights
     count = weights.new_zeros((*weights.shape[:2], groups)).scatter_add_(2, ids, valid.to(weights))
     frequency = count.gather(2, ids).clamp_min(1.)
-    error, _, harm, _, useful = field_match_support(inputs, utility, valid)
+    after = action_residuals(inputs)
+    error, _, harm, _, useful = field_match_support(inputs, utility, valid, after=after)
     log_weight = -(error + .5 * harm) / .25 - frequency.log()
     alternatives = log_weight.masked_fill(~useful, torch.finfo(log_weight.dtype).min).softmax(-1) * useful
     medoids = medoid_weights(alternatives, ids, inputs["targets"], groups)
     replace = inputs["transformed"].unsqueeze(-1)
-    return (torch.where(replace, alternatives, weights), support,
-            torch.where(inputs["transformed"], useful.any(-1), helpful), torch.where(replace, medoids, weights))
+    original = torch.where(replace, alternatives, weights)
+    helpful = torch.where(inputs["transformed"], useful.any(-1), helpful)
+    motion = torch.where(replace, medoids, weights)
+    if "protected_later_depth" not in inputs:
+        return original, support, helpful, motion
+
+    weights, protection = protected_later_weights(inputs, original, valid, after)
+    changed = protection["changed"].unsqueeze(-1)
+    new_medoids = medoid_weights(weights, ids, inputs["targets"], groups)
+    motion = torch.where(changed, torch.where(replace, new_medoids, weights), motion)
+    if audit:
+        return weights, support, helpful, motion, dict(protection, original=original)
+    return weights, support, helpful, motion
 
 
 def correction_loss(moves, inputs):
@@ -262,6 +333,117 @@ def objective(model, batch):
     return terms
 
 
+def protection_target_metrics(inputs, groups, *, trace=False):
+    """Summarize the finite labels used on one explicit slice of row/request draws."""
+    weights, _, _, motion, audit = request_targets(inputs, len(groups), audit=True)
+    original = audit["original"]
+    active, changed, eligible = (audit[key] for key in ("active", "changed", "eligible"))
+    supported = original.sum(-1) > 0.
+    pairs = (inputs["design"].ne(0).any(-1).sum(-1) == 2).unsqueeze(1)
+    ids = inputs["group_ids"][:, None].expand_as(weights)
+    eligible_groups = weights.new_zeros((*weights.shape[:2], len(groups)))
+    eligible_groups.scatter_add_(2, ids, eligible.to(weights))
+    distance = inputs["design"].norm(dim=-1)
+    travel = (distance.square().sum(-1) / (distance > 0).sum(-1).clamp_min(1)).sqrt().unsqueeze(1)
+    mass_delta = (weights - original).abs()
+    changed_pairs = (mass_delta * pairs).sum(-1) > 0.
+    changed_singles = (mass_delta * ~pairs).sum(-1) > 0.
+    sample = {
+        "requests": weights.shape[0] * weights.shape[1], "active_later_requests": int(active.sum()),
+        "changed_requests": int(changed.sum()), "supported_requests": int(supported.sum()),
+        "changed_single_mass_requests": int((changed & changed_singles).sum()),
+        "changed_joint_mass_requests": int((changed & changed_pairs).sum()),
+        "eligible_joint_requests": int((active & (pairs & eligible).any(-1)).sum()),
+        "fallback_all_unsafe": int(audit["all_unsafe"].sum()), "fallback_empty": int(audit["empty"].sum()),
+        "crossing_mass": float((original * audit["crossing"] * active.unsqueeze(-1)).sum()),
+        "removed_crossing_mass": float((original * audit["crossing"] * changed.unsqueeze(-1)).sum()),
+        "eligible_group_count": int(((eligible_groups > 0).sum(-1) * active).sum()),
+        "no_teaching_move_requests": int((~supported).sum()),
+    }
+    for name, mass in (("original", original), ("protected", weights)):
+        entropy = -torch.special.xlogy(mass, mass).sum(-1)
+        sample[f"{name}_entropy_sum"] = float(entropy.sum())
+        sample[f"{name}_effective_actions_sum"] = float((entropy.exp() * supported).sum())
+        sample[f"{name}_joint_action_mass"] = float((mass * pairs).sum())
+        sample[f"{name}_travel_sum"] = float((mass * travel).sum())
+
+    if trace:
+        mixed = changed & (eligible & pairs).any(-1) & (eligible & ~pairs).any(-1)
+        examples = torch.nonzero(mixed)
+        if len(examples):
+            row, request = examples[0].tolist()
+            selected = original[row, request] > 0.
+            sample["example"] = dict(
+                batch_row=row, request=request, actions=torch.where(selected)[0].tolist(),
+                groups=groups[inputs["group_ids"][row, selected]].tolist(),
+                movements=inputs["design"][row, selected].tolist(),
+                observed_change=inputs["observations"][row, selected].tolist(),
+                crossing=audit["crossing"][row, request, selected].tolist(),
+                original=original[row, request, selected].tolist(),
+                protected=weights[row, request, selected].tolist(),
+                motion=motion[row, request, selected].tolist(),
+            )
+    return sample
+
+
+@torch.no_grad()
+def audit_protected_targets(data):
+    """Audit all saved request draws at depths 1–3 for the ten fixed FIT owners."""
+    owners = data.provider["diagnostics"]
+    if len(owners) != 10 or len(set(owners)) != 10:
+        raise ValueError("Expected the ten distinct registered TRAIN diagnostic owners")
+    lookup = {tuple(row): index for index, row in enumerate(data.provider["rows"])}
+    request = torch.arange(64, device=data.groups.device)
+    rows = []
+    example = None
+    for owner in owners:
+        for depth in PROTECTED_LATER_TARGETS["depths"]:
+            index = lookup[owner, "fit", depth]
+            inputs, groups, _ = data.selected_batch(torch.full_like(request, index), request)
+            metrics = protection_target_metrics(inputs, groups, trace=example is None)
+            trace = metrics.pop("example", None)
+            if trace is not None:
+                trace["request_set"] = int(request[trace.pop("batch_row")])
+                example = dict(owner=owner, depth=depth, **trace)
+            rows.append(dict(owner=owner, depth=depth, **metrics))
+    changed = [owner for owner in owners if any(row["owner"] == owner and row["changed_requests"] for row in rows)]
+    joint = [owner for owner in owners if any(row["owner"] == owner and row["eligible_joint_requests"] for row in rows)]
+    return dict(recipe=PROTECTED_LATER_TARGETS, checkpoint=data.provider["checkpoint"],
+                forward=data.provider.get("forward"), owner_count=len(owners), request_sets=request.numel(),
+                changed_owners=changed, eligible_joint_owners=joint, supported=len(changed) >= 5 and len(joint) >= 5,
+                rows=rows, mixed_target_example=example)
+
+
+def protected_schedule_diagnostics(model, data, epoch):
+    """Review the actual scheduled requests with the current checkpoint frozen."""
+    schedule_epoch = max(epoch, 1)
+    selected = data.states[schedule_epoch - 1]
+    requests = data.requests[schedule_epoch - 1]
+    rows = []
+    for depth in (-1, 0, 1, 2, 3):
+        match = data.depths[selected] == depth
+        if not match.any():
+            continue
+        inputs, groups, _ = data.selected_batch(selected[match], requests[match])
+        row = protection_target_metrics(inputs, groups)
+        logits, moves, response = predict(model, inputs, groups)
+        prediction = inputs["design"].flatten(2) @ response.transpose(2, 3).flatten(1, 2)
+        valid = inputs["valid"]
+        observed = valid.sum()
+        error = (prediction - inputs["observations"]).abs().mean(-1)
+        first = logits.argmax(-1)
+        chosen = moves.gather(2, first[..., None, None, None].expand(-1, -1, 1, 2, 2)).squeeze(2)
+        first_groups = groups[first]
+        eligible = inputs["request_allowed"].gather(2, first_groups).all(-1)
+        no_op = ~eligible | (chosen.abs().amax(dim=(-2, -1)) <= PROTECTED_LATER_TARGETS["tolerance"])
+        row.update(depth=depth, owner_visits=int(match.sum()), response_observations=int(observed),
+                   response_mean_abs_error=float((error * valid).sum() / observed) if observed else None,
+                   offered_no_motion_requests=int(no_op.sum()),
+                   offered_no_motion_rate=float(no_op.float().mean()))
+        rows.append(row)
+    return dict(schedule_epoch=schedule_epoch, target_statistics_by_depth=rows)
+
+
 @torch.no_grad()
 def diagnostics(model, data, epoch):
     """Record matched fixed-shape comparisons on both priorities, roots and later states."""
@@ -289,7 +471,10 @@ def diagnostics(model, data, epoch):
                 / inputs["valid"].sum(1, keepdim=True).clamp_min(1)).tolist()
             panels[split]["replacement_requests"] = replacement_diagnostics(model, data, groups, split, indices,
                                                                             epoch, device)
-    return {"fixed_requests": panels}
+    report = {"fixed_requests": panels}
+    if data.protected_later_targets:
+        report["protected_training_requests"] = protected_schedule_diagnostics(model, data, epoch)
+    return report
 
 
 def replacement_diagnostics(model, data, groups, split, indices, epoch, device):
